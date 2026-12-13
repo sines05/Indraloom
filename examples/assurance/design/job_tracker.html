@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Indraloom Job Tracker</title>
+    <style>
+      :root {
+        --surface: #f9fafb;
+        --ink: #111827;
+        --accent: #1d4ed8;
+        --border: #d1d5db;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--surface);
+        color: var(--ink);
+        font: 16px/1.5 system-ui, -apple-system, sans-serif;
+      }
+      main {
+        max-width: 720px;
+        margin: 0 auto;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+        margin-bottom: 16px;
+      }
+      label {
+        font-weight: 600;
+      }
+      input, button {
+        font: inherit;
+        padding: 8px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+      }
+      button {
+        background: var(--accent);
+        color: #ffffff;
+        border-color: var(--accent);
+        cursor: pointer;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          transition-duration: 0.001ms !important;
+          animation-duration: 0.001ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Job Status Tracker</h1>
+      <div class="controls">
+        <label for="job-search">Find job</label>
+        <input id="job-search" name="job" type="text" placeholder="Enter job ID">
+        <button id="lookup-btn" type="button">Inspect job</button>
+        <button id="support-btn" type="button">Need support</button>
+        <button id="resubmit-btn" type="button" hidden>Resubmit job</button>
+      </div>
+      <section class="card" aria-live="polite">
+        <p>Status: <strong id="job-status">empty</strong></p>
+        <p>Receipt: <code id="job-receipt">none</code></p>
+        <p>Requests: <span id="request-count">0</span></p>
+        <p id="ui-state-note">Enter a job ID to inspect status offline or online.</p>
+      </section>
+    </main>
+    <script>
+      const FIXTURES = {
+        "job-ok": { status: "completed", receipt: "rcpt-ok-1", allowResubmit: false },
+        "job-unknown": { status: "unknown", receipt: "none", allowResubmit: false },
+        "job-failed": { status: "rejected", receipt: "none", allowResubmit: true },
+        "job-offline": { status: "offline", receipt: "none", allowResubmit: false },
+        "job-loading": { status: "loading", receipt: "none", allowResubmit: false }
+      };
+      const searchEl = document.getElementById("job-search");
+      const statusEl = document.getElementById("job-status");
+      const receiptEl = document.getElementById("job-receipt");
+      const reqCountEl = document.getElementById("request-count");
+      const resubmitBtn = document.getElementById("resubmit-btn");
+      const noteEl = document.getElementById("ui-state-note");
+
+      function inspectSelected() {
+        const key = searchEl.value.trim();
+        if (!key) {
+          statusEl.textContent = "empty";
+          receiptEl.textContent = "none";
+          resubmitBtn.hidden = true;
+          noteEl.textContent = "No job selected.";
+          return;
+        }
+        const entry = FIXTURES[key] || { status: "error", receipt: "none", allowResubmit: false };
+        statusEl.textContent = entry.status;
+        receiptEl.textContent = entry.receipt;
+        resubmitBtn.hidden = !entry.allowResubmit;
+        noteEl.textContent = entry.status === "unknown"
+          ? "Status unknown; manual reconciliation required without resubmitting."
+          : "Job inspection loaded.";
+      }
+
+      document.getElementById("lookup-btn").addEventListener("click", inspectSelected);
+      resubmitBtn.addEventListener("click", () => {
+        const cur = Number(reqCountEl.textContent || "0");
+        reqCountEl.textContent = String(cur + 1);
+      });
+    </script>
+  </body>
+</html>

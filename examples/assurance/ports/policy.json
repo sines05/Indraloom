@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "cross-language-ledger-normalization",
+  "rules": {
+    "large_integers": "Encode arbitrary-precision amounts via {\"$bigint\": \"<decimal-string>\"} or exact safe integer; floats forbidden.",
+    "unicode": "Normalize all labels and memos to Unicode NFC before state comparison.",
+    "null_vs_missing": "Preserve distinction between absent optional field 'memo' and explicit null value.",
+    "floats": "Float amounts rejected with deterministic error code INVALID_AMOUNT.",
+    "date_tz": "Convert ISO-8601 offset timestamps to canonical UTC YYYY-MM-DDTHH:MM:SSZ.",
+    "order": "Preserve chronological 'entries' order; sort & deduplicate 'tags' lexicographically."
+  }
+}

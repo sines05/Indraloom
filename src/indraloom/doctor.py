@@ -115,6 +115,8 @@ _ALIASES = {
     "parity": "parity",
     "json_parity": "parity",
     "node": "parity",
+    "js": "parity",
+    "mjs": "parity",
     "formal-lean": "formal-lean",
     "lean": "formal-lean",
     "formal-z3": "formal-z3",

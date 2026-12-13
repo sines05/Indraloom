@@ -1,0 +1,8 @@
+{
+  "openapi": "3.1.0",
+  "endpoint": "/api/jobs",
+  "expected_status": 200,
+  "required_item_fields": ["id", "status", "receipt"],
+  "forbidden_fields": ["api_key", "secret_token", "password"],
+  "allowed_statuses": ["pending", "completed", "rejected", "unknown"]
+}

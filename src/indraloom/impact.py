@@ -27,6 +27,13 @@ _JS_IMPORT = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"\n;]*?\bfrom\s+)?['"]([^'"\n]+)['"]|\brequire\s*\(\s*['"]([^'"\n]+)['"]\s*\)"""
 )
 _JS_DYNAMIC = re.compile(r"\b(?:import\s*\(|require\s*\(\s*[^'\"`\s)])")
+_JS_TOKEN = re.compile(
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\n]*)"""
+)
+
+
+def _strip_js_comments(text: str) -> str:
+    return _JS_TOKEN.sub(lambda m: " " if m.group(1) else m.group(0), text)
 
 
 def _sources(root, warnings):
@@ -158,10 +165,11 @@ def impact(root: Path, changed: list[str]) -> dict:
 
     for path in js_sources:
         try:
-            text = (root / path).read_text(encoding="utf-8-sig")
+            raw_text = (root / path).read_text(encoding="utf-8-sig")
         except (OSError, ValueError):
             warnings.add(f"Cannot parse source: {path}")
             continue
+        text = _strip_js_comments(raw_text)
         if _JS_DYNAMIC.search(text):
             warnings.add(f"Possible dynamic import: {path}")
         for match in _JS_IMPORT.finditer(text):

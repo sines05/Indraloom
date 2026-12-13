@@ -1,0 +1,16 @@
+{
+  "id": "job-tracking-screen",
+  "title": "Job Tracking Screen",
+  "acceptance_ids": ["JOB-UI-1", "JOB-UI-2", "JOB-UI-3"],
+  "ux_requirements": [
+    "Lookup a job by ID, inspect durable receipt and status, and request support when stuck.",
+    "Never display a resubmit button for jobs in unknown or pending state.",
+    "Support loading, empty, error, and offline states with full keyboard navigation."
+  ],
+  "human_ux_approval": "required_outside_runtime",
+  "privacy_notes": "Synthetic fixture jobs only; forbid API keys or secret tokens in responses and logs.",
+  "slo": {
+    "p95_budget_ms": 50.0,
+    "max_cv": 0.35
+  }
+}

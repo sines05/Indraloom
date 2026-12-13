@@ -1,0 +1,18 @@
+version = 1
+
+[[checks]]
+id = "cross-lang-ledger"
+kind = "alignment"
+requires = ["node"]
+reference = ["python3", "py_driver.py"]
+candidate = ["node", "js_driver.mjs"]
+seed = 11
+
+[[checks.cases]]
+case_id = "cross-lang-ledger-edge-cases"
+seed = 11
+initial = { balance = { "$bigint" = "900719925474099312345" }, tags = ["zeta", "alpha"] }
+actions = [
+  { id = "c1", op = "credit", amount = { "$bigint" = "100000000000000000005" }, label = "cafe\u0301", ts = "2026-12-13T13:30:00+07:00", tags = ["Tie\u0302\u0301ng Vie\u0323\u0302t", "alpha"], memo = "" },
+  { id = "f1", op = "credit", amount = 12.34, label = "float-rejected", ts = "2026-12-13T12:00:00Z" }
+]

@@ -1,0 +1,43 @@
+[
+  {
+    "case_id": "cross-lang-ledger-edge-cases",
+    "seed": 11,
+    "initial": {
+      "balance": { "$bigint": "900719925474099312345" },
+      "tags": ["zeta", "alpha", "zeta"]
+    },
+    "actions": [
+      {
+        "id": "c1",
+        "op": "credit",
+        "amount": { "$bigint": "100000000000000000005" },
+        "label": "cafe\u0301",
+        "ts": "2026-12-13T13:30:00+07:00",
+        "tags": ["Tie\u0302\u0301ng Vie\u0323\u0302t", "alpha"],
+        "memo": null
+      },
+      {
+        "id": "d1",
+        "op": "debit",
+        "amount": 500,
+        "label": "refund",
+        "ts": "2026-12-13T07:00:00-05:00",
+        "tags": ["beta"]
+      },
+      {
+        "id": "f1",
+        "op": "credit",
+        "amount": 12.34,
+        "label": "float-rejected",
+        "ts": "2026-12-13T12:00:00Z"
+      },
+      {
+        "id": "d2",
+        "op": "debit",
+        "amount": { "$bigint": "999999999999999999999999" },
+        "label": "overdraft-rejected",
+        "ts": "2026-12-13T12:05:00Z"
+      }
+    ]
+  }
+]

@@ -68,6 +68,12 @@ from .relations import (
     run_metamorphic_suite,
     sort_metamorphic_relations,
 )
+from .schedule import (
+    VirtualNetwork,
+    replay_schedule,
+    run_commit_interruption_campaign,
+    run_schedule_campaign,
+)
 from .store import AssuranceStore, build_reverse_index, compute_freshness, safe_load_record
 from .trace import (
     ALLOWED_ATTRIBUTE_KEYS,
@@ -110,6 +116,7 @@ __all__ = [
     "TracedFakeTransport",
     "TracedSQLiteConnection",
     "VirtualClock",
+    "VirtualNetwork",
     "alignment_check",
     "analyze_project",
     "approve_invariant",
@@ -153,15 +160,18 @@ __all__ = [
     "recovery_idempotence_relation",
     "redact_text",
     "reject_candidate",
+    "replay_schedule",
     "review_candidate",
     "run_alignment",
     "run_alignment_case",
     "run_cegis_loop",
+    "run_commit_interruption_campaign",
     "run_external_analyzer",
     "run_metamorphic",
     "run_metamorphic_plugin",
     "run_metamorphic_suite",
     "run_proof_pinned_alignment",
+    "run_schedule_campaign",
     "safe_load_record",
     "sanitize_attributes",
     "set_assurance_state",

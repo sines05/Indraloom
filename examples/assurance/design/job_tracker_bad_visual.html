@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Broken Job Tracker Mutant</title>
+    <style>
+      :root { --surface: #ffffff; --ink: #eeeeee; }
+      body { margin: 0; background: var(--surface); font-size: 10px; }
+      .overflow-box { width: 960px; height: 20px; }
+      #faint-label { color: #e5e5e5; background: #ffffff; }
+      #lookup-btn, #resubmit-btn { position: fixed; top: 8px; left: 8px; width: 110px; height: 36px; }
+    </style>
+  </head>
+  <body>
+    <h1>Broken Tracker</h1>
+    <div class="overflow-box"></div>
+    <p id="faint-label">Low contrast status</p>
+    <button id="lookup-btn">Inspect</button>
+    <button id="resubmit-btn">Resubmit</button>
+  </body>
+</html>

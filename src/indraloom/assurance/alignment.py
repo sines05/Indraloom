@@ -281,6 +281,14 @@ def run_alignment_case(
             "details": {"reference_error": ref_err},
         }
     if cand_err:
+        if cand_proc.get("timed_out") or cand_proc.get("error") or cand_proc.get("code") is None:
+            return {
+                "status": "inconclusive",
+                "reason": "candidate_tool_unavailable_or_timeout",
+                "summary": f"Candidate runtime unavailable or timed out: {cand_err}",
+                "first_divergence": None,
+                "details": {"candidate_error": cand_err},
+            }
         return {
             "status": "fail",
             "reason": "candidate_protocol_error",
