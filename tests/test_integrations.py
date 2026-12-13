@@ -55,6 +55,8 @@ class IntegrationTests(unittest.TestCase):
                 "suggest",
                 "impact",
                 "handoff",
+                "assess",
+                "obligations",
             },
         )
         self.assertEqual(unknown["error"]["code"], -32601)

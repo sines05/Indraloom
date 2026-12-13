@@ -31,6 +31,7 @@ from .lifecycle import (
     supersede_invariant,
     verify_approval,
 )
+from .loop import minimize_counterexample, run_cegis_loop
 from .mining import crystallize_refutation, import_historical_bugs, mine_invariants
 from .obligations import MANIFEST_SCHEMA, evaluate_obligations, load_assurance_manifest
 from .records import (
@@ -113,6 +114,7 @@ __all__ = [
     "load_intent_sources",
     "load_jsonl",
     "loads_strict",
+    "minimize_counterexample",
     "mine_invariants",
     "normalize_rel_path",
     "reconcile_effects",
@@ -120,6 +122,7 @@ __all__ = [
     "redact_text",
     "reject_candidate",
     "review_candidate",
+    "run_cegis_loop",
     "run_external_analyzer",
     "safe_load_record",
     "sanitize_attributes",

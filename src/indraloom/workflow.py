@@ -80,6 +80,15 @@ BUILTINS = {
             {"id": "signoff", "capability": "design.review", "needs": ["audit"], "approval": True},
         ]
     },
+    "assurance": {
+        "steps": [
+            {"id": "discover", "capability": "requirements.acceptance"},
+            {"id": "challenge", "capability": "review.diff", "needs": ["discover"]},
+            {"id": "review", "capability": "governance.policy", "needs": ["challenge"], "approval": True},
+            {"id": "author", "capability": "implementation.change", "needs": ["review"]},
+            {"id": "verify", "capability": "verification.evidence", "needs": ["author"], "verified": True},
+        ]
+    },
 }
 
 

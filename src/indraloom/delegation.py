@@ -98,6 +98,38 @@ def _capture_worktree_diff(worktree: Path) -> str:
     return "\n".join(parts)
 
 
+def _validate_diff_paths(diff_text: str) -> list[str]:
+    p_flag: list[str] = []
+    has_prefix = False
+    for line in diff_text.splitlines():
+        if line.startswith(("--- ", "+++ ")):
+            raw_path = line[4:].split("\t", 1)[0].strip()
+            if raw_path == "/dev/null":
+                continue
+            if raw_path.startswith(("a/", "b/")):
+                has_prefix = True
+                raw_path = raw_path[2:]
+            if not raw_path or "\x00" in raw_path or raw_path.startswith("/") or ".." in Path(raw_path).parts:
+                raise ValueError(f"Unsafe diff path: {raw_path!r}")
+    if not has_prefix:
+        p_flag = ["-p0"]
+    return p_flag
+
+
+def _apply_unified_diff(cwd: Path, diff_text: str) -> None:
+    p_flag = _validate_diff_paths(diff_text)
+    proc = subprocess.run(
+        ["git", "apply", *p_flag, "--whitespace=nowarn", "-"],
+        cwd=cwd,
+        input=diff_text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise ValueError(proc.stderr.strip() or "git apply failed")
+
+
 def _run_verifier(verify_argv: list[str], cwd: Path, evidence: Path, timeout: float) -> dict:
     run = execute(verify_argv, cwd, evidence, timeout=timeout)
     passed = run["code"] == 0 and not run["error"] and not run["timed_out"] and not run["truncated"]
@@ -105,6 +137,16 @@ def _run_verifier(verify_argv: list[str], cwd: Path, evidence: Path, timeout: fl
     info = {"passed": passed, "code": run["code"], "timed_out": run["timed_out"], "summary": summary}
     (evidence / "verify.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     return info
+
+
+def _enforce_verdict(verdict: dict, vinfo: dict | None) -> tuple[bool, str, bool]:
+    if vinfo is not None and not vinfo["passed"]:
+        return (
+            False,
+            f"Blocked by mandatory verify_argv failure ({vinfo['summary']}); judge={verdict['accept']}",
+            True,
+        )
+    return verdict["accept"], verdict["reason"], False
 
 
 def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
@@ -126,11 +168,27 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
         (evidence / "proposal.json").write_text(json.dumps(proposal), encoding="utf-8")
 
         judge_payload = {**request, "proposal": proposal}
+        vinfo = None
         if verify_argv:
             stage = "verifier"
             with TemporaryDirectory() as vcwd:
-                shutil.copytree(snapshot, vcwd, dirs_exist_ok=True)
-                vinfo = _run_verifier(verify_argv, Path(vcwd), evidence, timeout)
+                vpath = Path(vcwd)
+                shutil.copytree(snapshot, vpath, dirs_exist_ok=True)
+                if "diff" in proposal:
+                    try:
+                        _apply_unified_diff(vpath, proposal["diff"])
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        vinfo = {
+                            "passed": False,
+                            "code": 1,
+                            "timed_out": False,
+                            "summary": f"Proposed diff failed to apply: {exc}"[:300],
+                            "diff_applied": False,
+                        }
+                        (evidence / "verify.json").write_text(json.dumps(vinfo, indent=2), encoding="utf-8")
+                if vinfo is None:
+                    vinfo = _run_verifier(verify_argv, vpath, evidence, timeout)
+                    vinfo["diff_applied"] = "diff" in proposal
             row["verification"] = vinfo
             judge_payload["verification"] = vinfo
 
@@ -143,7 +201,8 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
             or not _text(verdict["reason"])
         ):
             raise ValueError("Expected matching id, boolean accept and nonblank reason")
-        row.update(accepted=verdict["accept"], reason=verdict["reason"])
+        accepted, reason, blocked = _enforce_verdict(verdict, vinfo)
+        row.update(accepted=accepted, reason=reason, blocked_by_verifier=blocked)
     except (OSError, ValueError, RecursionError) as exc:
         row["error"] = f"{stage}: {exc}"
     return row
@@ -178,6 +237,7 @@ def _review_worktree(task, judge, root, out, timeout, verify_argv):
             (evidence / "proposal.json").write_text(json.dumps(proposal), encoding="utf-8")
 
             judge_payload = {**request, "proposal": proposal}
+            vinfo = None
             if verify_argv:
                 stage = "verifier"
                 vinfo = _run_verifier(verify_argv, wt_path, evidence, timeout)
@@ -193,7 +253,8 @@ def _review_worktree(task, judge, root, out, timeout, verify_argv):
                 or not _text(verdict["reason"])
             ):
                 raise ValueError("Expected matching id, boolean accept and nonblank reason")
-            row.update(accepted=verdict["accept"], reason=verdict["reason"])
+            accepted, reason, blocked = _enforce_verdict(verdict, vinfo)
+            row.update(accepted=accepted, reason=reason, blocked_by_verifier=blocked)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
             row["error"] = f"{stage}: {exc}"
         finally:

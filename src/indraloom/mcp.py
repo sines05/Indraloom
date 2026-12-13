@@ -30,6 +30,16 @@ _TOOLS = {
         ("suggest", "Suggest capabilities, workflows, and next actions from stack and git diff.", []),
         ("impact", "Inspect changed files and reverse Python/JS/TS dependency graph.", ["base"]),
         ("handoff", "Preview a bounded read-only brief for the next ready workflow step.", ["name"]),
+        (
+            "assess",
+            "Compute read-only monotone risk assessment and obligations for a task.",
+            ["task"],
+        ),
+        (
+            "obligations",
+            "List configured v2 assurance obligations or inferred task obligations without running checks.",
+            [],
+        ),
     ]
 }
 
@@ -78,6 +88,26 @@ def _call(root: Path, name: str, args: dict):
         from .handoff import handoff
 
         return handoff(root, args["name"])
+    if name == "assess":
+        from .assurance.assess import assess_risk
+
+        return assess_risk(root, task=args["task"])
+    if name == "obligations":
+        from .assurance.assess import assess_risk
+        from .config import load
+
+        if (root / "indraloom.toml").exists():
+            cfg = load(root)
+            if "assurance" in cfg:
+                return {
+                    "source": "manifest",
+                    "mode": cfg["assurance"]["mode"],
+                    "manifest": cfg["assurance"]["manifest"],
+                    "manifest_digest": cfg["assurance"]["manifest_digest"],
+                    "obligations": cfg["assurance"]["obligations"],
+                }
+        risk = assess_risk(root)
+        return {"source": "assessed", "scope": risk["scope"], "obligations": risk["obligations"]}
     from .core import plan
 
     full = plan(root)

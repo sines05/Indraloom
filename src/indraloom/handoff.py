@@ -84,6 +84,125 @@ def handoff(root: Path, name: str, step: str = "", budget: int = 3000, level: st
     return packet
 
 
+def select_guidance_level(
+    *,
+    unresolved_count: int = 0,
+    has_previous_failure: bool = False,
+    high_risk: bool = False,
+) -> tuple[str, str]:
+    """Select guidance verbosity monotonically from risk, ambiguity, and prior failures."""
+    if unresolved_count >= 3 or has_previous_failure:
+        return "guided", "Unresolved targets or prior failure warrant full fixture and recipe guidance"
+    if unresolved_count > 0 or high_risk:
+        return "assisted", "Targeted constraints and acceptance checks selected for elevated risk"
+    return "native", "Low ambiguity; minimal metadata suffices"
+
+
+def assurance_packet(
+    root: Path,
+    *,
+    task: str,
+    base: str | None = None,
+    budget: int = 4000,
+    level: str | None = None,
+    previous_failure: str | None = None,
+) -> dict:
+    """Build a bounded assurance packet that never trims obligations or gates when over budget."""
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("Expected a positive integer budget")
+    from .assurance.assess import assess_risk
+
+    assessment = assess_risk(root, base=base, task=task)
+    obligations = assessment["obligations"]
+    unresolved = assessment["analysis_summary"]["unresolved_count"]
+    high_risk = any(
+        o.get("domain") in ("external_effects", "reliability", "concurrency", "verifier_policy")
+        for o in obligations
+    )
+    if level is None:
+        chosen_level, level_reason = select_guidance_level(
+            unresolved_count=unresolved,
+            has_previous_failure=bool(previous_failure),
+            high_risk=high_risk,
+        )
+    else:
+        if level not in _GUIDANCE_LEVELS:
+            raise ValueError(f"Expected guidance level in {_GUIDANCE_LEVELS}")
+        chosen_level = level
+        level_reason = f"Explicit guidance level requested: {level}"
+
+    # Select only capability guides relevant to assessed obligations (never load all 36)
+    method_to_cap = {
+        "fault": "testing.strategy",
+        "property": "testing.strategy",
+        "concurrency": "debugging.systematic",
+        "review": "review.diff",
+        "browser": "design.layout-responsive",
+        "calibration": "verification.evidence",
+    }
+    needed_cap_ids: list[str] = ["verification.evidence"]
+    for ob in obligations:
+        for kw, cid in method_to_cap.items():
+            if kw in ob.get("method", "") or kw in ob.get("domain", ""):
+                if cid not in needed_cap_ids:
+                    needed_cap_ids.append(cid)
+
+    guides_by_id = {g["id"]: g for g in catalog(root)}
+    loaded_guides = []
+    for cid in needed_cap_ids[:4]:
+        g = guides_by_id.get(cid)
+        if g is None:
+            continue
+        if chosen_level == "native":
+            loaded_guides.append({"id": g["id"], "title": g["title"], "summary": g["summary"]})
+        elif chosen_level == "assisted":
+            loaded_guides.append(
+                {"id": g["id"], "title": g["title"], "checks": g["checks"], "steps": g["steps"]}
+            )
+        else:
+            loaded_guides.append(g)
+
+    obligation_ids = [o["id"] for o in obligations]
+    prohibited_shortcuts = [
+        "Do not weaken tests, invariants, assumptions, or manifest obligations.",
+        "Do not treat lab exploration as release verification.",
+        "Do not approve or attest your own changes.",
+    ]
+    packet = {
+        "incomplete": False,
+        "objective": task,
+        "level": chosen_level,
+        "level_reason": level_reason,
+        "scope": assessment["scope"],
+        "changed": assessment["changed"],
+        "analysis_summary": assessment["analysis_summary"],
+        "obligation_ids": obligation_ids,
+        "obligations": obligations,
+        "prohibited_shortcuts": prohibited_shortcuts,
+        "guides_loaded": loaded_guides,
+        "previous_failure": previous_failure,
+        "next_action": "Review obligations, run minimal distinguishing lab checks, then `indraloom verify`.",
+    }
+    encoded_size = len(json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if encoded_size > budget:
+        # Never cut obligations or gates to fit budget; return bounded pointers & incomplete=True
+        return {
+            "incomplete": True,
+            "budget": budget,
+            "required_budget": encoded_size,
+            "level": chosen_level,
+            "obligation_ids": obligation_ids,
+            "obligations_count": len(obligation_ids),
+            "prohibited_shortcuts": prohibited_shortcuts,
+            "paged_pointers": [
+                "indraloom --json assess --task ...",
+                "indraloom --json plan",
+            ],
+            "next_action": f"Increase --budget to at least {encoded_size} bytes; gates cannot be trimmed.",
+        }
+    return packet
+
+
 def scaffold(root: Path, capability: str, path: Path) -> dict:
     """Create a draft without overwriting an existing artifact or workflow state."""
     guide = _guide(root, capability)

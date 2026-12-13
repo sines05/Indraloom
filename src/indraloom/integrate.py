@@ -120,6 +120,9 @@ def _result_from_report(
     }
     if verified_target is not None:
         out["verified_target"] = verified_target
+    if "assurance" in decision:
+        out["assurance"] = decision["assurance"]
+        out["unmet_obligations"] = decision["assurance"].get("unmet_obligations", [])
     return out
 
 
