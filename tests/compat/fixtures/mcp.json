@@ -1,0 +1,17 @@
+{
+  "protocolVersion": "2025-11-25",
+  "tools": [
+    "catalog",
+    "search",
+    "plan",
+    "explain",
+    "workflow_status",
+    "inspect",
+    "doctor",
+    "suggest",
+    "impact",
+    "handoff"
+  ],
+  "readOnlyHint": true,
+  "openWorldHint": false
+}

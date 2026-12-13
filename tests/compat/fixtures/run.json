@@ -1,0 +1,26 @@
+{
+  "run": "<run-id>",
+  "plan": {
+    "schema": 1,
+    "scope": "full",
+    "digest": "<sha256>"
+  },
+  "evidence": [
+    {
+      "id": "smoke",
+      "kind": "command",
+      "status": "pass",
+      "count": 1,
+      "summary": "Command exited 0",
+      "plan": "<sha256>",
+      "seconds": 0.01,
+      "details": {}
+    }
+  ],
+  "decision": {
+    "status": "pass",
+    "failed": [],
+    "issues": []
+  },
+  "artifacts": {}
+}

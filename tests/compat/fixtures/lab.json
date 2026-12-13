@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "scope": "lab",
+  "run": "<lab-id>",
+  "directory": ".indraloom/lab/<lab-id>",
+  "check": {
+    "id": "lab-property",
+    "kind": "property",
+    "driver": "driver.py",
+    "cases": 10,
+    "seed": 1,
+    "domains": {"x": [1, 10]}
+  },
+  "result": {
+    "id": "lab-property",
+    "kind": "property",
+    "status": "fail",
+    "count": 5,
+    "summary": "Counterexample found",
+    "plan": "lab",
+    "seconds": 0.01,
+    "details": {}
+  },
+  "note": "Ad-hoc lab run; not a substitute for indraloom verify."
+}

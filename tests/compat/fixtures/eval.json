@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "dataset": "compat-eval",
+  "total_cases": 1,
+  "calibrated_count": 1,
+  "pre_existing_tested_count": 1,
+  "pre_existing_escaped_count": 1,
+  "indraloom_probed_count": 1,
+  "indraloom_probes_caught_and_passed": 1,
+  "status": "pass",
+  "summary_keys": [
+    "arm",
+    "mode",
+    "enforce_indraloom_gate",
+    "cases_total",
+    "bugs_fixed",
+    "bugs_escaped",
+    "fix_rate",
+    "false_completions",
+    "false_completion_rate",
+    "regressions",
+    "regression_rate",
+    "gate_blocks",
+    "human_interventions_total",
+    "duration_seconds_total",
+    "duration_seconds_mean",
+    "tokens_total",
+    "tokens_mean",
+    "cost_usd_total",
+    "cost_per_verified_fix"
+  ]
+}

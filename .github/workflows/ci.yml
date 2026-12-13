@@ -23,5 +23,24 @@ jobs:
       - run: playwright install chromium
       - run: ruff check --config pyproject.toml src tests examples scripts
       - run: ruff format --config pyproject.toml --check src tests examples scripts
+      - run: python -m unittest discover -s tests/compat -p 'test_*.py' -v
       - run: indraloom verify -j 2
       - run: indraloom bench examples/bench/manifest.json
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build
+      - run: python -m build
+      - run: |
+          python -m venv /tmp/indraloom-wheel-smoke
+          /tmp/indraloom-wheel-smoke/bin/pip install dist/*.whl
+          cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --version
+          cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --json inspect
+          cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --json doctor

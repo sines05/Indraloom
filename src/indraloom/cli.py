@@ -175,11 +175,16 @@ def parser():
     ec.add_argument("dataset", type=Path)
     ec.add_argument("--cases", default="", help="comma-separated case IDs")
     ec.add_argument("--out", type=Path)
+    ec.add_argument(
+        "--strict", action="store_true", help="enforce structured grading & failure classification"
+    )
     er = ev_sub.add_parser("run", help="evaluate arms on isolated historical commits")
     er.add_argument("dataset", type=Path)
     er.add_argument("--arms", type=Path, required=True)
     er.add_argument("--cases", default="", help="comma-separated case IDs")
     er.add_argument("--out", type=Path)
+    er.add_argument("--strict", action="store_true", help="enforce strict calibration and structured grading")
+    er.add_argument("--require-calibration", type=Path, help="path to passing calibration.json")
     commands.add_parser("mcp", help="serve discovery and planning via stdio")
     return p
 
@@ -430,10 +435,26 @@ def dispatch(a):
             out_dir = Path(tempfile.mkdtemp(prefix="eval-", dir=bench_dir))
         ds_path = a.dataset if a.dataset.is_absolute() else (root / a.dataset)
         if a.eval_action == "calibrate":
-            rep = calibrate_dataset(ds_path, out_dir, case_ids=case_ids)
+            rep = calibrate_dataset(ds_path, out_dir, case_ids=case_ids, strict=a.strict)
         else:
             arms_path = a.arms if a.arms.is_absolute() else (root / a.arms)
-            rep = run_eval(ds_path, arms_path, out_dir, case_ids=case_ids)
+            cal_path = (
+                (
+                    a.require_calibration
+                    if a.require_calibration.is_absolute()
+                    else (root / a.require_calibration)
+                )
+                if a.require_calibration is not None
+                else None
+            )
+            rep = run_eval(
+                ds_path,
+                arms_path,
+                out_dir,
+                case_ids=case_ids,
+                strict=a.strict,
+                calibration_path=cal_path,
+            )
         return {**rep, "directory": str(out_dir)}
     if cmd == "mcp":
         from .mcp import serve

@@ -1,0 +1,17 @@
+{
+  "workflow": "lifecycle",
+  "status": "not_started",
+  "step": "scope",
+  "capability": "product.scope",
+  "level": "assisted",
+  "objective": "Define what is built and what stays out.",
+  "dependencies": [],
+  "outputs": ["Brief"],
+  "approval_required": true,
+  "verified_required": false,
+  "gates": ["Start the workflow before recording work."],
+  "verification": null,
+  "inputs": [],
+  "guidance": [],
+  "acceptance": []
+}

@@ -160,3 +160,45 @@ class IntegrateAndHookTests(unittest.TestCase):
         # Explicitly checking the earlier good commit passes
         res_good = hook_run(self.root, "pre-push", refs=[good_oid])
         self.assertEqual(res_good["status"], "pass", res_good)
+
+    def test_pre_push_multi_ref_from_stdin_blocks_on_bad_ref(self):
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        prog = "from pathlib import Path; assert Path('data.txt').read_text() == 'ok'"
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+        (self.root / "indraloom.toml").write_text(
+            f'version = 1\n[[checks]]\nid = "chk"\nkind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', prog])}\n",
+            encoding="utf-8",
+        )
+        git("add", "data.txt", "indraloom.toml")
+        git("commit", "-m", "good")
+        good_oid = git("rev-parse", "HEAD")
+
+        (self.root / "data.txt").write_text("bad", encoding="utf-8")
+        git("add", "data.txt")
+        git("commit", "-m", "bad")
+        bad_oid = git("rev-parse", "HEAD")
+
+        stdin_lines = (
+            f"refs/heads/main {good_oid} refs/heads/main {'0' * 40}\n"
+            f"refs/heads/feature {bad_oid} refs/heads/feature {'0' * 40}\n"
+        )
+        out = io.StringIO()
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO(stdin_lines)
+            with contextlib.redirect_stdout(out):
+                code = main(["--json", "--root", str(self.root), "hook", "pre-push", "--from-stdin"])
+        finally:
+            sys.stdin = old_stdin
+        res = json.loads(out.getvalue())
+        self.assertEqual(code, 1, res)
+        self.assertEqual(res["action"], "block")
+        self.assertEqual(res["verified_target"], f"commit:{bad_oid[:12]}")

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "version": "1.0.1",
+  "subject": "<sha256>",
+  "policy": "<sha256>",
+  "base": null,
+  "changed": [],
+  "affected": [],
+  "uncertain": false,
+  "scope": "full",
+  "contracts": ["core"],
+  "checks": [
+    {
+      "id": "smoke",
+      "kind": "command",
+      "min_count": 1,
+      "needs": [],
+      "reasons": ["core"]
+    }
+  ],
+  "digest": "<sha256>"
+}

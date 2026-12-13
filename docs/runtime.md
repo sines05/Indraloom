@@ -80,4 +80,14 @@ assert report["plan"]["digest"] == preview["digest"]
 require_pass(root, f".indraloom/runs/{report['run']}/report.json")
 ```
 
-`decide(plan_dict, evidence_list, subject_digest)` is a structural evaluator. It checks result identity, minimum counts, scope binding and required IDs. It cannot establish provenance. All APIs are pre-1.0.
+`decide(plan_dict, evidence_list, subject_digest)` is a structural evaluator. It checks result identity, minimum counts, scope binding and required IDs. It cannot establish provenance.
+
+## Compatibility and rollback procedure
+
+- **Frozen v1 surface (`version = 1`, `schema = 1`):** Existing `[[checks]]`, `[[contracts]]`, and `[workflows.*]` configurations without an opt-in `[assurance]` table retain their exact v1 semantics (`require` for contract checks, `needs` for execution dependency order, `requires` for environment capability checks).
+- **Exit codes & metadata reads:** `pass` exits `0`, `fail` exits `1`, and `inconclusive`, config errors, or CLI errors exit `2`. Metadata and discovery commands (`inspect`, `search`, `show`, `plan`, and read-only `mcp` tools) must never execute check commands or untrusted project code.
+- **v2 opt-in isolation:** Any Indraloom 2.0 assurance artifacts are enabled explicitly via `version = 2` and `[assurance]` manifests. Legacy v1 manifests never silently opt into or drop assurance obligations.
+- **Rollback procedure (before any schema upgrade):**
+  1. Pin and record the last known good `git` commit or installed wheel version plus the active `policy` SHA-256 (`indraloom --json plan`).
+  2. Keep any existing v1 `indraloom.toml` and `.indraloom/regressions/` files unmodified in version control; stage v2 changes behind an opt-in branch or staging copy without rewriting v1 evidence bundles in place.
+  3. If verification degrades or fails after a runtime or schema change, clear derived `.indraloom/runs/`, `.indraloom/lab/`, and `.indraloom/state/` outputs, reinstall the pinned package (`pip install --force-reinstall indraloom==<pinned-version>`), and verify `indraloom verify` passes against the pinned `indraloom.toml` policy digest before resuming work.
