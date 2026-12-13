@@ -1,5 +1,7 @@
 """First-order Python mutations in fresh, explicitly populated worktrees."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import io
 import re
 import tempfile
@@ -149,3 +151,233 @@ def mutate(check: dict, root: Path, out: Path) -> dict:
     details.update(killed=killed, survived=survived, errors=errors)
     status = "fail" if survived else "inconclusive" if errors else "pass"
     return report(status, f"{killed} killed, {survived} survived, {errors} errors")
+
+
+MUTANT_OUTCOMES = (
+    "killed",
+    "survived",
+    "wrong_witness",
+    "compile_error",
+    "equivalent",
+    "not_run",
+    "timeout",
+    "infra_error",
+)
+VALID_TARGET_KINDS = frozenset({"implementation", "spec", "model"})
+VALID_EXPECTATIONS = frozenset({"must_kill", "known_equivalent", "exploratory"})
+
+
+@dataclass(frozen=True)
+class MutationSpec:
+    """Descriptor for an implementation, spec, or model mutant challenged against a fixed oracle."""
+
+    id: str
+    target_kind: str
+    clause_id: str
+    expectation: str
+    runner: Callable[[], dict]
+    expected_witness: str | None = None
+    justification: str | None = None
+    description: str = ""
+
+
+def _empty_bucket() -> dict[str, int]:
+    return dict.fromkeys(MUTANT_OUTCOMES, 0)
+
+
+def run_mutation_matrix(
+    oracle_digest_fn: Callable[[], str],
+    baseline_runner: Callable[[], dict],
+    mutants: list[MutationSpec],
+    *,
+    neighbor_controls: list[dict] | None = None,
+    max_mutants: int | None = None,
+) -> dict:
+    """Execute a 3-target mutation challenge against a fixed oracle and positive/neighbor baselines."""
+    if max_mutants is not None and (type(max_mutants) is not int or max_mutants < 0):
+        raise ValueError("max_mutants must be a non-negative integer")
+    for spec in mutants:
+        if spec.target_kind not in VALID_TARGET_KINDS:
+            raise ValueError(f"Unsupported mutant target_kind: {spec.target_kind!r}")
+        if spec.expectation not in VALID_EXPECTATIONS:
+            raise ValueError(f"Unsupported mutant expectation: {spec.expectation!r}")
+
+    initial_oracle = oracle_digest_fn()
+    base_res = baseline_runner()
+    if oracle_digest_fn() != initial_oracle:
+        return {
+            "status": "fail",
+            "reason": "oracle_mutated_during_challenge",
+            "oracle_digest": initial_oracle,
+            "summary": "Oracle digest changed during baseline execution",
+            "counts": _empty_bucket(),
+            "by_target": {},
+            "by_clause": {},
+            "mutants": [],
+            "survivors": [],
+        }
+    if base_res.get("status") != "pass":
+        return {
+            "status": "inconclusive",
+            "reason": "baseline_failed",
+            "oracle_digest": initial_oracle,
+            "summary": f"Baseline failed: {base_res.get('status')}",
+            "counts": _empty_bucket(),
+            "by_target": {},
+            "by_clause": {},
+            "mutants": [],
+            "survivors": [],
+            "baseline": base_res,
+        }
+
+    neighbor_rows = []
+    for ctrl in neighbor_controls or []:
+        cid = str(ctrl.get("id") or "neighbor")
+        nres = ctrl["runner"]()
+        if oracle_digest_fn() != initial_oracle:
+            return {
+                "status": "fail",
+                "reason": "oracle_mutated_during_challenge",
+                "oracle_digest": initial_oracle,
+                "summary": "Oracle digest changed during neighbor control",
+                "counts": _empty_bucket(),
+                "by_target": {},
+                "by_clause": {},
+                "mutants": [],
+                "survivors": [],
+            }
+        neighbor_rows.append({"id": cid, "status": nres.get("status"), "details": nres.get("details", {})})
+        if nres.get("status") != "pass":
+            return {
+                "status": "fail",
+                "reason": "neighbor_control_failed",
+                "oracle_digest": initial_oracle,
+                "summary": f"Adjacent positive control {cid!r} failed",
+                "counts": _empty_bucket(),
+                "by_target": {},
+                "by_clause": {},
+                "mutants": [],
+                "survivors": [],
+                "neighbor_controls": neighbor_rows,
+            }
+
+    counts = _empty_bucket()
+    by_target = {k: _empty_bucket() for k in sorted(VALID_TARGET_KINDS)}
+    by_clause: dict[str, dict[str, int]] = {}
+    rows: list[dict] = []
+    survivors: list[dict] = []
+    executed_budget = 0
+
+    for spec in mutants:
+        clause_bucket = by_clause.setdefault(spec.clause_id, _empty_bucket())
+        if oracle_digest_fn() != initial_oracle:
+            return {
+                "status": "fail",
+                "reason": "oracle_mutated_during_challenge",
+                "oracle_digest": initial_oracle,
+                "summary": f"Oracle digest mutated before mutant {spec.id!r}",
+                "counts": counts,
+                "by_target": by_target,
+                "by_clause": by_clause,
+                "mutants": rows,
+                "survivors": survivors,
+            }
+
+        outcome: str
+        witness: str | None = None
+        details: dict = {}
+
+        if spec.expectation == "known_equivalent":
+            if not isinstance(spec.justification, str) or not spec.justification.strip():
+                outcome = "infra_error"
+                details = {"error": "known_equivalent requires nonblank independent justification"}
+            else:
+                outcome = "equivalent"
+                details = {"justification": spec.justification.strip()}
+        elif max_mutants is not None and executed_budget >= max_mutants:
+            outcome = "not_run"
+            details = {"reason": "max_mutants_budget_exhausted"}
+        else:
+            executed_budget += 1
+            res = spec.runner()
+            if oracle_digest_fn() != initial_oracle:
+                return {
+                    "status": "fail",
+                    "reason": "oracle_mutated_during_challenge",
+                    "oracle_digest": initial_oracle,
+                    "summary": f"Oracle digest mutated while executing {spec.id!r}",
+                    "counts": counts,
+                    "by_target": by_target,
+                    "by_clause": by_clause,
+                    "mutants": rows,
+                    "survivors": survivors,
+                }
+            r_status = res.get("status")
+            witness = res.get("witness")
+            details = dict(res.get("details") or {})
+            if r_status == "compile_error":
+                outcome = "compile_error"
+            elif r_status == "timeout":
+                outcome = "timeout"
+            elif r_status == "infra_error":
+                outcome = "infra_error"
+            elif r_status == "pass":
+                outcome = "survived"
+            elif r_status == "fail":
+                if spec.expected_witness is not None and witness != spec.expected_witness:
+                    outcome = "wrong_witness"
+                    details["expected_witness"] = spec.expected_witness
+                else:
+                    outcome = "killed"
+            else:
+                outcome = "infra_error"
+                details["error"] = f"Unexpected mutant runner status: {r_status!r}"
+
+        counts[outcome] += 1
+        by_target[spec.target_kind][outcome] += 1
+        clause_bucket[outcome] += 1
+        row = {
+            "id": spec.id,
+            "target_kind": spec.target_kind,
+            "clause_id": spec.clause_id,
+            "expectation": spec.expectation,
+            "outcome": outcome,
+            "witness": witness,
+            "details": details,
+        }
+        rows.append(row)
+        if outcome in ("survived", "wrong_witness"):
+            survivors.append(row)
+
+    must_kill_rows = [r for r in rows if r["expectation"] == "must_kill"]
+    has_bad_must_kill = any(r["outcome"] in ("survived", "wrong_witness") for r in must_kill_rows)
+    has_incomplete_must_kill = any(
+        r["outcome"] in ("compile_error", "not_run", "timeout", "infra_error") for r in must_kill_rows
+    )
+    if has_bad_must_kill:
+        status = "fail"
+        reason = "must_kill_survivor_or_wrong_witness"
+    elif has_incomplete_must_kill:
+        status = "inconclusive"
+        reason = "incomplete_must_kill_execution"
+    else:
+        status = "pass"
+        reason = "all_must_kill_mutants_killed"
+
+    return {
+        "status": status,
+        "reason": reason,
+        "oracle_digest": initial_oracle,
+        "summary": (
+            f"killed={counts['killed']}, survived={counts['survived']}, "
+            f"wrong_witness={counts['wrong_witness']}, compile_error={counts['compile_error']}, "
+            f"equivalent={counts['equivalent']}, not_run={counts['not_run']}"
+        ),
+        "counts": counts,
+        "by_target": by_target,
+        "by_clause": by_clause,
+        "mutants": rows,
+        "survivors": survivors,
+        "neighbor_controls": neighbor_rows,
+        "baseline": base_res,
+    }

@@ -1,5 +1,7 @@
-"""Fixed-input checks for command-line programs."""
+"""Fixed-input and metamorphic checks for command-line programs."""
 
+from collections import Counter
+import json
 from pathlib import Path
 
 from .process import execute
@@ -7,8 +9,22 @@ from .process import execute
 _COMMANDS = {
     "golden": ("argv",),
     "differential": ("reference", "candidate"),
+    "metamorphic": ("argv",),
     "mutation": ("baseline", "mutated"),
 }
+_METAMORPHIC_RELATIONS = frozenset(
+    {"equal", "same_json", "same_sorted_lines", "append_len_plus_one", "durable_no_extra_post"}
+)
+
+
+def _strip_ignored(value, ignore_fields):
+    if not ignore_fields:
+        return value
+    if isinstance(value, dict):
+        return {k: _strip_ignored(v, ignore_fields) for k, v in value.items() if k not in ignore_fields}
+    if isinstance(value, list):
+        return [_strip_ignored(v, ignore_fields) for v in value]
+    return value
 
 
 def _cases(check):
@@ -32,6 +48,23 @@ def _cases(check):
     if not isinstance(cases, list) or not cases:
         raise ValueError("cases: expected a nonempty array of tables")
     for index, case in enumerate(cases, 1):
+        if kind == "metamorphic":
+            if (
+                not isinstance(case, dict)
+                or not isinstance(case.get("source_stdin"), str)
+                or not isinstance(case.get("followup_stdin"), str)
+            ):
+                raise ValueError(f"case {index}: expected source_stdin and followup_stdin strings")
+            rel = case.get("relation")
+            if rel not in _METAMORPHIC_RELATIONS:
+                raise ValueError(f"case {index}: unsupported metamorphic relation {rel!r}")
+            for bfield in ("precondition_met", "approved"):
+                if bfield in case and type(case[bfield]) is not bool:
+                    raise ValueError(f"case {index}: {bfield} must be boolean")
+            ignore = case.get("ignore_fields", [])
+            if not isinstance(ignore, list) or not all(isinstance(x, str) for x in ignore):
+                raise ValueError(f"case {index}: ignore_fields must be string list")
+            continue
         if not isinstance(case, dict) or not isinstance(case.get("stdin"), str):
             raise ValueError(f"case {index}: expected stdin string")
         if kind == "golden":
@@ -51,6 +84,52 @@ def _problem(run):
     if run["truncated"]:
         return "output truncated"
     return None
+
+
+def _judge_metamorphic(case, runs):
+    for key in ("source", "followup"):
+        problem = _problem(runs[key])
+        if problem:
+            return "inconclusive", f"{key}: {problem}"
+    src, fol = runs["source"], runs["followup"]
+    if src["code"] != 0 or fol["code"] != 0:
+        return "fail", "metamorphic subject exited non-zero"
+    rel = case["relation"]
+    ignore = set(case.get("ignore_fields", []))
+    if rel == "equal":
+        return (
+            ("pass", "equal output")
+            if src["stdout"] == fol["stdout"]
+            else ("fail", "metamorphic equality violated")
+        )
+    if rel == "same_sorted_lines":
+        left = sorted(src["stdout"].splitlines())
+        right = sorted(fol["stdout"].splitlines())
+        return ("pass", "same lines") if left == right else ("fail", "sorted line sets differ")
+    try:
+        left_json = _strip_ignored(json.loads(src["stdout"]), ignore)
+        right_json = _strip_ignored(json.loads(fol["stdout"]), ignore)
+    except json.JSONDecodeError as exc:
+        return "fail", f"invalid JSON output: {exc}"
+    if rel == "same_json":
+        return ("pass", "same JSON") if left_json == right_json else ("fail", "metamorphic JSON differs")
+    if rel == "append_len_plus_one":
+        if not isinstance(left_json, list) or not isinstance(right_json, list):
+            return "fail", "expected JSON lists for append_len_plus_one"
+        if len(right_json) != len(left_json) + 1:
+            return "fail", f"expected followup length {len(left_json) + 1}, got {len(right_json)}"
+        if not (Counter(map(repr, left_json)) <= Counter(map(repr, right_json))):
+            return "fail", "followup output missing source elements"
+        return "pass", "append_len_plus_one satisfied"
+    if rel == "durable_no_extra_post":
+        if not isinstance(left_json, dict) or not isinstance(right_json, dict):
+            return "fail", "expected JSON dicts for durable_no_extra_post"
+        if left_json.get("durable") != right_json.get("durable"):
+            return "fail", "durable observation changed on repeated recovery"
+        if int(left_json.get("submit_delta", 0)) != 0 or int(right_json.get("submit_delta", 0)) != 0:
+            return "fail", "extra POST submit recorded during reconcile"
+        return "pass", "durable observation preserved with zero extra submits"
+    return "inconclusive", f"unsupported relation: {rel}"
 
 
 def _judge(check, case, runs):
@@ -89,6 +168,65 @@ def behavior(check: dict, root: Path, out: Path) -> dict:
         cases = _cases(check)
     except ValueError as exc:
         return {"status": "inconclusive", "summary": str(exc), "count": 0, "details": {}}
+
+    if check["kind"] == "metamorphic":
+        if any(case.get("approved") is False for case in cases):
+            return {
+                "status": "inconclusive",
+                "summary": "Unapproved metamorphic transform rejected",
+                "count": 0,
+                "details": {"reason": "unapproved_transform"},
+            }
+        rows = []
+        evaluated = 0
+        non_identity = 0
+        for index, case in enumerate(cases, 1):
+            if not case.get("precondition_met", True):
+                rows.append({"case": index, "status": "skipped", "reason": "precondition_not_met"})
+                continue
+            evaluated += 1
+            if case["source_stdin"] != case["followup_stdin"]:
+                non_identity += 1
+            runs = {}
+            for key, stdin_key in (("source", "source_stdin"), ("followup", "followup_stdin")):
+                folder = out / f"{index}-{key}"
+                folder.mkdir(parents=True, exist_ok=True)
+                runs[key] = execute(
+                    check["argv"], root, folder, check.get("timeout", 60), stdin=case[stdin_key]
+                )
+            status, reason = _judge_metamorphic(case, runs)
+            rows.append(
+                {
+                    "case": index,
+                    "relation": case["relation"],
+                    "status": status,
+                    "reason": reason,
+                    "codes": {key: run["code"] for key, run in runs.items()},
+                }
+            )
+        if evaluated == 0:
+            return {
+                "status": "inconclusive",
+                "summary": "No metamorphic cases satisfied precondition",
+                "count": 0,
+                "details": {"reason": "no_precondition_satisfied", "cases": rows},
+            }
+        if non_identity == 0:
+            return {
+                "status": "inconclusive",
+                "summary": "All metamorphic source/followup inputs were identical",
+                "count": evaluated,
+                "details": {"reason": "all_transforms_identity", "cases": rows},
+            }
+        failed = sum(row["status"] == "fail" for row in rows)
+        unknown = sum(row["status"] == "inconclusive" for row in rows)
+        status = "fail" if failed else "inconclusive" if unknown else "pass"
+        return {
+            "status": status,
+            "summary": f"{evaluated} cases: {failed} failed, {unknown} inconclusive",
+            "count": evaluated,
+            "details": {"cases": rows},
+        }
 
     rows = []
     for index, case in enumerate(cases, 1):
