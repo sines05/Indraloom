@@ -3,7 +3,8 @@
 Indraloom separates **dynamic intelligence** (agents exploring, designing, and proposing solutions) from **deterministic evidence** (reproducible lab feedback, boundary gates, and regressions).
 
 ```text
-CLI / SDK ─┬── detect / suggest / catalog → stack detection + 36 built-in capabilities (native/assisted/guided)
+CLI / SDK ─┬── doctor / setup             → inspect missing optional extras/binaries and install Python/Playwright deps
+           ├── detect / suggest / catalog → stack detection + 36 built-in capabilities (native/assisted/guided)
            ├── lab                        → on-the-fly UI, mutation, fuzz, differential checks without indraloom.toml
            ├── crystallize / regressions  → lock discovered counterexamples into executable corpus
            ├── workflow / handoff         → composable DAGs (bugfix, refactor, feature, design-sprint, lifecycle, design)
@@ -12,7 +13,7 @@ CLI / SDK ─┬── detect / suggest / catalog → stack detection + 36 built
            ├── integrate / hook           → anti-laziness Stop/Git/CI gates + host configuration generator
            ├── attest / audit             → SHA-256 + optional HMAC-SHA256 verification attestations
            └── bench                      → paired command outcomes & guidance cost evaluation
-MCP ────────── 9 read-only tools (catalog, search, plan, explain, workflow_status, inspect, suggest, impact, handoff)
+MCP ────────── 10 read-only tools (catalog, search, plan, explain, workflow_status, inspect, doctor, suggest, impact, handoff)
 ```
 
 ## Verification Architecture (V1–V8 + Meta-Verification + Design)

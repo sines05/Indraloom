@@ -156,7 +156,8 @@ def _host_files(root: Path, host: str) -> list[dict]:
                 "kind": "text",
                 "content": (
                     "---\ndescription: Indraloom dynamic lab and verification boundary\nalwaysApply: true\n---\n\n"
-                    "Use Indraloom MCP (`inspect`, `suggest`, `plan`, `explain`) or CLI:\n"
+                    "Use Indraloom MCP (`inspect`, `doctor`, `suggest`, `plan`, `explain`) or CLI:\n"
+                    "- Run `indraloom doctor` (or `indraloom setup --for-project --apply`) if optional libraries/browsers are missing.\n"
                     "- Run `indraloom suggest` to see relevant capabilities and checks.\n"
                     "- Use `indraloom lab ...` for fast dynamic checks while iterating.\n"
                     "- Never claim completion without a fresh passing `indraloom verify` report.\n"

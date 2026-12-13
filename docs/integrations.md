@@ -32,8 +32,9 @@ indraloom integrate github-actions     # .github/workflows/indraloom.yml with --
 | `plan` | none | Full verification plan, not test results |
 | `explain` | `id` | One check from the full plan, including selection reasons |
 | `workflow_status` | `name` | Read-only progress snapshot |
-| `inspect` | none | Detected stack, adapters, workflows, and configured checks |
-| `suggest` | none | Stack- and diff-driven capabilities, workflows, and next actions |
+| `inspect` | none | Detected stack, adapters, workflows, configured checks, and missing dependencies |
+| `doctor` | none | Live check of optional Python extras (`hypothesis`, `Pillow`, `playwright`) and external binaries |
+| `suggest` | none | Stack- and diff-driven capabilities, workflows, environment readiness, and next actions |
 | `impact` | `base` | Reverse dependency graph for Python and JS/TS changes |
 | `handoff` | `name` | Bounded read-only brief for the next ready workflow step |
 

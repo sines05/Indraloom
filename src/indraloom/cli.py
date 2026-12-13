@@ -154,6 +154,18 @@ def parser():
     ig.add_argument("--write", action="store_true", help="write/merge configuration files in project")
     hk = commands.add_parser("hook", help="run anti-laziness verification gate for agent/git hooks")
     hk.add_argument("event", choices=["stop", "pre-commit", "pre-push"])
+    dc = commands.add_parser("doctor", help="inspect Python extras and external binaries for this project")
+    dc.add_argument("--strict", action="store_true", help="require all optional capabilities too")
+    su = commands.add_parser("setup", help="plan or install missing Python/Playwright dependencies")
+    su.add_argument("targets", nargs="*", help="capability or adapter names (e.g. property, browser)")
+    su.add_argument(
+        "--for-project", action="store_true", help="target only capabilities required by indraloom.toml"
+    )
+    su.add_argument(
+        "--all", action="store_true", dest="all_python", help="target all auto-installable Python extras"
+    )
+    su.add_argument("--apply", action="store_true", help="execute planned installation commands")
+    su.add_argument("--force-chromium", action="store_true", help="reinstall Playwright Chromium binary")
     commands.add_parser("mcp", help="serve discovery and planning via stdio")
     return p
 
@@ -220,7 +232,9 @@ def dispatch(a):
         }
     if cmd == "inspect":
         from .detect import detect_stack
+        from .doctor import doctor
 
+        doc = doctor(root)
         return {
             "version": __version__,
             "stack": detect_stack(root),
@@ -228,6 +242,8 @@ def dispatch(a):
             "adapters": sorted(KINDS),
             "workflows": [w["name"] for w in list_workflows(root)],
             "checks": list(load(root)["checks"]) if (root / "indraloom.toml").exists() else [],
+            "missing_for_project": doc["missing_for_project"],
+            "missing_optional": doc["missing_optional"],
         }
     if cmd == "search":
         return [
@@ -341,6 +357,23 @@ def dispatch(a):
         from .integrate import hook_run
 
         return hook_run(root, a.event)
+    if cmd == "doctor":
+        from .doctor import doctor
+
+        report = doctor(root)
+        ok = report["ready_for_project"] and (not a.strict or not report["missing_optional"])
+        return {**report, "status": "pass" if ok else "inconclusive"}
+    if cmd == "setup":
+        from .doctor import setup_env
+
+        return setup_env(
+            root,
+            a.targets or None,
+            for_project=a.for_project,
+            all_python=a.all_python,
+            apply=a.apply,
+            force_chromium=a.force_chromium,
+        )
     if cmd == "mcp":
         from .mcp import serve
 
@@ -365,7 +398,7 @@ def main(argv=None):
         status = "pass"
         if args.command in ("run", "verify"):
             status = result["decision"]["status"]
-        elif args.command in ("bench", "replay", "hook"):
+        elif args.command in ("bench", "replay", "hook", "doctor", "setup"):
             status = result["status"]
         elif args.command == "lab":
             status = result["result"]["status"]
@@ -379,7 +412,7 @@ def main(argv=None):
             print(f"{status.upper()} [{result['plan']['scope']}] .indraloom/runs/{result['run']}/report.json")
         else:
             print(json.dumps(result, ensure_ascii=True, indent=None if args.json else 2, allow_nan=False))
-        return {"pass": 0, "fail": 1}.get(status, 2)
+        return {"pass": 0, "planned": 0, "fail": 1}.get(status, 2)
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.SubprocessError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc), "status": "inconclusive"}))

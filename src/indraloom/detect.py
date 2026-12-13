@@ -226,10 +226,22 @@ def suggest(root: Path, base: str | None = None, limit: int = 6) -> dict:
     if stack["layout"]["has_regressions"]:
         next_actions.append("indraloom verify  # replays crystallized regressions")
 
+    from .doctor import doctor
+
+    doc = doctor(root)
+    env_summary = {
+        "ready_for_project": doc["ready_for_project"],
+        "missing_for_project": doc["missing_for_project"],
+        "recommended_command": doc["recommended_command"],
+    }
+    if doc["missing_for_project"] and doc["recommended_command"]:
+        next_actions.insert(0, doc["recommended_command"])
+
     return {
         "stack": stack,
         "base": effective_base,
         "changed": changed,
+        "environment": env_summary,
         "suggested_capabilities": suggested_capabilities,
         "suggested_workflows": suggested_workflows,
         "next_actions": next_actions,

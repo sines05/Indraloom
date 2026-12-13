@@ -26,6 +26,7 @@ _TOOLS = {
         ("explain", "Explain why the full plan includes a check ID.", ["id"]),
         ("workflow_status", "Show ready steps and progress for a named workflow.", ["name"]),
         ("inspect", "Detect project stack, available adapters, workflows, and configured checks.", []),
+        ("doctor", "Inspect installed optional Python extras and external tool binaries.", []),
         ("suggest", "Suggest capabilities, workflows, and next actions from stack and git diff.", []),
         ("impact", "Inspect changed files and reverse Python/JS/TS dependency graph.", ["base"]),
         ("handoff", "Preview a bounded read-only brief for the next ready workflow step.", ["name"]),
@@ -46,8 +47,10 @@ def _call(root: Path, name: str, args: dict):
         from .catalog import catalog
         from .config import KINDS, load
         from .detect import detect_stack
+        from .doctor import doctor
         from .workflow import list_workflows
 
+        doc = doctor(root)
         return {
             "version": __version__,
             "stack": detect_stack(root),
@@ -55,7 +58,13 @@ def _call(root: Path, name: str, args: dict):
             "adapters": sorted(KINDS),
             "workflows": [w["name"] for w in list_workflows(root)],
             "checks": list(load(root)["checks"]) if (root / "indraloom.toml").exists() else [],
+            "missing_for_project": doc["missing_for_project"],
+            "missing_optional": doc["missing_optional"],
         }
+    if name == "doctor":
+        from .doctor import doctor
+
+        return doctor(root)
     if name == "suggest":
         from .detect import suggest
 

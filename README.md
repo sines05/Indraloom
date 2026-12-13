@@ -10,6 +10,7 @@ Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Inte
 
 ```sh
 uv sync --locked
+uv run --no-sync indraloom doctor
 uv run --no-sync indraloom inspect
 uv run --no-sync indraloom suggest
 uv run --no-sync indraloom show design.layout-responsive --level assisted
@@ -19,7 +20,7 @@ uv run --no-sync indraloom verify -j 2
 
 For ad-hoc experimentation without an `indraloom.toml` policy, use `indraloom lab` (`ui`, `mutate`, `fuzz`, `diff`, `check`) and lock discovered failures into `.indraloom/regressions/` with `indraloom crystallize`. For project-wide enforcement, configure `indraloom.toml` via `indraloom init` and run `indraloom verify`.
 
-To install locally use `uv tool install .` or `python -m pip install .` (add `[property,visual,browser]` extras for Hypothesis, Pillow, and Playwright). Core uses the Python standard library exclusively.
+To install locally use `uv tool install .` or `python -m pip install .` (add `[property,visual,browser]` extras for Hypothesis, Pillow, and Playwright, or run `indraloom doctor` and `indraloom setup --for-project --apply` to inspect and install missing extras into the active environment). Core uses the Python standard library exclusively.
 
 ## Choose a surface
 

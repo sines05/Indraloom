@@ -51,6 +51,7 @@ class IntegrationTests(unittest.TestCase):
                 "explain",
                 "workflow_status",
                 "inspect",
+                "doctor",
                 "suggest",
                 "impact",
                 "handoff",
@@ -71,6 +72,7 @@ class IntegrationTests(unittest.TestCase):
                 call("explain", id="lint"),
                 call("workflow_status", name="lifecycle"),
                 call("inspect"),
+                call("doctor"),
                 call("suggest"),
                 call("handoff", name="lifecycle"),
                 call("explain", id="missing"),
@@ -78,7 +80,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(results.pop()["result"]["isError"])
         for item in results:
             self.assertFalse(item["result"]["isError"], item)
-        entries, hits, plan, check, status, inspected, suggested, pkt = [
+        entries, hits, plan, check, status, inspected, doc, suggested, pkt = [
             json.loads(r["result"]["content"][0]["text"]) for r in results
         ]
         self.assertIn(hits[0], entries)
@@ -86,6 +88,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(plan["checks"], [check])
         self.assertIn("ready", status)
         self.assertEqual(inspected["checks"], ["lint"])
+        self.assertTrue(doc["ready_for_project"])
         self.assertIn("suggested_capabilities", suggested)
         self.assertEqual(pkt["step"], "discover")
         self.assertEqual(list(self.root.iterdir()), [config])
