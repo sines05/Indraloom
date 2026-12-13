@@ -1,9 +1,10 @@
-"""Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains, lifecycle, obligations)."""
+"""Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains, lifecycle, trace, mining, effects)."""
 
 from .analyze import AnalysisLimits, Analyzer, PythonASTAnalyzer, analyze_project, run_external_analyzer
 from .assess import POLICY_RULES_VERSION, assess_risk
 from .discover import discover_invariants, load_intent_sources
 from .domains import AbsVal, Interval, interpret_function
+from .effects import classify_external_operations, reconcile_effects
 from .flow import (
     CFG,
     CFGBlock,
@@ -30,6 +31,7 @@ from .lifecycle import (
     supersede_invariant,
     verify_approval,
 )
+from .mining import crystallize_refutation, import_historical_bugs, mine_invariants
 from .obligations import MANIFEST_SCHEMA, evaluate_obligations, load_assurance_manifest
 from .records import (
     DAG_EDGE_TYPES,
@@ -45,8 +47,23 @@ from .records import (
     validate_record,
 )
 from .store import AssuranceStore, build_reverse_index, compute_freshness, safe_load_record
+from .trace import (
+    ALLOWED_ATTRIBUTE_KEYS,
+    EVENT_KINDS,
+    TraceRecorder,
+    TracedFakeTransport,
+    TracedSQLiteConnection,
+    VirtualClock,
+    import_otel_spans,
+    load_jsonl,
+    redact_text,
+    sanitize_attributes,
+    sys_monitoring_tracer,
+    validate_trace,
+)
 
 __all__ = [
+    "ALLOWED_ATTRIBUTE_KEYS",
     "ASSURANCE_STATES",
     "AbsVal",
     "AnalysisLimits",
@@ -58,22 +75,29 @@ __all__ = [
     "CONTENT_STATES",
     "DAG_EDGE_TYPES",
     "EDGE_TYPES",
+    "EVENT_KINDS",
     "Interval",
     "MANIFEST_SCHEMA",
     "POLICY_RULES_VERSION",
     "PythonASTAnalyzer",
     "RECORD_TYPES",
     "SCHEMA_VERSION",
+    "TraceRecorder",
+    "TracedFakeTransport",
+    "TracedSQLiteConnection",
+    "VirtualClock",
     "analyze_project",
     "approve_invariant",
     "assess_risk",
     "build_cfg",
     "build_reverse_index",
     "canonicalize_record",
+    "classify_external_operations",
     "compute_def_use",
     "compute_dominators",
     "compute_freshness",
     "compute_postdominators",
+    "crystallize_refutation",
     "diff_semantic_surface",
     "discover_invariants",
     "dumps_strict",
@@ -81,22 +105,31 @@ __all__ = [
     "expire_invariant",
     "explain_paths",
     "find_sccs",
+    "import_historical_bugs",
+    "import_otel_spans",
     "interpret_function",
     "load_assurance_manifest",
     "load_external_approval",
     "load_intent_sources",
+    "load_jsonl",
     "loads_strict",
+    "mine_invariants",
     "normalize_rel_path",
+    "reconcile_effects",
     "record_digest",
+    "redact_text",
     "reject_candidate",
     "review_candidate",
     "run_external_analyzer",
     "safe_load_record",
+    "sanitize_attributes",
     "set_assurance_state",
     "slice_side_effects",
     "submit_candidate",
     "supersede_invariant",
+    "sys_monitoring_tracer",
     "validate_graph",
     "validate_record",
+    "validate_trace",
     "verify_approval",
 ]

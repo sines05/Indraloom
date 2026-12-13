@@ -78,6 +78,7 @@ def execute(
     env: dict | None = None,
     stdin: str | None = None,
     sandbox: str | None = None,
+    redact_sentinels: list[str] | None = None,
 ) -> dict:
     result = dict(code=None, stdout="", stderr="", timed_out=False, error=None, truncated=False)
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
@@ -129,8 +130,14 @@ def execute(
         for name, buf in buffers.items():
             result["truncated"] |= len(buf) > LOG_LIMIT
             raw = buf[:LOG_LIMIT]
+            text = raw.decode("utf-8", errors="replace")
+            if redact_sentinels:
+                from .assurance.trace import redact_text
+
+                text = redact_text(text, sentinels=redact_sentinels)
+                raw = text.encode("utf-8")
             (logs / f"{name}.log").write_bytes(raw)
-            result[name] = raw.decode("utf-8", errors="replace")
+            result[name] = text
     except (OSError, TypeError, ValueError, OverflowError) as exc:
         result["error"] = str(exc)
     return result

@@ -251,7 +251,7 @@ def regression(check: dict, root: Path, out: Path) -> dict:
             if kind in ("property", "stateful", "fault"):
                 _safe_rel(root, case["driver"], ".py")
                 res = replay(
-                    {"kind": kind, "driver": case["driver"], "timeout": timeout},
+                    {"id": cid, "kind": kind, "driver": case["driver"], "timeout": timeout},
                     root,
                     case_out,
                     case["request"],
