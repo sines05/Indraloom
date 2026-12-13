@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from .core import digest, require_pass
+from .core import _runs, digest, require_pass
 
 
 def _git_head(root: Path) -> str | None:
@@ -86,12 +86,14 @@ def verify_attestation(
     root: Path,
     attestation_path: Path,
     *,
+    expected_report: str | Path | None = None,
     key_env: str | None = None,
     policy_pin: str | None = None,
     require_fresh: bool = True,
 ) -> dict:
-    """Verify an attestation payload, optional HMAC signature, policy pin, and run freshness."""
+    """Verify an attestation payload, report binding, optional HMAC signature, policy pin, and run freshness."""
     root = root.resolve()
+    runs_dir = _runs(root)
     att_file = attestation_path if attestation_path.is_absolute() else (root / attestation_path)
     att_resolved = att_file.resolve(strict=True)
     record = json.loads(att_resolved.read_text(encoding="utf-8"))
@@ -119,9 +121,29 @@ def verify_attestation(
     if not isinstance(report_rel, str):
         raise ValueError("Missing report_path in attestation")
     report_file = (root / report_rel).resolve(strict=True)
+    if report_file.parent.parent != runs_dir or report_file.name != "report.json":
+        raise ValueError("Attestation report_path must be .indraloom/runs/<run>/report.json")
     actual_sha = hashlib.sha256(report_file.read_bytes()).hexdigest()
     if actual_sha != payload.get("report_sha256"):
         raise ValueError("Referenced report digest mismatch")
+
+    if expected_report is not None:
+        expected_file = (root / expected_report).resolve(strict=True)
+        if expected_file.parent.parent != runs_dir or expected_file.name != "report.json":
+            raise ValueError("Expected .indraloom/runs/<run>/report.json")
+        expected_sha = hashlib.sha256(expected_file.read_bytes()).hexdigest()
+        expected_obj = json.loads(expected_file.read_text(encoding="utf-8"))
+        expected_plan = expected_obj.get("plan", {}) if isinstance(expected_obj, dict) else {}
+        if (
+            report_file != expected_file
+            or payload.get("report_sha256") != expected_sha
+            or actual_sha != expected_sha
+            or payload.get("run") != expected_obj.get("run")
+            or payload.get("policy_sha256") != expected_plan.get("policy")
+            or payload.get("plan_digest") != expected_plan.get("digest")
+        ):
+            raise ValueError("Attestation does not match the audited report")
+
     if require_fresh:
         require_pass(root, report_rel)
 

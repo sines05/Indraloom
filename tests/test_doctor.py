@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from indraloom.cli import main
+from indraloom.config import load
 from indraloom.detect import suggest
 from indraloom.doctor import doctor, setup_env
 
@@ -117,3 +118,50 @@ class DoctorAndSetupTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(rep["ready_for_project"])
             self.assertEqual(doctor(self.root)["missing_for_project"], [])
+
+    def test_plugin_requires_propagates_to_doctor_and_validates(self):
+        (self.root / "indraloom.toml").write_text(
+            'version = 1\n[[checks]]\nid = "unit"\nkind = "plugin"\nargv = ["python", "s.py"]\n'
+            'requires = ["property", "browser"]\n',
+            encoding="utf-8",
+        )
+        with (
+            patch("importlib.util.find_spec", return_value=None),
+            patch("shutil.which", return_value=None),
+            patch("indraloom.doctor._has_chromium", return_value=(False, None)),
+        ):
+            rep = doctor(self.root)
+            self.assertFalse(rep["ready_for_project"])
+            self.assertEqual(rep["missing_for_project"], ["property", "browser"])
+
+        (self.root / "indraloom.toml").write_text(
+            'version = 1\n[[checks]]\nid = "unit"\nkind = "plugin"\nargv = ["python", "s.py"]\n'
+            'requires = ["nonexistent"]\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown capability"):
+            load(self.root)
+
+    def test_doctor_deep_probe_states(self):
+        with (
+            patch("importlib.util.find_spec", return_value=object()),
+            patch("shutil.which", return_value="/usr/bin/tool"),
+            patch("indraloom.doctor._has_chromium", return_value=(True, "/usr/bin/google-chrome")),
+            patch("indraloom.doctor._probe_browser_operational", return_value=(True, None)),
+        ):
+            ok_rep = doctor(self.root, deep=True)
+            browser = next(c for c in ok_rep["capabilities"] if c["id"] == "browser")
+            self.assertEqual(browser["state"], "OPERATIONAL")
+            self.assertTrue(browser["available"])
+
+        with (
+            patch("importlib.util.find_spec", return_value=object()),
+            patch("shutil.which", return_value="/usr/bin/tool"),
+            patch("indraloom.doctor._has_chromium", return_value=(True, "/usr/bin/google-chrome")),
+            patch("indraloom.doctor._probe_browser_operational", return_value=(False, "Protocol error")),
+        ):
+            bad_rep = doctor(self.root, deep=True)
+            browser = next(c for c in bad_rep["capabilities"] if c["id"] == "browser")
+            self.assertEqual(browser["state"], "BROKEN")
+            self.assertFalse(browser["available"])
+            self.assertIn("probe:Protocol error", browser["missing"])

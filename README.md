@@ -2,15 +2,15 @@
 
 **Let intelligence create. Let evidence decide.**
 
-Indraloom is a local-first engineering runtime for coding agents and humans covering the full SDLC, UI/design verification, 8-layer testing and formal verification (V1–V8), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v1.0.0.
+Indraloom is a local-first engineering runtime for coding agents and humans covering the full SDLC, UI/design verification, 8-layer testing and formal verification (V1–V8), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v1.0.1.
 
 Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Intelligence stays dynamic and free while evidence at the boundary remains objective, replayable, and tamper-evident.
 
 ## Quick start
 
 ```sh
-uv sync --locked
-uv run --no-sync indraloom doctor
+uv sync --locked --all-extras   # omit --all-extras for stdlib core only
+uv run --no-sync indraloom doctor --deep
 uv run --no-sync indraloom inspect
 uv run --no-sync indraloom suggest
 uv run --no-sync indraloom show design.layout-responsive --level assisted
@@ -18,9 +18,9 @@ uv run --no-sync indraloom lab ui examples/design_system/index.html
 uv run --no-sync indraloom verify -j 2
 ```
 
-For ad-hoc experimentation without an `indraloom.toml` policy, use `indraloom lab` (`ui`, `mutate`, `fuzz`, `diff`, `check`) and lock discovered failures into `.indraloom/regressions/` with `indraloom crystallize`. For project-wide enforcement, configure `indraloom.toml` via `indraloom init` and run `indraloom verify`.
+For ad-hoc experimentation without an `indraloom.toml` policy, use `indraloom lab` (`ui`, `mutate`, `fuzz`, `diff`, `check`) and lock discovered failures into `.indraloom/regressions/` with `indraloom crystallize`. For project-wide enforcement, configure `indraloom.toml` via `indraloom init` and run `indraloom verify`. Checks that depend on optional extras inside custom plugins can declare `requires = ["property", "visual", "browser"]` so `indraloom doctor` and `indraloom verify` agree on readiness.
 
-To install locally use `uv tool install .` or `python -m pip install .` (add `[property,visual,browser]` extras for Hypothesis, Pillow, and Playwright, or run `indraloom doctor` and `indraloom setup --for-project --apply` to inspect and install missing extras into the active environment). Core uses the Python standard library exclusively.
+To install locally use `uv tool install .` or `python -m pip install .` (add `[property,visual,browser]` extras for Hypothesis, Pillow, and Playwright, or run `indraloom doctor` and `indraloom setup --for-project --apply` to inspect and install missing extras into the active environment). Core uses the Python standard library exclusively; coding agents still remain responsible for authoring domain invariants, test oracles, drivers, and formal models.
 
 ## Choose a surface
 

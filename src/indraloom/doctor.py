@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from .config import load
 
@@ -126,6 +127,16 @@ _ALIASES = {
 }
 
 
+def resolve_requirement(name: str) -> str:
+    """Resolve a capability or adapter alias to a canonical doctor capability ID."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Invalid requirement name: {name!r}")
+    key = _ALIASES.get(name.strip().lower())
+    if not key:
+        raise ValueError(f"Unknown capability or adapter target: {name!r}")
+    return key
+
+
 def _checkout_root() -> Path | None:
     repo = Path(__file__).resolve().parents[2]
     if (repo / "pyproject.toml").is_file() and (repo / "src" / "indraloom").is_dir():
@@ -145,8 +156,52 @@ def _has_chromium() -> tuple[bool, str | None]:
     if cache.is_dir():
         for entry in sorted(cache.iterdir()):
             if entry.name.startswith("chromium") and entry.is_dir():
-                return True, str(entry)
+                for candidate in (
+                    entry / "chrome-linux" / "chrome",
+                    entry / "chrome-linux64" / "chrome",
+                    entry / "chrome-headless-shell-linux64" / "chrome-headless-shell",
+                ):
+                    if candidate.is_file():
+                        return True, str(candidate)
     return False, None
+
+
+def _probe_browser_operational(timeout: float = 20) -> tuple[bool, str | None]:
+    """Launch Chromium via Playwright, render HTML, and verify screenshot PNG output."""
+    browser_mod = Path(__file__).resolve().with_name("_browser.py")
+    script = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "spec = importlib.util.spec_from_file_location('pw_launch', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "shot = Path(sys.argv[2])\n"
+        "with sync_playwright() as pw:\n"
+        "    b = mod._launch_browser(pw)\n"
+        "    page = b.new_page(viewport={'width': 320, 'height': 200}, reduced_motion='reduce')\n"
+        "    page.set_content('<!doctype html><html lang=\"en\"><title>Probe</title><h1>OK</h1></html>')\n"
+        "    page.screenshot(path=shot, animations='disabled')\n"
+        "    page.close()\n"
+        "    b.close()\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="indraloom-probe-") as tmp:
+        shot = Path(tmp) / "probe.png"
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script, str(browser_mod), str(shot)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, str(exc)
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+            return False, msg[:240]
+        if not shot.is_file() or shot.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+            return False, "Browser did not produce a valid PNG screenshot"
+    return True, None
 
 
 def _project_requirements(root: Path) -> set[str]:
@@ -158,6 +213,8 @@ def _project_requirements(root: Path) -> set[str]:
     except (OSError, ValueError):
         return required
     for c in checks.values():
+        for req in c.get("requires", []):
+            required.add(resolve_requirement(req))
         kind = c["kind"]
         if kind == "hypothesis":
             required.add("property")
@@ -196,8 +253,8 @@ def _format_cmd(argv: list[str]) -> str:
     return " ".join(shlex.quote(part) for part in argv)
 
 
-def doctor(root: Path) -> dict:
-    """Inspect Python optional extras and external binaries without executing project code."""
+def doctor(root: Path, *, deep: bool = False) -> dict:
+    """Inspect Python optional extras and external binaries; optionally probe browser screenshot health."""
     root = root.resolve()
     installer = "uv" if shutil.which("uv") else "pip"
     required = _project_requirements(root)
@@ -214,6 +271,7 @@ def doctor(root: Path) -> dict:
         missing_parts: list[str] = []
         install_cmds: list[str] = []
         location: str | None = None
+        state = "NOT_INSTALLED"
 
         if spec["kind"] in ("python", "python+browser"):
             mod_ok = importlib.util.find_spec(spec["module"]) is not None
@@ -228,6 +286,21 @@ def doctor(root: Path) -> dict:
                     install_cmds.append(
                         _format_cmd([sys.executable, "-m", "playwright", "install", "chromium"])
                     )
+                if mod_ok and browser_ok:
+                    if deep:
+                        op_ok, op_err = _probe_browser_operational()
+                        if op_ok:
+                            state = "OPERATIONAL"
+                        else:
+                            state = "BROKEN"
+                            missing_parts.append(f"probe:{op_err}")
+                            install_cmds.append("indraloom setup browser --force-chromium --apply")
+                    else:
+                        state = "EXECUTABLE"
+                elif mod_ok or browser_ok:
+                    state = "INSTALLED"
+            elif mod_ok:
+                state = "OPERATIONAL"
             available = not missing_parts
         else:
             found = shutil.which(spec["binary"])
@@ -235,6 +308,7 @@ def doctor(root: Path) -> dict:
                 found = shutil.which(spec["alt_binary"])
             location = found
             available = found is not None
+            state = "EXECUTABLE" if available else "NOT_INSTALLED"
             if not available:
                 missing_parts.append(f"binary:{spec['binary']}")
                 install_cmds.append(spec["manual_hint"])
@@ -252,6 +326,7 @@ def doctor(root: Path) -> dict:
                 "id": cid,
                 "adapters": spec["adapters"],
                 "available": available,
+                "state": state,
                 "required_by_project": req,
                 "auto_installable": spec["auto_installable"],
                 "missing": missing_parts,
@@ -267,6 +342,7 @@ def doctor(root: Path) -> dict:
         "executable": sys.executable,
         "installer": installer,
         "in_virtualenv": in_venv,
+        "deep": deep,
         "ready_for_project": not missing_for_project,
         "missing_for_project": missing_for_project,
         "missing_optional": missing_optional,
@@ -281,9 +357,7 @@ def _resolve_targets(
     if targets:
         resolved = []
         for raw in targets:
-            key = _ALIASES.get(raw.strip().lower())
-            if not key:
-                raise ValueError(f"Unknown capability or adapter target: {raw!r}")
+            key = resolve_requirement(raw)
             if key not in resolved:
                 resolved.append(key)
         return resolved

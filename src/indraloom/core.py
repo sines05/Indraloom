@@ -90,12 +90,15 @@ def changes(root, base):
     return sorted({os.fsdecode(p) for p in data.split(b"\0") if p})
 
 
-def plan(root: Path, base: str | None = None) -> dict:
+def plan(root: Path, base: str | None = None, *, changed_override: list[str] | None = None) -> dict:
     root = root.resolve()
     before = digest(dict(_inputs(root)))
     config = load(root)
     checks, contracts = config["checks"], config["contracts"]
-    changed = changes(root, base) if base else []
+    if changed_override is not None:
+        changed = sorted(set(changed_override))
+    else:
+        changed = changes(root, base) if base else []
     affected = changed
     uncertain = False
     if any(p.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) for p in changed):
@@ -131,7 +134,7 @@ def plan(root: Path, base: str | None = None) -> dict:
         or set(affected) - matched
         or any(p == "indraloom.toml" or p.startswith(".indraloom/") for p in changed)
     )
-    if not base or not changed or fallback:
+    if (not base and changed_override is None) or not changed or fallback:
         active = list(contracts)
         for n in checks:
             select(n, "full plan" if not fallback else "unmapped or policy change")
@@ -246,12 +249,21 @@ def _runs(root):
     return path
 
 
-def run(root: Path, base: str | None = None, jobs: int = 1, *, policy_pin: str | None = None) -> dict:
+def run(
+    root: Path,
+    base: str | None = None,
+    jobs: int = 1,
+    *,
+    policy_pin: str | None = None,
+    changed_override: list[str] | None = None,
+) -> dict:
     root = root.resolve()
     if not 1 <= jobs <= 32:
         raise ValueError("jobs must be in 1..32")
-    p = plan(root, base)
-    if policy_pin is not None and (base is not None or p["policy"] != policy_pin):
+    p = plan(root, base, changed_override=changed_override)
+    if policy_pin is not None and (
+        base is not None or changed_override is not None or p["policy"] != policy_pin
+    ):
         raise ValueError("Policy pin mismatch or scoped run requested; no checks started")
     config = load(root)
     if digest(config) != p["policy"] or digest(dict(_inputs(root))) != p["subject"]:

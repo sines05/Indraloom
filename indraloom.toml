@@ -4,7 +4,8 @@ version = 1
 id = "unit"
 kind = "plugin"
 argv = ["python", "scripts/suite.py"]
-min_count = 110
+requires = ["property", "visual", "browser"]
+min_count = 120
 timeout = 180
 
 [[checks]]

@@ -91,3 +91,72 @@ class IntegrateAndHookTests(unittest.TestCase):
         res = hook_run(self.root, "pre-push")
         self.assertEqual(res["status"], "pass")
         self.assertEqual(res["scope"], "full")
+
+    def test_pre_commit_verifies_git_index_not_working_tree(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        prog = "from pathlib import Path; assert Path('data.txt').read_text() == 'ok'"
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+        (self.root / "indraloom.toml").write_text(
+            f'version = 1\n[[checks]]\nid = "chk"\nkind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', prog])}\n",
+            encoding="utf-8",
+        )
+        git("add", "data.txt", "indraloom.toml")
+        git("commit", "-m", "init")
+
+        # Stage bad, then restore working tree to ok -> pre-commit MUST FAIL on staged index
+        (self.root / "data.txt").write_text("bad", encoding="utf-8")
+        git("add", "data.txt")
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+        res_bad_index = hook_run(self.root, "pre-commit")
+        self.assertEqual(res_bad_index["status"], "fail", res_bad_index)
+        self.assertEqual(res_bad_index["action"], "block")
+        self.assertTrue(res_bad_index["verified_target"].startswith("index:"))
+
+        # Stage ok, then dirty working tree to bad -> pre-commit MUST PASS on staged index
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+        git("add", "data.txt")
+        (self.root / "data.txt").write_text("bad", encoding="utf-8")
+        res_good_index = hook_run(self.root, "pre-commit")
+        self.assertEqual(res_good_index["status"], "pass", res_good_index)
+        self.assertEqual(res_good_index["action"], "allow")
+
+    def test_pre_push_verifies_committed_snapshot_not_working_tree(self):
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        prog = "from pathlib import Path; assert Path('data.txt').read_text() == 'ok'"
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+        (self.root / "indraloom.toml").write_text(
+            f'version = 1\n[[checks]]\nid = "chk"\nkind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', prog])}\n",
+            encoding="utf-8",
+        )
+        git("add", "data.txt", "indraloom.toml")
+        git("commit", "-m", "good")
+        good_oid = git("rev-parse", "HEAD")
+
+        # Commit bad, then make working tree look ok -> pre-push MUST FAIL on committed snapshot
+        (self.root / "data.txt").write_text("bad", encoding="utf-8")
+        git("add", "data.txt")
+        git("commit", "-m", "bad")
+        (self.root / "data.txt").write_text("ok", encoding="utf-8")
+
+        res_bad = hook_run(self.root, "pre-push")
+        self.assertEqual(res_bad["status"], "fail", res_bad)
+        self.assertEqual(res_bad["action"], "block")
+        self.assertTrue(res_bad["verified_target"].startswith("commit:"))
+
+        # Explicitly checking the earlier good commit passes
+        res_good = hook_run(self.root, "pre-push", refs=[good_oid])
+        self.assertEqual(res_good["status"], "pass", res_good)

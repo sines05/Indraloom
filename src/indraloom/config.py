@@ -74,9 +74,14 @@ def validate_check(name: str, c: dict) -> list[str]:
     kind = c.get("kind")
     if not isinstance(kind, str) or kind not in KINDS:
         raise ValueError(f"{name}: unsupported check kind")
-    extra = set(c) - {"id", "kind", "needs", "min_count", "timeout"} - set(FIELDS[kind].split())
+    extra = set(c) - {"id", "kind", "needs", "min_count", "timeout", "requires"} - set(FIELDS[kind].split())
     if extra:
         raise ValueError(f"{name}: unknown check fields {sorted(extra)}")
+    if "requires" in c:
+        from .doctor import resolve_requirement
+
+        for req in strings(c.get("requires"), name + ".requires", allow_empty=True):
+            resolve_requirement(req)
     timeout = c.get("timeout", 60)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"{name}: timeout must be finite and positive")

@@ -8,11 +8,13 @@ import sys
 
 
 def _launch_browser(pw):
+    custom = os.environ.get("INDRALOOM_CHROMIUM")
+    if custom and Path(custom).is_file():
+        return pw.chromium.launch(executable_path=custom)
     try:
         return pw.chromium.launch()
     except Exception:
         for candidate in (
-            os.environ.get("INDRALOOM_CHROMIUM"),
             shutil.which("google-chrome"),
             shutil.which("chromium"),
             shutil.which("chromium-browser"),

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+from tempfile import TemporaryDirectory
 
 from .core import _runs, plan, require_pass, run
 
@@ -48,11 +52,160 @@ def _has_git_head(root: Path) -> bool:
         return False
 
 
-def hook_run(root: Path, event: str) -> dict:
+def _extract_git_tree(root: Path, treeish: str, dest: Path) -> None:
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar", treeish],
+        cwd=root,
+        capture_output=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise ValueError(proc.stderr.decode(errors="replace").strip() or f"git archive failed for {treeish}")
+    dest_root = dest.resolve()
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tf:
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe archive member path: {member.name}")
+            if member.isdev():
+                raise ValueError(f"Unsupported device member in git archive: {member.name}")
+            if member.islnk() or member.issym():
+                link_target = (
+                    (dest_root / rel.parent / member.linkname).resolve()
+                    if member.issym()
+                    else (dest_root / member.linkname).resolve()
+                )
+                if not link_target.is_relative_to(dest_root):
+                    raise ValueError(f"Escaping symlink in git archive: {member.name}")
+            target = (dest_root / rel).resolve()
+            if not target.is_relative_to(dest_root) and target != dest_root:
+                raise ValueError(f"Escaping archive path: {member.name}")
+            tf.extract(member, dest_root, set_attrs=False)
+
+
+def _staged_changes(root: Path) -> list[str] | None:
+    if not _has_git_head(root):
+        return None
+    res = subprocess.run(
+        ["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--"],
+        cwd=root,
+        capture_output=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise ValueError(res.stderr.decode(errors="replace").strip() or "git diff --cached failed")
+    return sorted({os.fsdecode(p) for p in res.stdout.split(b"\0") if p})
+
+
+def _result_from_report(
+    event: str, report: dict, *, reused: bool = False, verified_target: str | None = None
+) -> dict:
+    decision = report["decision"]
+    status = decision["status"]
+    out = {
+        "event": event,
+        "status": status,
+        "action": "allow" if status == "pass" else "block",
+        "reused": reused,
+        "run": report["run"],
+        "scope": report["plan"]["scope"],
+        "failed": decision["failed"],
+        "issues": decision["issues"],
+        "summary": (
+            f"{status.upper()} [{report['plan']['scope']}]"
+            + (f"; failed: {', '.join(decision['failed'])}" if decision["failed"] else "")
+            + (f"; issues: {decision['issues'][0]}" if decision["issues"] and not decision["failed"] else "")
+        ),
+    }
+    if verified_target is not None:
+        out["verified_target"] = verified_target
+    return out
+
+
+def hook_run(root: Path, event: str, *, refs: list[str] | None = None) -> dict:
     """Execute anti-laziness verification gate for stop, pre-commit, or pre-push hooks."""
     if event not in ("stop", "pre-commit", "pre-push"):
         raise ValueError(f"Unsupported hook event: {event!r}")
     root = root.resolve()
+
+    if event == "pre-commit" and (root / ".git").exists():
+        cached = subprocess.run(
+            ["git", "ls-files", "--cached", "-z"], cwd=root, capture_output=True, timeout=15
+        )
+        if cached.returncode != 0 or not [p for p in cached.stdout.split(b"\0") if p]:
+            return {
+                "event": event,
+                "status": "inconclusive",
+                "action": "block",
+                "reused": False,
+                "failed": [],
+                "issues": ["Empty Git index"],
+                "summary": "Empty Git index; cannot verify staged snapshot",
+            }
+        tree_res = subprocess.run(["git", "write-tree"], cwd=root, capture_output=True, text=True, timeout=15)
+        if tree_res.returncode != 0:
+            raise ValueError(tree_res.stderr.strip() or "git write-tree failed")
+        tree_oid = tree_res.stdout.strip()
+        staged_diff = _staged_changes(root)
+        with TemporaryDirectory(prefix="indraloom-staged-") as tmp:
+            snap = Path(tmp)
+            _extract_git_tree(root, tree_oid, snap)
+            if not (snap / "indraloom.toml").is_file():
+                return {
+                    "event": event,
+                    "status": "inconclusive",
+                    "action": "block",
+                    "reused": False,
+                    "verified_target": f"index:{tree_oid[:12]}",
+                    "failed": [],
+                    "issues": ["Missing indraloom.toml in staged index"],
+                    "summary": "Missing indraloom.toml in staged index",
+                }
+            report = run(
+                snap,
+                base="HEAD" if staged_diff is not None else None,
+                changed_override=staged_diff,
+            )
+            return _result_from_report(event, report, verified_target=f"index:{tree_oid[:12]}")
+
+    if event == "pre-push" and (root / ".git").exists() and _has_git_head(root):
+        raw_refs = list(refs) if refs else ["HEAD"]
+        oids: list[str] = []
+        for ref in raw_refs:
+            res = subprocess.run(
+                ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode != 0:
+                raise ValueError(res.stderr.strip() or f"Invalid commit ref: {ref}")
+            oid = res.stdout.strip()
+            if oid not in oids:
+                oids.append(oid)
+        last_verdict = None
+        for oid in oids:
+            with TemporaryDirectory(prefix="indraloom-push-") as tmp:
+                snap = Path(tmp)
+                _extract_git_tree(root, oid, snap)
+                if not (snap / "indraloom.toml").is_file():
+                    return {
+                        "event": event,
+                        "status": "inconclusive",
+                        "action": "block",
+                        "reused": False,
+                        "verified_target": f"commit:{oid[:12]}",
+                        "failed": [],
+                        "issues": [f"Missing indraloom.toml in commit {oid[:12]}"],
+                        "summary": f"Missing indraloom.toml in commit {oid[:12]}",
+                    }
+                report = run(snap)
+                last_verdict = _result_from_report(event, report, verified_target=f"commit:{oid[:12]}")
+                if last_verdict["status"] != "pass":
+                    return last_verdict
+        return last_verdict
+
     if not (root / "indraloom.toml").is_file():
         return {
             "event": event,
@@ -89,23 +242,7 @@ def hook_run(root: Path, event: str) -> dict:
 
     base = "HEAD" if event in ("stop", "pre-commit") and _has_git_head(root) else None
     report = run(root, base=base)
-    decision = report["decision"]
-    status = decision["status"]
-    return {
-        "event": event,
-        "status": status,
-        "action": "allow" if status == "pass" else "block",
-        "reused": False,
-        "run": report["run"],
-        "scope": report["plan"]["scope"],
-        "failed": decision["failed"],
-        "issues": decision["issues"],
-        "summary": (
-            f"{status.upper()} [{report['plan']['scope']}]"
-            + (f"; failed: {', '.join(decision['failed'])}" if decision["failed"] else "")
-            + (f"; issues: {decision['issues'][0]}" if decision["issues"] and not decision["failed"] else "")
-        ),
-    }
+    return _result_from_report(event, report)
 
 
 def _mcp_server_entry(root: Path) -> dict:
@@ -226,7 +363,7 @@ def _host_files(root: Path, host: str) -> list[dict]:
         )
         pre_push = (
             "#!/usr/bin/env sh\n# managed-by: indraloom\nset -eu\n"
-            + _cli_cmd(root, "hook", "pre-push")
+            + _cli_cmd(root, "hook", "pre-push", "--from-stdin")
             + "\n"
         )
         return [

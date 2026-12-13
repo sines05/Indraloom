@@ -154,8 +154,11 @@ def parser():
     ig.add_argument("--write", action="store_true", help="write/merge configuration files in project")
     hk = commands.add_parser("hook", help="run anti-laziness verification gate for agent/git hooks")
     hk.add_argument("event", choices=["stop", "pre-commit", "pre-push"])
+    hk.add_argument("--ref", action="append", default=[], help="commit/ref to verify on pre-push")
+    hk.add_argument("--from-stdin", action="store_true", help="read Git pre-push ref lines from stdin")
     dc = commands.add_parser("doctor", help="inspect Python extras and external binaries for this project")
     dc.add_argument("--strict", action="store_true", help="require all optional capabilities too")
+    dc.add_argument("--deep", action="store_true", help="launch Chromium to verify screenshot capability")
     su = commands.add_parser("setup", help="plan or install missing Python/Playwright dependencies")
     su.add_argument("targets", nargs="*", help="capability or adapter names (e.g. property, browser)")
     su.add_argument(
@@ -191,7 +194,15 @@ def dispatch(a):
                 raise ValueError("Report policy does not match --policy-pin")
         signed = False
         if a.attestation is not None:
-            att = verify_attestation(root, a.attestation, key_env=a.key_env, policy_pin=a.policy_pin)
+            att = verify_attestation(
+                root,
+                a.attestation,
+                expected_report=a.report,
+                key_env=a.key_env,
+                policy_pin=a.policy_pin,
+            )
+            if att["report_sha256"] != result:
+                raise ValueError("Attestation does not match the audited report")
             signed = att["signed"]
         return {
             "status": "pass",
@@ -356,11 +367,31 @@ def dispatch(a):
     if cmd == "hook":
         from .integrate import hook_run
 
-        return hook_run(root, a.event)
+        refs = list(a.ref)
+        if a.from_stdin:
+            lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+            parsed = []
+            for ln in lines:
+                parts = ln.split()
+                oid = parts[1] if len(parts) >= 2 else parts[0]
+                if set(oid) != {"0"}:
+                    parsed.append(oid)
+            if lines and not parsed:
+                return {
+                    "event": a.event,
+                    "status": "pass",
+                    "action": "allow",
+                    "reused": False,
+                    "failed": [],
+                    "issues": [],
+                    "summary": "Deletion push; no commit contents to verify",
+                }
+            refs.extend(parsed)
+        return hook_run(root, a.event, refs=refs or None)
     if cmd == "doctor":
         from .doctor import doctor
 
-        report = doctor(root)
+        report = doctor(root, deep=a.deep)
         ok = report["ready_for_project"] and (not a.strict or not report["missing_optional"])
         return {**report, "status": "pass" if ok else "inconclusive"}
     if cmd == "setup":

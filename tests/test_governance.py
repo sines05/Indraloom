@@ -68,6 +68,35 @@ class GovernanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_attestation(self.root, att_path, require_fresh=True)
 
+    def test_attestation_cannot_validate_different_report(self):
+        rep_a = run(self.root)
+        rep_b = run(self.root)
+        rel_a = f".indraloom/runs/{rep_a['run']}/report.json"
+        rel_b = f".indraloom/runs/{rep_b['run']}/report.json"
+        att_path = Path(".indraloom/attestations/attest_a.json")
+        with patch.dict(os.environ, {"INDRALOOM_TEST_KEY": "super-secret-key"}):
+            attest(self.root, rel_a, key_env="INDRALOOM_TEST_KEY", out=att_path)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                verify_attestation(self.root, att_path, expected_report=rel_b, key_env="INDRALOOM_TEST_KEY")
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(
+                    [
+                        "--json",
+                        "--root",
+                        str(self.root),
+                        "audit",
+                        rel_b,
+                        "--attestation",
+                        str(att_path),
+                        "--key-env",
+                        "INDRALOOM_TEST_KEY",
+                    ]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("does not match", json.loads(out.getvalue())["error"])
+
     def test_missing_signing_secret_fails_closed(self):
         rep = run(self.root)
         rel = f".indraloom/runs/{rep['run']}/report.json"
