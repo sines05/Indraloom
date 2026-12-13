@@ -1,4 +1,4 @@
-"""Wave D (v2.2) tests: Lean 4 Verifier proof receipt and Differential Reference Testing (DRT)."""
+"""Wave D (v2.2) tests: Lean 4 Verifier 12-theorem proof receipt and JSON Differential Reference Testing (DRT)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,37 @@ from pathlib import Path
 from indraloom.assurance.lifecycle import approve_invariant
 from indraloom.assurance.records import SCHEMA_VERSION, dumps_strict
 from indraloom.core import decide, digest
-from indraloom.formal import build_lean_proof_receipt
+from indraloom.formal import build_lean_proof_receipt, verify_lean_proof_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "examples" / "assurance" / "verifier" / "model"
+
+ALL_24_KINDS = [
+    "alignment",
+    "browser",
+    "calibration",
+    "command",
+    "delegates",
+    "differential",
+    "fault",
+    "golden",
+    "hypothesis",
+    "journey",
+    "json_parity",
+    "junit",
+    "lean",
+    "metamorphic",
+    "mutation",
+    "plugin",
+    "property",
+    "python_mutation",
+    "regression",
+    "stateful",
+    "tlc",
+    "visual",
+    "vstack-anchors",
+    "z3",
+]
 
 EXPECTED_THEOREMS = {
     "Verifier.empty_checks_never_pass": (
@@ -42,7 +69,7 @@ EXPECTED_THEOREMS = {
         "(ob : Obligation) (evList : List Evidence) (hass : p.assurance = some pol) "
         "(henf : pol.enforced = true) (hreq : pol.approvalsRequired = true) "
         "(hdir : pol.approvalsDirOk = true) (hob : ob ∈ pol.obligations) "
-        "(hmiss : lookupApproval pol.approvals ob.invariantId = ApprovalStatus.missing) : "
+        "(hmiss : hasValidApproval pol.approvals ob.invariantId = false) : "
         "decide p evList ≠ Verdict.pass"
     ),
     "Verifier.self_approval_never_pass": (
@@ -50,7 +77,7 @@ EXPECTED_THEOREMS = {
         "(ob : Obligation) (evList : List Evidence) (hass : p.assurance = some pol) "
         "(henf : pol.enforced = true) (hreq : pol.approvalsRequired = true) "
         "(hdir : pol.approvalsDirOk = true) (hob : ob ∈ pol.obligations) "
-        "(hself : lookupApproval pol.approvals ob.invariantId = ApprovalStatus.selfApproved) : "
+        "(hself : AllApprovalsSelf pol.approvals ob.invariantId) : "
         "decide p evList ≠ Verdict.pass"
     ),
     "Verifier.negative_control_overlap_never_pass": (
@@ -70,6 +97,24 @@ EXPECTED_THEOREMS = {
         "(hpass : ev.planDigest = p.planDigest ∧ ev.status = Verdict.pass ∧ ev.count ≥ ob.minCount) : "
         "decide p evList ≠ Verdict.pass"
     ),
+    "Verifier.empty_obligation_checks_never_pass": (
+        "theorem Verifier.empty_obligation_checks_never_pass (p : Plan) (pol : AssurancePolicy) "
+        "(ob : Obligation) (evList : List Evidence) (hass : p.assurance = some pol) "
+        "(henf : pol.enforced = true) (hob : ob ∈ pol.obligations) (hempty : ob.checks = []) : "
+        "decide p evList ≠ Verdict.pass"
+    ),
+    "Verifier.unknown_method_never_pass": (
+        "theorem Verifier.unknown_method_never_pass (p : Plan) (pol : AssurancePolicy) "
+        "(ob : Obligation) (tok : String) (evList : List Evidence) (hass : p.assurance = some pol) "
+        "(henf : pol.enforced = true) (hob : ob ∈ pol.obligations) "
+        "(htok : tok ∈ ob.methodTokens) (hunk : isKnownMethodToken tok = false) : "
+        "decide p evList ≠ Verdict.pass"
+    ),
+    "Verifier.unbound_required_obligation_never_pass": (
+        "theorem Verifier.unbound_required_obligation_never_pass (p : Plan) (pol : AssurancePolicy) "
+        "(evList : List Evidence) (hass : p.assurance = some pol) (henf : pol.enforced = true) "
+        "(hunbound : pol.unboundRequiredObligations ≠ []) : decide p evList ≠ Verdict.pass"
+    ),
     "Verifier.obligations_monotone_non_pass": (
         "theorem Verifier.obligations_monotone_non_pass (p : Plan) (pol : AssurancePolicy) "
         "(extra : Obligation) (evList : List Evidence) (hass : p.assurance = some pol) "
@@ -78,8 +123,10 @@ EXPECTED_THEOREMS = {
     ),
 }
 
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
-def _find_tool(name: str) -> str:
+
+def _find_tool(name: str) -> str | None:
     env_override = os.environ.get(f"INDRALOOM_{name.upper()}", "").strip()
     if env_override and Path(env_override).is_file():
         return env_override
@@ -89,92 +136,44 @@ def _find_tool(name: str) -> str:
     elan = Path.home() / ".elan" / "bin" / name
     if elan.is_file():
         return str(elan)
-    raise AssertionError(f"Required Lean toolchain binary {name!r} not found in PATH or ~/.elan/bin")
+    return None
 
 
-def _encode_lean_scenario(
+def _encode_json_scenario(
     plan_obj: dict,
     evidence: list[dict],
     actual_subject: str,
-    approvals_map: dict[str, str] | None = None,
+    approvals: list[dict] | None = None,
 ) -> str:
     computed_digest = digest({k: v for k, v in plan_obj.items() if k != "digest"})
-    full_scope = "1" if plan_obj.get("scope", "full") == "full" else "0"
-    ass = plan_obj.get("assurance")
-    if isinstance(ass, dict):
-        enforced = "1" if ass.get("mode") == "enforce" else "0"
-        invs = ",".join(ass["invariants"]) if "invariants" in ass else "__NONE__"
-        reqs = ",".join(ass["requirements"]) if "requirements" in ass else "__NONE__"
-        app_req = "1" if ass.get("approvals_dir") is not None else "0"
-        app_dir_ok = "1" if ass.get("approvals_dir_exists", False) else "0"
-    else:
-        enforced = "none"
-        invs = "__NONE__"
-        reqs = "__NONE__"
-        app_req = "0"
-        app_dir_ok = "0"
-
-    lines = [
-        "|".join(
-            [
-                "PLAN",
-                plan_obj["digest"],
-                computed_digest,
-                plan_obj["subject"],
-                actual_subject,
-                full_scope,
-                enforced,
-                invs,
-                reqs,
-                app_req,
-                app_dir_ok,
-            ]
-        )
-    ]
-    for ck in plan_obj.get("checks", []):
-        lines.append("|".join(["CHECK", ck["id"], ck["kind"], str(ck.get("min_count", 1))]))
-    for inv_id, status in sorted((approvals_map or {}).items()):
-        lines.append("|".join(["APPROVAL", inv_id, status]))
+    encoded_evs = []
     for ev in evidence:
-        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
-        wits = ",".join(details.get("witnesses", [])) if isinstance(details.get("witnesses"), list) else ""
-        ev_type = str(details.get("evidence_type", "none"))
-        cert = "1" if details.get("certified_execution", True) is True else "0"
-        lines.append(
-            "|".join(
-                [
-                    "EVIDENCE",
-                    str(ev.get("id", "")),
-                    str(ev.get("plan", "")),
-                    str(ev.get("kind", "command")),
-                    str(ev.get("status", "inconclusive")),
-                    str(ev.get("count", 0)),
-                    wits,
-                    ev_type,
-                    cert,
-                ]
+        if not isinstance(ev, dict):
+            continue
+        ev_copy = json.loads(json.dumps(ev))
+        det = ev_copy.get("details")
+        if isinstance(det, dict):
+            src_sha = det.get("source_closure_sha256")
+            tr_sha = det.get("transcript_closure_sha256")
+            thms = det.get("theorems_verified")
+            det["lean_receipt_ok"] = bool(
+                isinstance(src_sha, str)
+                and isinstance(tr_sha, str)
+                and _HEX64.fullmatch(src_sha)
+                and src_sha == tr_sha
+                and isinstance(thms, dict)
+                and bool(thms)
             )
-        )
-    if isinstance(ass, dict):
-        for ob in ass.get("obligations", []):
-            tokens = [t for t in re.split(r"[+,/|\s]+", str(ob.get("method", "verify")).strip().lower()) if t]
-            lines.append(
-                "|".join(
-                    [
-                        "OBLIGATION",
-                        ob["id"],
-                        ob["invariant_id"],
-                        str(ob.get("requirement_id") or ""),
-                        ",".join(tokens),
-                        ",".join(ob.get("checks", [])),
-                        ",".join(ob.get("negative_controls", [])),
-                        ",".join(ob.get("witnesses", [])),
-                        str(ob.get("min_count", 1)),
-                        "1" if ob.get("critical", True) else "0",
-                    ]
-                )
-            )
-    return "\n".join(lines) + "\n"
+        encoded_evs.append(ev_copy)
+    return json.dumps(
+        {
+            "plan": plan_obj,
+            "computed_digest": computed_digest,
+            "actual_subject": actual_subject,
+            "approvals": approvals or [],
+            "evidence": encoded_evs,
+        }
+    )
 
 
 def _make_invariant_record(rid: str, *, author: str = "alice", state: str = "reviewed") -> dict:
@@ -210,24 +209,27 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
     def setUpClass(cls):
         cls.lean_bin = _find_tool("lean")
         cls.lake_bin = _find_tool("lake")
-        build_tmp = tempfile.TemporaryDirectory(prefix="indraloom-verifier-build-")
-        cls.addClassCleanup(build_tmp.cleanup)
-        cls.build_dir = Path(build_tmp.name) / "model"
-        shutil.copytree(MODEL_DIR, cls.build_dir)
-        build_res = subprocess.run(
-            [cls.lake_bin, "build"],
-            cwd=cls.build_dir,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if build_res.returncode != 0:
-            raise AssertionError(f"lake build failed:\n{build_res.stdout}\n{build_res.stderr}")
-        cls.verifier_exe = cls.build_dir / ".lake" / "build" / "bin" / "verifier_ref"
-        if not cls.verifier_exe.is_file():
-            raise AssertionError(f"Compiled oracle missing: {cls.verifier_exe}")
+        cls.verifier_exe: Path | None = None
+        if cls.lean_bin and cls.lake_bin:
+            build_tmp = tempfile.TemporaryDirectory(prefix="indraloom-verifier-build-")
+            cls.addClassCleanup(build_tmp.cleanup)
+            cls.build_dir = Path(build_tmp.name) / "model"
+            shutil.copytree(MODEL_DIR, cls.build_dir)
+            build_res = subprocess.run(
+                [cls.lake_bin, "build"],
+                cwd=cls.build_dir,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if build_res.returncode != 0:
+                raise AssertionError(f"lake build failed:\n{build_res.stdout}\n{build_res.stderr}")
+            cls.verifier_exe = cls.build_dir / ".lake" / "build" / "bin" / "verifier_ref"
+            if not cls.verifier_exe.is_file():
+                raise AssertionError(f"Compiled oracle missing: {cls.verifier_exe}")
 
     def _run_lean_oracle(self, payload: str) -> str:
+        assert self.verifier_exe is not None
         proc = subprocess.run(
             [str(self.verifier_exe)],
             input=payload,
@@ -245,9 +247,9 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
         obligations=None,
         invariants=None,
         requirements=None,
+        unbound_required=None,
         approvals_dir: str | None = None,
         approvals_dir_exists: bool = False,
-        case_root: Path | None = None,
         scope: str = "full",
         enforced: bool = True,
         with_assurance: bool = True,
@@ -272,6 +274,7 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 "manifest_digest": "man-123",
                 "requirements": ["REQ-1"] if requirements is None else requirements,
                 "invariants": ["INV-1"] if invariants is None else invariants,
+                "unbound_required_obligations": list(unbound_required or []),
                 "obligations": [
                     {
                         "id": "O-1",
@@ -289,7 +292,6 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 else obligations,
             }
             if approvals_dir is not None:
-                ass["root"] = str(case_root)
                 ass["approvals_dir"] = approvals_dir
                 ass["approvals_dir_exists"] = approvals_dir_exists
             plan_obj["assurance"] = ass
@@ -303,29 +305,66 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
         *,
         kind: str = "lean",
         status: str = "pass",
-        count: int = 1,
+        count: object = 1,
+        summary: object = "ok",
+        details: object = None,
         witnesses: list[str] | None = None,
         evidence_type: str = "lean_proof_receipt",
         certified: bool = True,
     ) -> dict:
-        return {
+        det = (
+            details
+            if details is not None
+            else {
+                "witnesses": list(witnesses or []),
+                "evidence_type": evidence_type,
+                "certified_execution": certified,
+            }
+        )
+        ev = {
             "id": cid,
             "plan": plan_digest,
             "kind": kind,
             "status": status,
             "count": count,
-            "summary": f"{cid}:{status}",
-            "details": {
-                "witnesses": list(witnesses or []),
-                "evidence_type": evidence_type,
-                "certified_execution": certified,
-            },
+            "details": det,
         }
+        if summary is not None:
+            ev["summary"] = summary
+        return ev
 
     def test_lean_verifier_proof_receipt_and_negative_controls(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copytree(MODEL_DIR, work / "model")
+            vfile = work / "model" / "Verifier.lean"
+            orig = vfile.read_text(encoding="utf-8")
+
+            if self.lean_bin is None:
+                unavail = build_lean_proof_receipt(
+                    work,
+                    toolchain_file="model/lean-toolchain",
+                    expected_toolchain="leanprover/lean4:v4.16.0",
+                    module_files=["model/Verifier.lean", "model/Main.lean", "model/lakefile.lean"],
+                    primary_module="model/Verifier.lean",
+                    expected_theorems=EXPECTED_THEOREMS,
+                    executable=None,
+                )
+                self.assertEqual(unavail["status"], "inconclusive")
+                self.assertEqual(unavail["reason"], "lean_toolchain_unavailable")
+                vfile.write_text(orig.replace("exact hcore", "sorry", 1), encoding="utf-8")
+                res_sorry = verify_lean_proof_receipt(
+                    work,
+                    toolchain_file="model/lean-toolchain",
+                    expected_toolchain="leanprover/lean4:v4.16.0",
+                    module_files=["model/Verifier.lean", "model/Main.lean", "model/lakefile.lean"],
+                    primary_module="model/Verifier.lean",
+                    expected_theorems=EXPECTED_THEOREMS,
+                    transcript="",
+                )
+                self.assertEqual(res_sorry["status"], "fail")
+                return
+
             res = build_lean_proof_receipt(
                 work,
                 toolchain_file="model/lean-toolchain",
@@ -341,8 +380,6 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
             self.assertEqual(set(res["theorems_verified"]), set(EXPECTED_THEOREMS))
 
             # Negative control 1: inject `sorry` into proof body
-            vfile = work / "model" / "Verifier.lean"
-            orig = vfile.read_text(encoding="utf-8")
             vfile.write_text(orig.replace("exact hcore", "sorry", 1), encoding="utf-8")
             res_sorry = build_lean_proof_receipt(
                 work,
@@ -372,7 +409,7 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
 
-            # Build real approvals dir for positive valid approval and self-approval negative control
+            # Real approvals dirs on disk
             valid_dir = root / "case_valid"
             (valid_dir / "approvals").mkdir(parents=True)
             approved_inv, _ = approve_invariant(
@@ -386,9 +423,24 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
             (valid_dir / "approvals" / "INV-1--r2.invariant.json").write_text(
                 dumps_strict(approved_inv, indent=2), encoding="utf-8"
             )
+            valid_lean_app = [
+                {
+                    "inv_id": "INV-1",
+                    "author": "alice",
+                    "approver": "bob",
+                    "expired": False,
+                    "digest_valid": True,
+                    "invariant_present": True,
+                    "decision_approved": True,
+                }
+            ]
 
             self_dir = root / "case_self"
             (self_dir / "approvals").mkdir(parents=True)
+            (self_dir / "approvals" / "INV-1.invariant.json").write_text(
+                dumps_strict(_make_invariant_record("INV-1", author="alice", state="approved"), indent=2),
+                encoding="utf-8",
+            )
             bad_rev = {
                 "schema": SCHEMA_VERSION,
                 "type": "review",
@@ -404,54 +456,63 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                     "approver": "alice",
                     "author": "alice",
                     "authority": "maintainer",
-                    "issue": "approve:INV-1@2",
+                    "issue": "approve:INV-1@1",
                     "expiry": "2099-01-01T00:00:00Z",
                 },
-                "links": [{"edge": "governed_by", "target_id": "INV-1", "target_revision": 2}],
+                "links": [{"edge": "governed_by", "target_id": "INV-1", "target_revision": 1}],
             }
             (self_dir / "approvals" / "INV-1--self.approval.json").write_text(
                 dumps_strict(bad_rev, indent=2), encoding="utf-8"
             )
+            self_lean_app = [
+                {
+                    "inv_id": "INV-1",
+                    "author": "alice",
+                    "approver": "alice",
+                    "expired": False,
+                    "digest_valid": True,
+                    "invariant_present": True,
+                    "decision_approved": True,
+                }
+            ]
 
             miss_dir = root / "case_missing"
             (miss_dir / "approvals").mkdir(parents=True)
 
-            # Construct 20 structured DRT scenarios comparing Python decide vs compiled Lean verifier_ref
-            scenarios: list[tuple[str, dict, list[dict], str, dict[str, str], str]] = []
+            # Format: (label, plan_obj, evs, actual_subj, root_dir, lean_approvals, expected)
+            scenarios: list[tuple[str, dict, list[dict], str, Path | None, list[dict], str]] = []
 
-            # 1. Positive full pass with real valid approval, passing lean check, negative control & witness
-            p1 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True, case_root=valid_dir)
+            # 1. Positive full pass with real valid approval
+            p1 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True)
             ev1 = [
                 self._ev("chk-lean", p1["digest"], kind="lean", witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p1["digest"], kind="command"),
             ]
-            scenarios.append(("01_positive_full_pass", p1, ev1, "subj-abc", {"INV-1": "valid"}, "pass"))
+            scenarios.append(
+                ("01_positive_full_pass", p1, ev1, "subj-abc", valid_dir, valid_lean_app, "pass")
+            )
 
-            # 2. Empty checks
+            # 2-10 Core checks
             p2 = self._base_plan(checks=[], with_assurance=False)
-            scenarios.append(("02_empty_checks", p2, [], "subj-abc", {}, "inconclusive"))
+            scenarios.append(("02_empty_checks", p2, [], "subj-abc", None, [], "inconclusive"))
 
-            # 3. Subject mismatch
             p3 = self._base_plan(with_assurance=False)
             ev3 = [self._ev("chk-lean", p3["digest"]), self._ev("neg-ctrl", p3["digest"], kind="command")]
-            scenarios.append(("03_subject_mismatch", p3, ev3, "subj-OTHER", {}, "inconclusive"))
+            scenarios.append(("03_subject_mismatch", p3, ev3, "subj-OTHER", None, [], "inconclusive"))
 
-            # 4. Invalid plan digest
             p4 = self._base_plan(with_assurance=False)
             ev4 = [self._ev("chk-lean", p4["digest"]), self._ev("neg-ctrl", p4["digest"], kind="command")]
             p4["digest"] = "deadbeef" * 8
-            scenarios.append(("04_plan_digest_mismatch", p4, ev4, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("04_plan_digest_mismatch", p4, ev4, "subj-abc", None, [], "inconclusive"))
 
-            # 5. Duplicate evidence ID
             p5 = self._base_plan(with_assurance=False)
             ev5 = [
                 self._ev("chk-lean", p5["digest"]),
                 self._ev("chk-lean", p5["digest"]),
                 self._ev("neg-ctrl", p5["digest"], kind="command"),
             ]
-            scenarios.append(("05_duplicate_evidence", p5, ev5, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("05_duplicate_evidence", p5, ev5, "subj-abc", None, [], "inconclusive"))
 
-            # 6. Missing required evidence
             p6 = self._base_plan(with_assurance=False)
             scenarios.append(
                 (
@@ -459,17 +520,16 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                     p6,
                     [self._ev("chk-lean", p6["digest"])],
                     "subj-abc",
-                    {},
+                    None,
+                    [],
                     "inconclusive",
                 )
             )
 
-            # 7. Stale evidence plan digest
             p7 = self._base_plan(with_assurance=False)
             ev7 = [self._ev("chk-lean", "old-digest"), self._ev("neg-ctrl", p7["digest"], kind="command")]
-            scenarios.append(("07_stale_evidence", p7, ev7, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("07_stale_evidence", p7, ev7, "subj-abc", None, [], "inconclusive"))
 
-            # 8. Insufficient count
             p8 = self._base_plan(
                 checks=[{"id": "chk-lean", "kind": "lean", "min_count": 3, "needs": [], "reasons": ["full"]}],
                 with_assurance=False,
@@ -480,72 +540,100 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                     p8,
                     [self._ev("chk-lean", p8["digest"], count=1)],
                     "subj-abc",
-                    {},
+                    None,
+                    [],
                     "inconclusive",
                 )
             )
 
-            # 9. Failed check
             p9 = self._base_plan(with_assurance=False)
-            ev9 = [
-                self._ev("chk-lean", p9["digest"], status="fail"),
-                self._ev("neg-ctrl", p9["digest"], kind="command"),
-            ]
-            scenarios.append(("09_failed_check", p9, ev9, "subj-abc", {}, "fail"))
+            scenarios.append(
+                (
+                    "09_failed_check",
+                    p9,
+                    [
+                        self._ev("chk-lean", p9["digest"], status="fail"),
+                        self._ev("neg-ctrl", p9["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "fail",
+                )
+            )
 
-            # 10. Inconclusive check
             p10 = self._base_plan(with_assurance=False)
-            ev10 = [
-                self._ev("chk-lean", p10["digest"], status="inconclusive"),
-                self._ev("neg-ctrl", p10["digest"], kind="command"),
-            ]
-            scenarios.append(("10_inconclusive_check", p10, ev10, "subj-abc", {}, "inconclusive"))
+            scenarios.append(
+                (
+                    "10_inconclusive_check",
+                    p10,
+                    [
+                        self._ev("chk-lean", p10["digest"], status="inconclusive"),
+                        self._ev("neg-ctrl", p10["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
 
-            # 11. Critical obligation under partial scope
+            # 11-20 Obligation & Assurance checks
             p11 = self._base_plan(scope="selected")
             ev11 = [
                 self._ev("chk-lean", p11["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p11["digest"], kind="command"),
             ]
-            scenarios.append(("11_partial_scope_critical", p11, ev11, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("11_partial_scope_critical", p11, ev11, "subj-abc", None, [], "inconclusive"))
 
-            # 12. Dangling invariant ID
             p12 = self._base_plan(invariants=["INV-OTHER"])
-            ev12 = [
-                self._ev("chk-lean", p12["digest"], witnesses=["wit-proof"]),
-                self._ev("neg-ctrl", p12["digest"], kind="command"),
-            ]
-            scenarios.append(("12_dangling_invariant", p12, ev12, "subj-abc", {}, "inconclusive"))
+            scenarios.append(
+                (
+                    "12_dangling_invariant",
+                    p12,
+                    [
+                        self._ev("chk-lean", p12["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p12["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
 
-            # 13. Dangling requirement ID
             p13 = self._base_plan(requirements=["REQ-OTHER"])
-            ev13 = [
-                self._ev("chk-lean", p13["digest"], witnesses=["wit-proof"]),
-                self._ev("neg-ctrl", p13["digest"], kind="command"),
-            ]
-            scenarios.append(("13_dangling_requirement", p13, ev13, "subj-abc", {}, "inconclusive"))
+            scenarios.append(
+                (
+                    "13_dangling_requirement",
+                    p13,
+                    [
+                        self._ev("chk-lean", p13["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p13["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
 
-            # 14. Missing approval
-            p14 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True, case_root=miss_dir)
+            p14 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True)
             ev14 = [
                 self._ev("chk-lean", p14["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p14["digest"], kind="command"),
             ]
-            scenarios.append(
-                ("14_missing_approval", p14, ev14, "subj-abc", {"INV-1": "missing"}, "inconclusive")
-            )
+            scenarios.append(("14_missing_approval", p14, ev14, "subj-abc", miss_dir, [], "inconclusive"))
 
-            # 15. Self-approval rejected
-            p15 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True, case_root=self_dir)
+            p15 = self._base_plan(approvals_dir="approvals", approvals_dir_exists=True)
             ev15 = [
                 self._ev("chk-lean", p15["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p15["digest"], kind="command"),
             ]
             scenarios.append(
-                ("15_self_approval", p15, ev15, "subj-abc", {"INV-1": "selfApproved"}, "inconclusive")
+                ("15_self_approval", p15, ev15, "subj-abc", self_dir, self_lean_app, "inconclusive")
             )
 
-            # 16. Negative control overlapping positive check
             p16 = self._base_plan(
                 obligations=[
                     {
@@ -565,9 +653,8 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 self._ev("chk-lean", p16["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p16["digest"], kind="command"),
             ]
-            scenarios.append(("16_neg_control_overlap", p16, ev16, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("16_neg_control_overlap", p16, ev16, "subj-abc", None, [], "inconclusive"))
 
-            # 17. Method mismatch: lean obligation backed by plain command check
             p17 = self._base_plan(
                 checks=[
                     {"id": "chk-cmd", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]},
@@ -591,25 +678,22 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 self._ev("chk-cmd", p17["digest"], kind="command", witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p17["digest"], kind="command"),
             ]
-            scenarios.append(("17_method_mismatch_cmd_lean", p17, ev17, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("17_method_mismatch_cmd_lean", p17, ev17, "subj-abc", None, [], "inconclusive"))
 
-            # 18. Missing required witness
             p18 = self._base_plan()
             ev18 = [
                 self._ev("chk-lean", p18["digest"], witnesses=[]),
                 self._ev("neg-ctrl", p18["digest"], kind="command"),
             ]
-            scenarios.append(("18_missing_witness", p18, ev18, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("18_missing_witness", p18, ev18, "subj-abc", None, [], "inconclusive"))
 
-            # 19. Surviving negative control (status == fail)
             p19 = self._base_plan()
             ev19 = [
                 self._ev("chk-lean", p19["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p19["digest"], kind="command", status="fail"),
             ]
-            scenarios.append(("19_surviving_negative_control", p19, ev19, "subj-abc", {}, "fail"))
+            scenarios.append(("19_surviving_negative_control", p19, ev19, "subj-abc", None, [], "fail"))
 
-            # 20. Monotone obligation addition preserves non-pass
             p20 = self._base_plan(
                 obligations=[
                     p1["assurance"]["obligations"][0],
@@ -630,22 +714,339 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 self._ev("chk-lean", p20["digest"], witnesses=["wit-proof"]),
                 self._ev("neg-ctrl", p20["digest"], kind="command"),
             ]
-            scenarios.append(("20_monotone_extra_unmet_ob", p20, ev20, "subj-abc", {}, "inconclusive"))
+            scenarios.append(("20_monotone_extra_unmet_ob", p20, ev20, "subj-abc", None, [], "inconclusive"))
 
-            self.assertEqual(len(scenarios), 20)
-            for label, plan_obj, evs, act_subj, app_map, expected in scenarios:
+            # B3/B4 closed-review cases: unknown methods, checks=[], unverified plugin receipt, unbound_required
+            p21 = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-U",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "lean4",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": [],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "21_unknown_method_lean4",
+                    p21,
+                    [self._ev("c1", p21["digest"], kind="command")],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p22 = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-E",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "lean",
+                        "checks": [],
+                        "negative_controls": [],
+                        "witnesses": [],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "22_empty_obligation_checks",
+                    p22,
+                    [self._ev("c1", p22["digest"], kind="command")],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p23 = self._base_plan(
+                checks=[{"id": "c1", "kind": "plugin", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-P",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "lean",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": [],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "23_plugin_omitted_certified_exec",
+                    p23,
+                    [
+                        self._ev(
+                            "c1",
+                            p23["digest"],
+                            kind="plugin",
+                            details={"evidence_type": "lean_proof_receipt"},
+                        )
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p24 = self._base_plan(unbound_required=["OBL-EFFECT-SAFETY"])
+            scenarios.append(
+                (
+                    "24_unbound_required_obligation",
+                    p24,
+                    [
+                        self._ev("chk-lean", p24["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p24["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            # B4 delimiter-adversarial witnesses (pipe & comma inside JSON strings)
+            p25 = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-W1",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "command",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": ["a", "b"],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "25_witness_split_vs_joined_comma",
+                    p25,
+                    [self._ev("c1", p25["digest"], kind="command", witnesses=["a,b"])],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p26 = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-W2",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "command",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": ["a|b"],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "26_witness_pipe_missing",
+                    p26,
+                    [self._ev("c1", p26["digest"], kind="command", witnesses=[])],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "27_witness_pipe_present",
+                    p26,
+                    [self._ev("c1", p26["digest"], kind="command", witnesses=["a|b"])],
+                    "subj-abc",
+                    None,
+                    [],
+                    "pass",
+                )
+            )
+
+            # B4 _valid() checks: empty summary, missing summary, invalid details, bool count
+            p28 = self._base_plan(with_assurance=False)
+            scenarios.append(
+                (
+                    "28_empty_summary",
+                    p28,
+                    [
+                        self._ev("chk-lean", p28["digest"], summary="   "),
+                        self._ev("neg-ctrl", p28["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "29_missing_summary",
+                    p28,
+                    [
+                        self._ev("chk-lean", p28["digest"], summary=None),
+                        self._ev("neg-ctrl", p28["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "30_invalid_details_list",
+                    p28,
+                    [
+                        self._ev("chk-lean", p28["digest"], details=["bad"]),
+                        self._ev("neg-ctrl", p28["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            # B4 duplicate first-wins semantics on obligation checks
+            p31 = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-D",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "command",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": [],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "31_dup_pass_then_fail_inconclusive",
+                    p31,
+                    [
+                        self._ev("c1", p31["digest"], kind="command", status="pass"),
+                        self._ev("c1", p31["digest"], kind="command", status="fail"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "32_dup_fail_then_pass_fail",
+                    p31,
+                    [
+                        self._ev("c1", p31["digest"], kind="command", status="fail"),
+                        self._ev("c1", p31["digest"], kind="command", status="pass"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "fail",
+                )
+            )
+
+            # B4 24x24 CheckKind mismatch pairs across all 9 previously-collided kinds
+            sub_kinds = [
+                "browser",
+                "delegates",
+                "golden",
+                "journey",
+                "json_parity",
+                "junit",
+                "regression",
+                "visual",
+                "vstack-anchors",
+            ]
+            for k_spec in sub_kinds:
+                for k_ev in sub_kinds:
+                    if k_spec == k_ev:
+                        continue
+                    pk = self._base_plan(
+                        checks=[
+                            {"id": "k1", "kind": k_spec, "min_count": 1, "needs": [], "reasons": ["full"]}
+                        ],
+                        with_assurance=False,
+                    )
+                    scenarios.append(
+                        (
+                            f"kind_mismatch_{k_spec}_vs_{k_ev}",
+                            pk,
+                            [self._ev("k1", pk["digest"], kind=k_ev)],
+                            "subj-abc",
+                            None,
+                            [],
+                            "inconclusive",
+                        )
+                    )
+
+            for label, plan_obj, evs, act_subj, rdir, app_recs, expected in scenarios:
                 with self.subTest(case=label):
-                    py_dec = decide(plan_obj, evs, act_subj)
-                    lean_in = _encode_lean_scenario(plan_obj, evs, act_subj, app_map)
-                    lean_verdict = self._run_lean_oracle(lean_in)
+                    py_dec = decide(plan_obj, evs, act_subj, root=rdir)
                     self.assertEqual(py_dec["status"], expected, (label, py_dec))
-                    self.assertEqual(lean_verdict, expected, (label, lean_verdict))
-                    self.assertEqual(py_dec["status"], lean_verdict, (label, py_dec, lean_verdict))
+                    if self.verifier_exe is not None:
+                        lean_in = _encode_json_scenario(plan_obj, evs, act_subj, app_recs)
+                        lean_verdict = self._run_lean_oracle(lean_in)
+                        self.assertEqual(lean_verdict, expected, (label, lean_verdict))
+                        self.assertEqual(py_dec["status"], lean_verdict, (label, py_dec, lean_verdict))
+
+            # Verify matching pairs across all 24 KINDS pass identically in both Python and Lean
+            for k in ALL_24_KINDS:
+                pk_ok = self._base_plan(
+                    checks=[{"id": "k1", "kind": k, "min_count": 1, "needs": [], "reasons": ["full"]}],
+                    with_assurance=False,
+                )
+                ev_ok = [self._ev("k1", pk_ok["digest"], kind=k)]
+                py_ok = decide(pk_ok, ev_ok, "subj-abc")
+                self.assertEqual(py_ok["status"], "pass", (k, py_ok))
+                if self.verifier_exe is not None:
+                    self.assertEqual(
+                        self._run_lean_oracle(_encode_json_scenario(pk_ok, ev_ok, "subj-abc")),
+                        "pass",
+                        k,
+                    )
 
             # Negative mutant control: weaken Python verdict on stale evidence -> DRT catches divergence
-            lean_stale = self._run_lean_oracle(_encode_lean_scenario(p7, ev7, "subj-abc", {}))
-            buggy_mutant_verdict = "pass"
-            self.assertNotEqual(lean_stale, buggy_mutant_verdict)
+            if self.verifier_exe is not None:
+                lean_stale = self._run_lean_oracle(_encode_json_scenario(p7, ev7, "subj-abc"))
+                self.assertNotEqual(lean_stale, "pass")
 
 
 if __name__ == "__main__":

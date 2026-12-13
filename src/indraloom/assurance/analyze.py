@@ -23,6 +23,27 @@ _SQL_WRITE_RE = re.compile(
 )
 
 
+def _strip_sql_literals(sql_text: str) -> str:
+    out: list[str] = []
+    in_str: str | None = None
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if in_str:
+            if ch == in_str:
+                in_str = None
+            elif ch == "\\" and i + 1 < n:
+                i += 1
+        elif ch in ("'", '"'):
+            in_str = ch
+            out.append(" ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _classify_sql_hint(sql_text: str) -> str:
     stripped = sql_text.strip()
     if _SQL_READ_RE.match(stripped):
@@ -30,12 +51,13 @@ def _classify_sql_hint(sql_text: str) -> str:
     if _SQL_WRITE_RE.match(stripped):
         return "db_write"
     if re.match(r"^WITH\b", stripped, re.IGNORECASE):
-        # Walk balanced parentheses across CTE definitions to inspect the top-level main statement.
+        # Walk balanced parentheses across CTE definitions to inspect both CTE bodies and main statement.
         i = 4
         n = len(stripped)
         depth = 0
         in_str: str | None = None
         last_top_stmt = stripped[4:]
+        cte_end_idx = n
         while i < n:
             ch = stripped[i]
             if in_str:
@@ -53,15 +75,21 @@ def _classify_sql_hint(sql_text: str) -> str:
                     rem = stripped[i + 1 :].lstrip()
                     last_top_stmt = rem
                     if not rem.startswith(","):
+                        cte_end_idx = i + 1
                         break
             i += 1
+        cte_body = _strip_sql_literals(stripped[4:cte_end_idx])
+        if re.search(
+            r"\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|MERGE)\b", cte_body, re.IGNORECASE
+        ):
+            return "db_write"
         head = last_top_stmt.lstrip(", \t\r\n")
         if _SQL_WRITE_RE.match(head):
             return "db_write"
         if _SQL_READ_RE.match(head):
             return "db_read"
         # Fall back conservatively when top-level statement after CTE is unclear or contains writes.
-        if re.search(r"\b(?:INSERT|UPDATE|DELETE|REPLACE)\b", head, re.IGNORECASE):
+        if re.search(r"\b(?:INSERT|UPDATE|DELETE|REPLACE)\b", _strip_sql_literals(head), re.IGNORECASE):
             return "db_write"
         return "unknown"
     return "unknown"
@@ -446,7 +474,7 @@ class _FileVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
-        head, method = chain[0], chain[-1]
+        head = chain[0]
         resolved_head = self._lookup_var(head)
         full_chain = (resolved_head.split(".") + chain[1:]) if resolved_head else list(chain)
         full_name = ".".join(full_chain)
@@ -524,7 +552,7 @@ class _FileVisitor(ast.NodeVisitor):
                 )
             self.generic_visit(node)
             return
-        if is_db_target and method in {"commit", "rollback"}:
+        if is_db_target and resolved_method in {"commit", "rollback"}:
             self._add_fact(
                 node,
                 kind="call",
@@ -532,7 +560,7 @@ class _FileVisitor(ast.NodeVisitor):
                 resolved_targets=[full_name],
                 resolution="resolved",
                 modality="possible",
-                effect_hint="db_write" if method == "commit" else "db_rollback",
+                effect_hint="db_write" if resolved_method == "commit" else "db_rollback",
             )
             self.generic_visit(node)
             return
@@ -554,8 +582,11 @@ class _FileVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
-        # Dependency injection callback / injected client (e.g. client.post(...) on an un-typed arg)
-        if self._is_di_param(head) and resolved_head is None:
+        # Dependency injection callback / injected client (direct param or aliased attribute from param)
+        is_di_call = (self._is_di_param(head) and resolved_head is None) or (
+            resolved_head is not None and self._is_di_param(full_chain[0])
+        )
+        if is_di_call:
             self.warnings.append(f"Unresolved dependency injection call {expr} at {self.path}:{node.lineno}")
             self._add_fact(
                 node,

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from .process import execute
@@ -940,9 +941,27 @@ def build_lean_proof_receipt(
     source = (root / primary_module).read_text(encoding="utf-8")
     queries = "\n".join(f"#print {thm}\n#print axioms {thm}" for thm in expected_theorems)
     stdin_payload = source + "\n" + queries + "\n"
-    out_dir = root / ".indraloom" / "formal_lean_build"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    run = execute([lean_bin, "--stdin"], root, out_dir, timeout=timeout, stdin=stdin_payload)
+    with tempfile.TemporaryDirectory(prefix="indraloom-lean-build-") as tmp_dir:
+        out_dir = Path(tmp_dir)
+        ver_run = execute([lean_bin, "--version"], root, out_dir, timeout=min(timeout, 15.0))
+        if ver_run["timed_out"] or ver_run["error"] or ver_run["code"] != 0:
+            return {
+                "status": "inconclusive",
+                "reason": ver_run["error"] or "lean_version_check_failed",
+                "diagnostics": ver_run.get("stderr", ""),
+                "model_only": True,
+            }
+        m_exp = re.search(r"v?(\d+\.\d+\.\d+)", expected_toolchain)
+        m_act = re.search(r"version\s+(\d+\.\d+\.\d+)", ver_run.get("stdout", ""))
+        if not m_exp or not m_act or m_exp.group(1) != m_act.group(1):
+            return {
+                "status": "fail",
+                "reason": "lean_binary_version_mismatch",
+                "expected_toolchain": expected_toolchain,
+                "actual_lean_version": m_act.group(1) if m_act else ver_run.get("stdout", "").strip(),
+                "model_only": True,
+            }
+        run = execute([lean_bin, "--stdin"], root, out_dir, timeout=timeout, stdin=stdin_payload)
     if run["timed_out"] or run["error"] or run["truncated"] or run["code"] != 0:
         return {
             "status": "fail" if run["code"] not in (None, 0) else "inconclusive",

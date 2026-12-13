@@ -6,7 +6,10 @@ from collections import Counter
 from collections.abc import Callable
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import sys
 from typing import Any
 
 from ..process import execute
@@ -764,6 +767,18 @@ def run_proof_pinned_alignment(
         p = Path(arg)
         return (p if p.is_absolute() else (root / p)).resolve()
 
+    def _is_trusted_python_interpreter(arg: str) -> bool:
+        if not isinstance(arg, str) or not arg.strip():
+            return False
+        cand = Path(arg) if ("/" in arg or os.sep in arg) else None
+        resolved_str = str(cand) if cand is not None else shutil.which(arg)
+        if not resolved_str:
+            return False
+        try:
+            return os.path.samefile(Path(resolved_str).resolve(), Path(sys.executable).resolve())
+        except OSError:
+            return False
+
     ref_env: dict[str, str] | None = None
     if reference_adapter_rel is not None:
         adapter_path = (root / reference_adapter_rel).resolve()
@@ -782,14 +797,15 @@ def run_proof_pinned_alignment(
             )
         argv_ok = (
             isinstance(reference_argv, list)
-            and len(reference_argv) >= 2
+            and len(reference_argv) == 2
+            and _is_trusted_python_interpreter(reference_argv[0])
             and _resolve_argv_target(reference_argv[1]) == adapter_path
         )
         if not argv_ok:
             return blocked(
                 "inconclusive",
                 "unpinned_reference_argv",
-                "Executed reference_argv does not match pinned reference_adapter_rel",
+                "Executed reference_argv must use the trusted interpreter and pinned reference_adapter_rel",
             )
         ref_env = {
             "INDRALOOM_BUDGET_REF_BIN": str(bin_path),
@@ -798,13 +814,13 @@ def run_proof_pinned_alignment(
     else:
         direct_exec = (
             isinstance(reference_argv, list)
-            and len(reference_argv) >= 1
+            and len(reference_argv) == 1
             and _resolve_argv_target(reference_argv[0]) == bin_path
         )
         python_script_exec = (
             isinstance(reference_argv, list)
-            and len(reference_argv) >= 2
-            and Path(reference_argv[0]).name.startswith("python")
+            and len(reference_argv) == 2
+            and _is_trusted_python_interpreter(reference_argv[0])
             and _resolve_argv_target(reference_argv[1]) == bin_path
         )
         if not (direct_exec or python_script_exec):

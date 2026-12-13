@@ -596,16 +596,26 @@ def slice_side_effects(cfg: CFG, target_pred: Callable[[ast.AST], bool] | None =
 
     pred = target_pred or _default_effect
     effect_blocks = [bid for bid, blk in sorted(cfg.blocks.items()) if any(pred(stmt) for stmt in blk.stmts)]
+    shadowed_names: set[str] = set(cfg.params)
+    for blk in cfg.blocks.values():
+        for stmt in blk.stmts:
+            defs, _ = _extract_defs_uses([stmt])
+            shadowed_names.update(defs)
     unclassified_calls: list[dict] = []
     for bid, blk in sorted(cfg.blocks.items()):
         for stmt in blk.stmts:
             for sub in ast.walk(stmt):
                 if isinstance(sub, ast.Call):
                     cname = ast.unparse(sub.func)
-                    if not pred(sub) and cname not in _PURE_BUILTINS:
+                    has_callback = (
+                        cname in {"sorted", "min", "max"} and any(kw.arg == "key" for kw in sub.keywords)
+                    ) or (cname in {"map", "filter"} and bool(sub.args))
+                    if not pred(sub) and (
+                        cname not in _PURE_BUILTINS or cname in shadowed_names or has_callback
+                    ):
                         unclassified_calls.append(
                             {
-                                "kind": "unclassified_call",
+                                "kind": "callback_or_higher_order" if has_callback else "unclassified_call",
                                 "call": cname,
                                 "block": bid,
                                 "line": getattr(sub, "lineno", None),

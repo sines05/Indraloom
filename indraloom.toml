@@ -1,4 +1,8 @@
-version = 1
+version = 2
+
+[assurance]
+manifest = "assurance/manifest.json"
+mode = "enforce"
 
 [[checks]]
 id = "unit"

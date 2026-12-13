@@ -128,14 +128,15 @@ class AbsVal:
     const_known: bool = False
     const_val: object = None
     typestate: str = "TOP"  # bottom | UNINIT | ACQUIRED | RELEASED | MAYBE_RELEASED | TOP
+    resource_id: int | None = None
 
     @classmethod
     def bottom(cls) -> AbsVal:
-        return cls(Interval.bottom(), "bottom", False, None, "bottom")
+        return cls(Interval.bottom(), "bottom", False, None, "bottom", None)
 
     @classmethod
     def top(cls) -> AbsVal:
-        return cls(Interval.top(), "maybe_null", False, None, "TOP")
+        return cls(Interval.top(), "maybe_null", False, None, "TOP", None)
 
     def join(self, other: AbsVal) -> AbsVal:
         if self.nullable == "bottom":
@@ -143,24 +144,36 @@ class AbsVal:
         if other.nullable == "bottom":
             return self
         same_const = self.const_known and other.const_known and self.const_val == other.const_val
+        same_rid = (
+            self.resource_id
+            if (self.resource_id is not None and self.resource_id == other.resource_id)
+            else None
+        )
         return AbsVal(
             interval=self.interval.join(other.interval),
             nullable=_join_nullable(self.nullable, other.nullable),
             const_known=same_const,
             const_val=self.const_val if same_const else None,
             typestate=_join_typestate(self.typestate, other.typestate),
+            resource_id=same_rid,
         )
 
     def widen(self, other: AbsVal) -> AbsVal:
         if self.nullable == "bottom":
             return other
         same_const = self.const_known and other.const_known and self.const_val == other.const_val
+        same_rid = (
+            self.resource_id
+            if (self.resource_id is not None and self.resource_id == other.resource_id)
+            else None
+        )
         return AbsVal(
             interval=self.interval.widen(other.interval),
             nullable=_join_nullable(self.nullable, other.nullable),
             const_known=same_const,
             const_val=self.const_val if same_const else None,
             typestate=_join_typestate(self.typestate, other.typestate),
+            resource_id=same_rid,
         )
 
 
@@ -174,7 +187,12 @@ def _widen_env(a: dict[str, AbsVal], b: dict[str, AbsVal]) -> dict[str, AbsVal]:
     return {k: a.get(k, AbsVal.bottom()).widen(b.get(k, AbsVal.top())) for k in keys}
 
 
-def _eval_expr(expr: ast.AST, env: dict[str, AbsVal], unknowns: list[dict]) -> AbsVal:
+def _eval_expr(
+    expr: ast.AST,
+    env: dict[str, AbsVal],
+    unknowns: list[dict],
+    resource_counter: list[int] | None = None,
+) -> AbsVal:
     if isinstance(expr, ast.Constant):
         v = expr.value
         if v is None:
@@ -196,13 +214,13 @@ def _eval_expr(expr: ast.AST, env: dict[str, AbsVal], unknowns: list[dict]) -> A
         return env.get(expr.id, AbsVal.top())
 
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
-        inner = _eval_expr(expr.operand, env, unknowns)
+        inner = _eval_expr(expr.operand, env, unknowns, resource_counter)
         cval = (-inner.const_val) if (inner.const_known and type(inner.const_val) is int) else None
         return AbsVal(inner.interval.neg(), inner.nullable, cval is not None, cval, "TOP")
 
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
-        left = _eval_expr(expr.left, env, unknowns)
-        right = _eval_expr(expr.right, env, unknowns)
+        left = _eval_expr(expr.left, env, unknowns, resource_counter)
+        right = _eval_expr(expr.right, env, unknowns, resource_counter)
         iv = (
             left.interval.add(right.interval)
             if isinstance(expr.op, ast.Add)
@@ -213,7 +231,11 @@ def _eval_expr(expr: ast.AST, env: dict[str, AbsVal], unknowns: list[dict]) -> A
     if isinstance(expr, ast.Call):
         fname = ast.unparse(expr.func)
         if fname.endswith(("acquire", "open_resource", "open")):
-            return AbsVal(Interval.top(), "nonnull", False, None, "ACQUIRED")
+            rid = None
+            if resource_counter is not None:
+                resource_counter[0] += 1
+                rid = resource_counter[0]
+            return AbsVal(Interval.top(), "nonnull", False, None, "ACQUIRED", rid)
         if fname in {"getattr", "eval", "exec", "__import__"}:
             unknowns.append(
                 {"kind": "reflection_top", "line": getattr(expr, "lineno", None), "reason": fname}
@@ -329,6 +351,7 @@ def interpret_function(
     visits: dict[int, int] = {}
     findings: list[dict] = []
     unknowns: list[dict] = list(cfg.unknowns)
+    resource_counter = [0]
     iterations = 0
 
     work = deque([cfg.entry])
@@ -342,7 +365,7 @@ def interpret_function(
         # Skip final test expression statement? Keep non-expr statements & handle Calls inside Expr
         for idx, stmt in enumerate(block.stmts):
             if isinstance(stmt, ast.Assign):
-                rhs_val = _eval_expr(stmt.value, state, unknowns)
+                rhs_val = _eval_expr(stmt.value, state, unknowns, resource_counter)
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
                         state[tgt.id] = rhs_val
@@ -356,7 +379,7 @@ def interpret_function(
                         )
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lhs = state.get(stmt.target.id, AbsVal.top())
-                rhs = _eval_expr(stmt.value, state, unknowns)
+                rhs = _eval_expr(stmt.value, state, unknowns, resource_counter)
                 if isinstance(stmt.op, ast.Add):
                     state[stmt.target.id] = AbsVal(
                         lhs.interval.add(rhs.interval), "nonnull", False, None, "TOP"
@@ -369,7 +392,7 @@ def interpret_function(
                     state[stmt.target.id] = AbsVal.top()
             elif isinstance(stmt, ast.Return):
                 ret_val = (
-                    _eval_expr(stmt.value, state, unknowns)
+                    _eval_expr(stmt.value, state, unknowns, resource_counter)
                     if stmt.value is not None
                     else AbsVal(Interval.bottom(), "null", True, None, "UNINIT")
                 )
@@ -393,8 +416,12 @@ def interpret_function(
                             }
                         )
                     state[rvar] = replace(cur, typestate="RELEASED")
+                    if cur.resource_id is not None:
+                        for alias_var, alias_val in list(state.items()):
+                            if alias_var != rvar and alias_val.resource_id == cur.resource_id:
+                                state[alias_var] = replace(alias_val, typestate="RELEASED")
                 else:
-                    _eval_expr(stmt.value, state, unknowns)
+                    _eval_expr(stmt.value, state, unknowns, resource_counter)
             elif bid == cfg.entry and idx == len(block.stmts) - 1:
                 # Could be a trailing branch test node stored directly in block.stmts
                 pass

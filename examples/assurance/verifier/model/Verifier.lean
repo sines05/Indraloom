@@ -1,5 +1,5 @@
 /- Formal specification of Indraloom's core verification decision (`decide`) and
-   v2 assurance obligation evaluator (`evaluate_obligations`), with constructive
+   v2 assurance obligation evaluator (`evaluate_obligations`), with 12 constructive
    theorems proving fail-closed behavior and monotonicity under Lean 4.16.0. -/
 
 namespace Verifier
@@ -18,56 +18,36 @@ def combineVerdicts (a b : Verdict) : Verdict :=
   | _, .inconclusive => .inconclusive
   | .pass, .pass => .pass
 
-inductive CheckKind where
-  | command
-  | plugin
-  | property
-  | lean
-  | tlc
-  | z3
-  | alignment
-  | mutation
-  | fault
-  | stateful
-  | metamorphic
-  | differential
-  | hypothesis
-  | python_mutation
-  | calibration
-  | other
-  deriving Repr, DecidableEq, BEq
-
-inductive EvidenceType where
-  | none
-  | lean_proof_receipt
-  | tlc_model_check
-  | z3_smt
-  | spec_quality
-  | other
-  deriving Repr, DecidableEq, BEq
-
-inductive ApprovalStatus where
-  | valid
-  | missing
-  | selfApproved
-  | invalid
-  deriving Repr, DecidableEq, BEq
-
 structure CheckSpec where
   id : String
-  kind : CheckKind
+  kind : String
   minCount : Nat
   deriving Repr, DecidableEq, BEq
 
 structure Evidence where
   id : String
   planDigest : String
-  kind : CheckKind
+  kind : String
   status : Verdict
   count : Nat
+  countValid : Bool
+  summaryNonEmpty : Bool
+  detailsValid : Bool
   witnesses : List String
-  evidenceType : EvidenceType
+  evidenceType : String
   certifiedExecution : Bool
+  leanReceiptOk : Bool
+  tlcExhaustive : Bool
+  deriving Repr, DecidableEq, BEq
+
+structure ApprovalRecord where
+  invId : String
+  author : String
+  approver : String
+  expired : Bool
+  digestValid : Bool
+  invariantPresent : Bool
+  decisionApproved : Bool
   deriving Repr, DecidableEq, BEq
 
 structure Obligation where
@@ -88,8 +68,9 @@ structure AssurancePolicy where
   declaredReqs : Option (List String)
   approvalsRequired : Bool
   approvalsDirOk : Bool
-  approvals : List (String × ApprovalStatus)
+  approvals : List ApprovalRecord
   obligations : List Obligation
+  unboundRequiredObligations : List String
   deriving Repr, DecidableEq, BEq
 
 structure Plan where
@@ -108,10 +89,17 @@ def lookupCheck (checks : List CheckSpec) (cid : String) : Option CheckSpec :=
 def lookupEvidence (evList : List Evidence) (cid : String) : Option Evidence :=
   evList.find? (fun e => e.id == cid)
 
-def lookupApproval (approvals : List (String × ApprovalStatus)) (invId : String) : ApprovalStatus :=
-  match approvals.find? (fun entry => entry.1 == invId) with
-  | some (_, st) => st
-  | none => .missing
+def isValidApproval (r : ApprovalRecord) : Bool :=
+  r.decisionApproved &&
+  r.invariantPresent &&
+  r.digestValid &&
+  !r.expired &&
+  !(r.approver.trim.isEmpty) &&
+  r.approver.trim == r.approver &&
+  r.author.trim != r.approver.trim
+
+def hasValidApproval (approvals : List ApprovalRecord) (invId : String) : Bool :=
+  approvals.any (fun r => r.invId == invId && isValidApproval r)
 
 def evalSingleEvidence (p : Plan) (ev : Evidence) (seen : List String) : Verdict × List String :=
   if seen.contains ev.id then
@@ -122,6 +110,7 @@ def evalSingleEvidence (p : Plan) (ev : Evidence) (seen : List String) : Verdict
     | some spec =>
       let seen' := ev.id :: seen
       if ev.planDigest != p.planDigest || ev.kind != spec.kind ||
+         !ev.summaryNonEmpty || !ev.detailsValid || !ev.countValid ||
          (ev.status == .pass && ev.count < spec.minCount) then
         (.inconclusive, seen')
       else
@@ -149,26 +138,60 @@ def evalCore (p : Plan) (evList : List Evidence) : Verdict :=
       (combineVerdicts vDig
         (combineVerdicts vEv vMissing)))
 
+def behavioralKinds : List String :=
+  ["command", "plugin", "junit", "property", "hypothesis", "stateful", "fault",
+   "alignment", "golden", "regression", "calibration", "mutation",
+   "python_mutation", "metamorphic", "differential", "visual", "browser", "journey"]
+
+def isFormalToken (tok : String) : Bool :=
+  tok == "lean" || tok == "theorem_proving" ||
+  tok == "tlc" || tok == "model_checking" ||
+  tok == "z3" || tok == "smt"
+
+def isBehavioralToken (tok : String) : Bool :=
+  tok == "alignment" || tok == "property" || tok == "mutation" ||
+  tok == "fault" || tok == "stateful" || tok == "metamorphic" ||
+  tok == "differential" || tok == "browser" || tok == "journey" ||
+  tok == "calibration" || tok == "schedule" || tok == "visual" ||
+  tok == "boundary" || tok == "conservation" || tok == "idempotency" ||
+  tok == "sqlite" || tok == "observer" || tok == "command" ||
+  tok == "verify" || tok == "plugin" || tok == "unit" ||
+  tok == "schema" || tok == "review" || tok == "links_schema" ||
+  tok == "full_verify" || tok == "mutation_matrix"
+
+def isKnownMethodToken (tok : String) : Bool :=
+  isFormalToken tok || isBehavioralToken tok
+
 def checkSatisfiesMethod (tok : String) (ev : Evidence) : Bool :=
-  match tok with
-  | "lean" | "theorem_proving" =>
-    ev.kind == .lean || (ev.kind == .plugin && ev.evidenceType == .lean_proof_receipt && ev.certifiedExecution)
-  | "tlc" | "model_checking" =>
-    ev.kind == .tlc || (ev.kind == .plugin && ev.evidenceType == .tlc_model_check && ev.certifiedExecution)
-  | "z3" | "smt" =>
-    ev.kind == .z3 ||
-      (ev.kind == .plugin &&
-        (ev.evidenceType == .z3_smt || ev.evidenceType == .spec_quality) &&
-        ev.certifiedExecution)
-  | "alignment" => ev.kind == .alignment
-  | "property" => ev.kind == .property || ev.kind == .hypothesis || ev.kind == .plugin
-  | "mutation" =>
-    ev.kind == .mutation || ev.kind == .python_mutation || ev.kind == .calibration || ev.kind == .plugin
-  | "fault" => ev.kind == .fault || ev.kind == .plugin
-  | "stateful" => ev.kind == .stateful || ev.kind == .plugin
-  | "metamorphic" => ev.kind == .metamorphic || ev.kind == .plugin
-  | "differential" => ev.kind == .differential || ev.kind == .plugin
-  | _ => true
+  if tok == "lean" || tok == "theorem_proving" then
+    ev.kind == "lean" ||
+      (ev.kind == "plugin" && ev.evidenceType == "lean_proof_receipt" &&
+       ev.certifiedExecution && ev.leanReceiptOk)
+  else if tok == "tlc" || tok == "model_checking" then
+    ev.kind == "tlc" ||
+      (ev.kind == "plugin" && ev.evidenceType == "tlc_model_check" &&
+       ev.certifiedExecution && ev.tlcExhaustive)
+  else if tok == "z3" || tok == "smt" then
+    ev.kind == "z3" ||
+      (ev.kind == "plugin" &&
+       (ev.evidenceType == "z3_smt" || ev.evidenceType == "spec_quality") &&
+       ev.certifiedExecution)
+  else if tok == "alignment" then ev.kind == "alignment"
+  else if tok == "property" then ev.kind == "property" || ev.kind == "hypothesis" || ev.kind == "plugin"
+  else if tok == "mutation" then
+    ev.kind == "mutation" || ev.kind == "python_mutation" ||
+    ev.kind == "calibration" || ev.kind == "plugin"
+  else if tok == "fault" then ev.kind == "fault" || ev.kind == "plugin"
+  else if tok == "stateful" then ev.kind == "stateful" || ev.kind == "plugin"
+  else if tok == "metamorphic" then ev.kind == "metamorphic" || ev.kind == "plugin"
+  else if tok == "differential" then ev.kind == "differential" || ev.kind == "plugin"
+  else if tok == "browser" then ev.kind == "browser" || ev.kind == "plugin"
+  else if tok == "journey" then ev.kind == "journey" || ev.kind == "plugin"
+  else if tok == "calibration" then ev.kind == "calibration" || ev.kind == "plugin"
+  else if tok == "visual" then ev.kind == "visual" || ev.kind == "plugin"
+  else if tok == "schedule" then ev.kind == "fault" || ev.kind == "stateful" || ev.kind == "plugin"
+  else if isBehavioralToken tok then behavioralKinds.contains ev.kind
+  else false
 
 def foldVerdicts {α : Type} (f : α → Verdict) (xs : List α) : Verdict :=
   xs.foldl (fun acc x => combineVerdicts acc (f x)) .pass
@@ -212,20 +235,21 @@ def evalObligation (p : Plan) (pol : AssurancePolicy) (evList : List Evidence) (
   let vApp :=
     if !pol.approvalsRequired then .pass
     else if !pol.approvalsDirOk then .inconclusive
-    else
-      match lookupApproval pol.approvals ob.invariantId with
-      | .valid => .pass
-      | _ => .inconclusive
+    else if hasValidApproval pol.approvals ob.invariantId then .pass else .inconclusive
+  let vEmptyChecks := if ob.checks.isEmpty then .inconclusive else .pass
   let vOverlap :=
     if ob.checks.any (fun c => ob.negativeControls.contains c) then .inconclusive else .pass
   let vPos := foldVerdicts (evalPositiveCheck p evMap ob.minCount) ob.checks
   let passing := passingChecksFor p evMap ob.minCount ob.checks
+  let vEmptyMethod := if ob.methodTokens.isEmpty then .inconclusive else .pass
   let vMethod :=
-    if passing.isEmpty then .pass
-    else
-      foldVerdicts
-        (fun tok => if passing.any (fun ev => checkSatisfiesMethod tok ev) then .pass else .inconclusive)
-        ob.methodTokens
+    foldVerdicts
+      (fun tok =>
+        if !isKnownMethodToken tok then .inconclusive
+        else if passing.isEmpty then .pass
+        else if passing.any (fun ev => checkSatisfiesMethod tok ev) then .pass
+        else .inconclusive)
+      ob.methodTokens
   let vNeg := foldVerdicts (evalNegativeControl p evMap) ob.negativeControls
   let observedWitnesses := passing.foldl (fun acc ev => acc ++ ev.witnesses) []
   let vWitness :=
@@ -234,13 +258,17 @@ def evalObligation (p : Plan) (pol : AssurancePolicy) (evList : List Evidence) (
     (combineVerdicts vInv
       (combineVerdicts vReq
         (combineVerdicts vApp
-          (combineVerdicts vOverlap
-            (combineVerdicts vPos
-              (combineVerdicts vMethod
-                (combineVerdicts vNeg vWitness)))))))
+          (combineVerdicts vEmptyChecks
+            (combineVerdicts vOverlap
+              (combineVerdicts vPos
+                (combineVerdicts vEmptyMethod
+                  (combineVerdicts vMethod
+                    (combineVerdicts vNeg vWitness)))))))))
 
 def evalAllObligations (p : Plan) (pol : AssurancePolicy) (evList : List Evidence) : Verdict :=
-  foldVerdicts (evalObligation p pol evList) pol.obligations
+  let vObs := foldVerdicts (evalObligation p pol evList) pol.obligations
+  let vUnbound := if pol.unboundRequiredObligations.isEmpty then .pass else .inconclusive
+  combineVerdicts vObs vUnbound
 
 def decide (p : Plan) (evList : List Evidence) : Verdict :=
   let coreV := evalCore p evList
@@ -252,7 +280,7 @@ def decide (p : Plan) (evList : List Evidence) : Verdict :=
     else
       coreV
 
--- Helper lemmas for constructive non-pass proofs
+-- Helper lemmas
 
 theorem combineVerdicts_left_non_pass (a b : Verdict) (h : a ≠ .pass) :
     combineVerdicts a b ≠ .pass := by
@@ -309,12 +337,15 @@ def filterEvidence (p : Plan) (evList : List Evidence) : List Evidence :=
   evList.filter (fun x => (lookupCheck p.checks x.id).isSome)
 
 def AllMatchingAreCommand (evList : List Evidence) (cid : String) : Prop :=
-  ∀ (e : Evidence), e ∈ evList → e.id = cid → e.kind = CheckKind.command
+  ∀ (e : Evidence), e ∈ evList → e.id = cid → e.kind = "command"
+
+def AllApprovalsSelf (approvals : List ApprovalRecord) (invId : String) : Prop :=
+  ∀ (r : ApprovalRecord), r ∈ approvals → r.invId = invId → r.author.trim = r.approver.trim
 
 def withObligation (p : Plan) (pol : AssurancePolicy) (extra : Obligation) : Plan :=
   { p with assurance := some { pol with obligations := extra :: pol.obligations } }
 
--- 9 Core Verifier Safety & Monotonicity Theorems
+-- 12 Core Verifier Safety & Monotonicity Theorems
 
 theorem empty_checks_never_pass (p : Plan) (evList : List Evidence)
     (h : p.checks = []) :
@@ -420,22 +451,23 @@ theorem missing_approval_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obl
     (hass : p.assurance = some pol) (henf : pol.enforced = true)
     (hreq : pol.approvalsRequired = true) (hdir : pol.approvalsDirOk = true)
     (hob : ob ∈ pol.obligations)
-    (hmiss : lookupApproval pol.approvals ob.invariantId = ApprovalStatus.missing) :
+    (hmiss : hasValidApproval pol.approvals ob.invariantId = false) :
     decide p evList ≠ Verdict.pass := by
   have hob_np : evalObligation p pol evList ob ≠ .pass := by
     have hvapp :
         (if !pol.approvalsRequired then Verdict.pass
          else if !pol.approvalsDirOk then Verdict.inconclusive
-         else match lookupApproval pol.approvals ob.invariantId with
-           | .valid => Verdict.pass
-           | _ => Verdict.inconclusive) ≠ .pass := by
+         else if hasValidApproval pol.approvals ob.invariantId then Verdict.pass else Verdict.inconclusive) ≠ .pass := by
       simp [hreq, hdir, hmiss]
     unfold evalObligation
     exact combineVerdicts_right_non_pass _ _
       (combineVerdicts_right_non_pass _ _
         (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hvapp)))
-  have hall : evalAllObligations p pol evList ≠ .pass :=
+  have hall_obs : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass :=
     foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    exact combineVerdicts_left_non_pass _ _ hall_obs
   simp [decide, hass, henf]
   exact combineVerdicts_right_non_pass _ _ hall
 
@@ -444,24 +476,21 @@ theorem self_approval_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obliga
     (hass : p.assurance = some pol) (henf : pol.enforced = true)
     (hreq : pol.approvalsRequired = true) (hdir : pol.approvalsDirOk = true)
     (hob : ob ∈ pol.obligations)
-    (hself : lookupApproval pol.approvals ob.invariantId = ApprovalStatus.selfApproved) :
+    (hself : AllApprovalsSelf pol.approvals ob.invariantId) :
     decide p evList ≠ Verdict.pass := by
-  have hob_np : evalObligation p pol evList ob ≠ .pass := by
-    have hvapp :
-        (if !pol.approvalsRequired then Verdict.pass
-         else if !pol.approvalsDirOk then Verdict.inconclusive
-         else match lookupApproval pol.approvals ob.invariantId with
-           | .valid => Verdict.pass
-           | _ => Verdict.inconclusive) ≠ .pass := by
-      simp [hreq, hdir, hself]
-    unfold evalObligation
-    exact combineVerdicts_right_non_pass _ _
-      (combineVerdicts_right_non_pass _ _
-        (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hvapp)))
-  have hall : evalAllObligations p pol evList ≠ .pass :=
-    foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
-  simp [decide, hass, henf]
-  exact combineVerdicts_right_non_pass _ _ hall
+  have hmiss : hasValidApproval pol.approvals ob.invariantId = false := by
+    cases hval : hasValidApproval pol.approvals ob.invariantId with
+    | false => rfl
+    | true =>
+      have ⟨r, hr_mem, hr_ok⟩ := List.any_eq_true.mp hval
+      simp only [Bool.and_eq_true] at hr_ok
+      have heq_id : r.invId = ob.invariantId := eq_of_beq hr_ok.1
+      have hauth_eq : r.author.trim = r.approver.trim := hself r hr_mem heq_id
+      have hisv : isValidApproval r = false := by
+        simp [isValidApproval, hauth_eq]
+      rw [hisv] at hr_ok
+      cases hr_ok.2
+  exact missing_approval_never_pass p pol ob evList hass henf hreq hdir hob hmiss
 
 theorem negative_control_overlap_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obligation)
     (cid : String) (evList : List Evidence)
@@ -477,9 +506,13 @@ theorem negative_control_overlap_never_pass (p : Plan) (pol : AssurancePolicy) (
     exact combineVerdicts_right_non_pass _ _
       (combineVerdicts_right_non_pass _ _
         (combineVerdicts_right_non_pass _ _
-          (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass .inconclusive _ (by decide)))))
-  have hall : evalAllObligations p pol evList ≠ .pass :=
+          (combineVerdicts_right_non_pass _ _
+            (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass .inconclusive _ (by decide))))))
+  have hall_obs : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass :=
     foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    exact combineVerdicts_left_non_pass _ _ hall_obs
   simp [decide, hass, henf]
   exact combineVerdicts_right_non_pass _ _ hall
 
@@ -495,36 +528,41 @@ theorem method_mismatch_command_lean_never_pass (p : Plan) (pol : AssurancePolic
     decide p evList ≠ Verdict.pass := by
   dsimp [filterEvidence] at hlk
   have hevid : ev.id = cid := by
-    have hmem : ev ∈ evList.filter (fun x => (lookupCheck p.checks x.id).isSome) :=
-      List.mem_of_find?_eq_some hlk
     simp only [lookupEvidence] at hlk
-    have hp := List.find?_some hlk
-    exact eq_of_beq hp
-  have hevcmd : ev.kind = .command := by
+    have hbeq := List.find?_some hlk
+    exact eq_of_beq hbeq
+  have hevcmd : ev.kind = "command" := by
     have hf := List.mem_filter.mp (List.mem_of_find?_eq_some hlk)
     exact honly_cmd ev hf.1 hevid
   have hpassing : passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks = [ev] := by
-    have hst : (Verdict.pass == Verdict.pass) = true := by decide
-    have hge : ob.minCount ≤ ev.count := hpass.2.2
-    simp [passingChecksFor, hchecks, hlk, hpass.1, hpass.2.1, hst, hge]
+    have hpd : (ev.planDigest == p.planDigest) = true := beq_iff_eq.mpr hpass.1
+    have hst : (ev.status == Verdict.pass) = true := by rw [hpass.2.1]; decide
+    have hge : Decidable.decide (ob.minCount ≤ ev.count) = true := decide_eq_true hpass.2.2
+    unfold passingChecksFor
+    rw [hchecks]
+    simp only [List.filterMap, hlk, hpd, hst, hge, Bool.and_self, ite_true]
+  have hknown : isKnownMethodToken "lean" = true := by decide
   have hsat : checkSatisfiesMethod "lean" ev = false := by
-    have hc1 : (CheckKind.command == CheckKind.lean) = false := by decide
-    have hc2 : (CheckKind.command == CheckKind.plugin) = false := by decide
-    simp [checkSatisfiesMethod, hevcmd, hc1, hc2]
+    have ht1 : ("lean" == "lean") = true := by decide
+    have hc1 : ("command" == "lean") = false := by decide
+    have hc2 : ("command" == "plugin") = false := by decide
+    simp only [checkSatisfiesMethod, hevcmd, ht1, hc1, hc2, Bool.true_or, ite_true,
+      Bool.false_and, Bool.false_or]
   have htok_np :
-      (if ([ev].any fun e => checkSatisfiesMethod "lean" e) = true then Verdict.pass else Verdict.inconclusive) ≠
-        .pass := by
-    simp [hsat]
+      (if !isKnownMethodToken "lean" then Verdict.inconclusive
+       else if ([ev] : List Evidence).isEmpty then Verdict.pass
+       else if [ev].any (fun e => checkSatisfiesMethod "lean" e) then Verdict.pass
+       else Verdict.inconclusive) ≠ .pass := by
+    simp [hknown, hsat]
   have hvmethod_np :
-      (if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).isEmpty
-       then Verdict.pass
-       else foldVerdicts
-         (fun tok =>
-           if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).any
-               (fun e => checkSatisfiesMethod tok e)
-           then Verdict.pass else Verdict.inconclusive)
-         ob.methodTokens) ≠ .pass := by
-    simp only [hpassing, List.isEmpty_cons, Bool.false_eq_true, ite_false]
+      foldVerdicts
+        (fun tok =>
+          if !isKnownMethodToken tok then Verdict.inconclusive
+          else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).isEmpty then Verdict.pass
+          else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).any (fun e => checkSatisfiesMethod tok e) then Verdict.pass
+          else Verdict.inconclusive)
+        ob.methodTokens ≠ .pass := by
+    rw [hpassing]
     exact foldVerdicts_mem_non_pass _ ob.methodTokens "lean" hlean htok_np
   have hob_np : evalObligation p pol evList ob ≠ .pass := by
     unfold evalObligation
@@ -533,9 +571,89 @@ theorem method_mismatch_command_lean_never_pass (p : Plan) (pol : AssurancePolic
         (combineVerdicts_right_non_pass _ _
           (combineVerdicts_right_non_pass _ _
             (combineVerdicts_right_non_pass _ _
-              (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hvmethod_np))))))
-  have hall : evalAllObligations p pol evList ≠ .pass :=
+              (combineVerdicts_right_non_pass _ _
+                (combineVerdicts_right_non_pass _ _
+                  (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hvmethod_np))))))))
+  have hall_obs : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass :=
     foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    exact combineVerdicts_left_non_pass _ _ hall_obs
+  simp [decide, hass, henf]
+  exact combineVerdicts_right_non_pass _ _ hall
+
+theorem empty_obligation_checks_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obligation)
+    (evList : List Evidence)
+    (hass : p.assurance = some pol) (henf : pol.enforced = true)
+    (hob : ob ∈ pol.obligations) (hempty : ob.checks = []) :
+    decide p evList ≠ Verdict.pass := by
+  have hob_np : evalObligation p pol evList ob ≠ .pass := by
+    unfold evalObligation
+    simp only [hempty, List.isEmpty_nil, ite_true]
+    exact combineVerdicts_right_non_pass _ _
+      (combineVerdicts_right_non_pass _ _
+        (combineVerdicts_right_non_pass _ _
+          (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass .inconclusive _ (by decide)))))
+  have hall_obs : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass :=
+    foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    exact combineVerdicts_left_non_pass _ _ hall_obs
+  simp [decide, hass, henf]
+  exact combineVerdicts_right_non_pass _ _ hall
+
+theorem unknown_method_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obligation)
+    (tok : String) (evList : List Evidence)
+    (hass : p.assurance = some pol) (henf : pol.enforced = true)
+    (hob : ob ∈ pol.obligations) (htok : tok ∈ ob.methodTokens)
+    (hunk : isKnownMethodToken tok = false) :
+    decide p evList ≠ Verdict.pass := by
+  have htok_np :
+      (if !isKnownMethodToken tok then Verdict.inconclusive
+       else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).isEmpty then Verdict.pass
+       else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).any (fun e => checkSatisfiesMethod tok e) then Verdict.pass
+       else Verdict.inconclusive) ≠ .pass := by
+    simp [hunk]
+  have hvmethod_np :
+      foldVerdicts
+        (fun t =>
+          if !isKnownMethodToken t then Verdict.inconclusive
+          else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).isEmpty then Verdict.pass
+          else if (passingChecksFor p (evList.filter (fun x => (lookupCheck p.checks x.id).isSome)) ob.minCount ob.checks).any (fun e => checkSatisfiesMethod t e) then Verdict.pass
+          else Verdict.inconclusive)
+        ob.methodTokens ≠ .pass :=
+    foldVerdicts_mem_non_pass _ ob.methodTokens tok htok htok_np
+  have hob_np : evalObligation p pol evList ob ≠ .pass := by
+    unfold evalObligation
+    exact combineVerdicts_right_non_pass _ _
+      (combineVerdicts_right_non_pass _ _
+        (combineVerdicts_right_non_pass _ _
+          (combineVerdicts_right_non_pass _ _
+            (combineVerdicts_right_non_pass _ _
+              (combineVerdicts_right_non_pass _ _
+                (combineVerdicts_right_non_pass _ _
+                  (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hvmethod_np))))))))
+  have hall_obs : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass :=
+    foldVerdicts_mem_non_pass (evalObligation p pol evList) pol.obligations ob hob hob_np
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    exact combineVerdicts_left_non_pass _ _ hall_obs
+  simp [decide, hass, henf]
+  exact combineVerdicts_right_non_pass _ _ hall
+
+theorem unbound_required_obligation_never_pass (p : Plan) (pol : AssurancePolicy)
+    (evList : List Evidence)
+    (hass : p.assurance = some pol) (henf : pol.enforced = true)
+    (hunbound : pol.unboundRequiredObligations ≠ []) :
+    decide p evList ≠ Verdict.pass := by
+  have hne : pol.unboundRequiredObligations.isEmpty = false := by
+    cases hlist : pol.unboundRequiredObligations with
+    | nil => exact absurd hlist hunbound
+    | cons _ _ => rfl
+  have hall : evalAllObligations p pol evList ≠ .pass := by
+    unfold evalAllObligations
+    simp only [hne, ite_false]
+    exact combineVerdicts_right_non_pass _ _ (by decide)
   simp [decide, hass, henf]
   exact combineVerdicts_right_non_pass _ _ hall
 
@@ -561,23 +679,39 @@ theorem obligations_monotone_non_pass (p : Plan) (pol : AssurancePolicy) (extra 
         evalAllObligations
           { p with assurance := some { pol with obligations := extra :: pol.obligations } }
           { pol with obligations := extra :: pol.obligations } evList ≠ .pass := by
-      unfold evalAllObligations foldVerdicts
-      simp only [List.foldl_cons]
-      cases hfst : evalObligation { p with assurance := some { pol with obligations := extra :: pol.obligations } }
-          { pol with obligations := extra :: pol.obligations } evList extra with
-      | fail => exact foldl_combine_acc_non_pass _ _ _ (by simp [combineVerdicts])
-      | inconclusive => exact foldl_combine_acc_non_pass _ _ _ (by simp [combineVerdicts])
-      | pass =>
-        have hpass0 : combineVerdicts Verdict.pass Verdict.pass = Verdict.pass := rfl
-        rw [hpass0]
-        have hfun :
-            (fun acc x => combineVerdicts acc (evalObligation
+      unfold evalAllObligations
+      cases hunb : pol.unboundRequiredObligations.isEmpty with
+      | false =>
+        simp only [hunb, ite_false]
+        exact combineVerdicts_right_non_pass _ _ (by decide)
+      | true =>
+        have hobs_np : foldVerdicts (evalObligation p pol evList) pol.obligations ≠ .pass := by
+          intro hok
+          simp [evalAllObligations, hunb, hok, combineVerdicts] at hall_np
+        have hcons_obs :
+            foldVerdicts (evalObligation
               { p with assurance := some { pol with obligations := extra :: pol.obligations } }
-              { pol with obligations := extra :: pol.obligations } evList x)) =
-            (fun acc x => combineVerdicts acc (evalObligation p pol evList x)) :=
-          funext (fun acc => funext (fun x => congrArg (combineVerdicts acc) (heqOb x)))
-        rw [hfun]
-        exact hall_np
+              { pol with obligations := extra :: pol.obligations } evList)
+              (extra :: pol.obligations) ≠ .pass := by
+          unfold foldVerdicts
+          simp only [List.foldl_cons]
+          cases hfst : evalObligation { p with assurance := some { pol with obligations := extra :: pol.obligations } }
+              { pol with obligations := extra :: pol.obligations } evList extra with
+          | fail => exact foldl_combine_acc_non_pass _ _ _ (by simp [combineVerdicts])
+          | inconclusive => exact foldl_combine_acc_non_pass _ _ _ (by simp [combineVerdicts])
+          | pass =>
+            have hpass0 : combineVerdicts Verdict.pass Verdict.pass = Verdict.pass := rfl
+            rw [hpass0]
+            have hfun :
+                (fun acc x => combineVerdicts acc (evalObligation
+                  { p with assurance := some { pol with obligations := extra :: pol.obligations } }
+                  { pol with obligations := extra :: pol.obligations } evList x)) =
+                (fun acc x => combineVerdicts acc (evalObligation p pol evList x)) :=
+              funext (fun acc => funext (fun x => congrArg (combineVerdicts acc) (heqOb x)))
+            unfold foldVerdicts at hobs_np
+            rw [hfun]
+            exact hobs_np
+        exact combineVerdicts_left_non_pass _ _ hcons_obs
     simp [decide, henf, heqCore, hcore]
     exact combineVerdicts_right_non_pass _ _ hcons
   · simp only [decide, henf, ite_true, heqCore]

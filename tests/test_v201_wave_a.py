@@ -33,6 +33,7 @@ from indraloom.cli import main as cli_main
 from indraloom.formal import (
     classify_spurious_trace,
     evaluate_spec_quality,
+    resolve_z3_executable,
     verify_lean_proof_receipt,
 )
 from indraloom.hypotheses import shrink_sequence_case
@@ -443,11 +444,7 @@ class WaveACorrectnessAndSafetyTests(unittest.TestCase):
         self.assertEqual(res_s04["status"], "inconclusive", res_s04)
 
         # F02: unsatisfiable invariant x < 0 on x: Nat rejected!
-        z3_bin = shutil.which("z3") or (
-            "/home/son/publickey_finder/venv/bin/z3"
-            if Path("/home/son/publickey_finder/venv/bin/z3").is_file()
-            else None
-        )
+        z3_bin = resolve_z3_executable()
         spec_unsat = {
             "name": "Contradiction",
             "variables": {"x": "Nat"},
@@ -481,7 +478,7 @@ class WaveACorrectnessAndSafetyTests(unittest.TestCase):
                 ]
             )
             with (
-                patch("indraloom.formal._find_z3", return_value="z3"),
+                patch("indraloom.formal.resolve_z3_executable", return_value="z3"),
                 patch("indraloom.formal.execute", side_effect=lambda *a, **k: next(fake_runs)),
             ):
                 res_f02 = evaluate_spec_quality(spec_unsat, self.work, self.work / "z3_f02")

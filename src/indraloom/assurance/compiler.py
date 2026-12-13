@@ -61,9 +61,11 @@ def compile_assurance_plan(
 
     compiled_obligations: list[dict] = []
     seen_ids: set[str] = set()
+    covered_assessed: set[str] = set()
     for mo in manifest_obligations:
         oid = str(mo["id"])
         seen_ids.add(oid)
+        covered_assessed.update(str(cid) for cid in mo.get("covers", []))
         entry = {
             k: mo[k]
             for k in (
@@ -75,6 +77,7 @@ def compile_assurance_plan(
                 "checks",
                 "witnesses",
                 "negative_controls",
+                "covers",
                 "min_count",
                 "critical",
             )
@@ -86,16 +89,21 @@ def compile_assurance_plan(
 
     for ao in risk["obligations"]:
         oid = str(ao["id"])
-        if oid in seen_ids:
+        if oid in seen_ids or oid in covered_assessed:
             continue
         seen_ids.add(oid)
+        rules = list(ao.get("rules", []))
+        reasons = list(ao.get("reasons", []))
         compiled_obligations.append(
             {
                 "id": oid,
                 "domain": ao.get("domain", ""),
                 "method": ao.get("method", ""),
-                "rule_id": ao.get("rule_id", ""),
-                "reason": ao.get("reason", ""),
+                "rule_version": ao.get("rule_version", ""),
+                "rules": rules,
+                "reasons": reasons,
+                "rule_id": rules[0] if rules else str(ao.get("rule_id", "")),
+                "reason": "; ".join(reasons) if reasons else str(ao.get("reason", "")),
                 "required": bool(ao.get("required", True)),
                 "checks": [],
                 "source": "assessed",

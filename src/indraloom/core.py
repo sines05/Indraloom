@@ -48,7 +48,9 @@ def _inputs(root):
     for directory, dirs, files in os.walk(root, onerror=onerror):
         here = Path(directory)
         skip = ignored | (
-            {"runs", "bench", "state", "lab", "attestations"} if here.name == ".indraloom" else set()
+            {"runs", "bench", "state", "lab", "attestations", "formal_lean_build"}
+            if here.name == ".indraloom"
+            else set()
         )
         dirs[:] = sorted(d for d in dirs if d not in skip and not d.endswith(".egg-info"))
         for name in sorted(files + [d for d in dirs if (here / d).is_symlink()]):
@@ -176,7 +178,7 @@ def plan(root: Path, base: str | None = None, *, changed_override: list[str] | N
             "assessed_obligations": [o for o in compiled["obligations"] if o.get("source") == "assessed"],
             "unbound_required_obligations": compiled["unbound_required_obligations"],
         }
-        for opt_k in ("root", "requirements", "invariants", "approvals_dir", "approvals_dir_exists"):
+        for opt_k in ("requirements", "invariants", "approvals_dir", "approvals_dir_exists"):
             if opt_k in ass and ass[opt_k] is not None:
                 p_ass[opt_k] = ass[opt_k]
         p["assurance"] = p_ass
@@ -195,7 +197,7 @@ def _valid(result, minimum):
     return result["status"] != "pass" or result["count"] >= minimum
 
 
-def decide(p: dict, evidence: list[dict], subject: str) -> dict:
+def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = None) -> dict:
     """A structural decision, not authentication of user-supplied records."""
     issues = []
     failed = []
@@ -232,13 +234,17 @@ def decide(p: dict, evidence: list[dict], subject: str) -> dict:
     if "assurance" in p:
         from .assurance.obligations import evaluate_obligations
 
-        ev_map = {
-            r["id"]: r
-            for r in evidence
-            if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"] in expected
-        }
+        ev_map: dict[str, dict] = {}
+        for r in evidence:
+            if (
+                isinstance(r, dict)
+                and isinstance(r.get("id"), str)
+                and r["id"] in expected
+                and r["id"] not in ev_map
+            ):
+                ev_map[r["id"]] = r
         ass_res = evaluate_obligations(
-            p["assurance"], ev_map, plan_digest=p["digest"], scope=p.get("scope", "full")
+            p["assurance"], ev_map, plan_digest=p["digest"], scope=p.get("scope", "full"), root=root
         )
         decision["assurance"] = ass_res
         if p["assurance"].get("mode") == "enforce":
@@ -331,7 +337,7 @@ def run(
                     wave[n] = pool.submit(_execute, config["checks"][n], root, folder / n, p)
             results.update({n: f.result() for n, f in wave.items()})
     evidence = [results[c["id"]] for c in p["checks"]]
-    decision = decide(p, evidence, digest(dict(_inputs(root))))
+    decision = decide(p, evidence, digest(dict(_inputs(root))), root=root)
     artifacts = dict(_inputs(folder))
     report = {
         "run": folder.name,
@@ -362,7 +368,7 @@ def require_pass(root: Path, artifact: str) -> None:
     evidence = report.get("evidence")
     if not isinstance(evidence, list):
         raise ValueError("Invalid evidence")
-    decision = decide(current, evidence, current["subject"])
+    decision = decide(current, evidence, current["subject"], root=root)
     if decision["status"] != "pass" or decision != report.get("decision"):
         raise ValueError("Verification did not pass")
 

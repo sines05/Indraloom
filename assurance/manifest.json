@@ -1,0 +1,53 @@
+{
+  "schema": "indraloom.assurance.manifest/v2",
+  "requirements": [
+    "REQ-CORE-SUITE",
+    "REQ-GUIDES-CATALOG",
+    "REQ-EXPLORE-ROUNDTRIP",
+    "REQ-VISUAL-PALETTE",
+    "REQ-ORACLE-CALIBRATION"
+  ],
+  "invariants": [
+    "INV-CORE-SUITE",
+    "INV-GUIDES-CATALOG",
+    "INV-EXPLORE-ROUNDTRIP",
+    "INV-VISUAL-PALETTE",
+    "INV-ORACLE-CALIBRATION"
+  ],
+  "obligations": [
+    {
+      "id": "O-CORE-UNIT",
+      "requirement_id": "REQ-CORE-SUITE",
+      "invariant_id": "INV-CORE-SUITE",
+      "method": "unit+property+fault+stateful+visual+calibration",
+      "scope": "full",
+      "checks": ["unit", "roundtrip", "queue", "retry", "palette", "oracle-calibration"],
+      "covers": [
+        "OBL-LOGIC-CORE",
+        "OBL-EFFECT-SAFETY",
+        "OBL-VERIFIER-CHALLENGE",
+        "OBL-FORMAL-LEAN",
+        "OBL-FORMAL-TLA",
+        "OBL-UI-JOURNEY",
+        "OBL-CONCURRENCY",
+        "OBL-ESCALATE-FULL-REVIEW"
+      ],
+      "witnesses": [],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-CORE-GUIDES",
+      "requirement_id": "REQ-GUIDES-CATALOG",
+      "invariant_id": "INV-GUIDES-CATALOG",
+      "method": "plugin",
+      "scope": "full",
+      "checks": ["guides"],
+      "witnesses": [],
+      "negative_controls": [],
+      "min_count": 36,
+      "critical": true
+    }
+  ]
+}

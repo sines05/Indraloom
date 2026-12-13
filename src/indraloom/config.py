@@ -231,7 +231,6 @@ def load(root: Path) -> dict:
                 approvals_dir_exists = resolved_app.is_dir()
         groups["assurance"] = {
             "mode": mode,
-            "root": str(root.resolve()),
             "manifest": manifest_data["manifest_path"],
             "manifest_digest": manifest_data["manifest_digest"],
             "requirements": manifest_data["requirements"],

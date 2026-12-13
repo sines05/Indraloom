@@ -89,9 +89,9 @@ def _call(root: Path, name: str, args: dict):
 
         return handoff(root, args["name"])
     if name == "assess":
-        from .assurance.assess import assess_risk
+        from .assurance.compiler import compile_assurance_plan
 
-        return assess_risk(root, task=args["task"])
+        return compile_assurance_plan(root, task=args["task"])
     if name == "obligations":
         from .assurance.compiler import compile_assurance_plan
 

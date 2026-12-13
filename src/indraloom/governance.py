@@ -314,13 +314,39 @@ def verify_trust_boundary(
     pinned_commit = pins.get("expected_commit") or (expected_pins or {}).get("expected_commit")
     if isinstance(pinned_commit, str) and pinned_commit.strip():
         observed_head = actual_git_head if actual_git_head is not None else _git_head(root)
-        if observed_head and observed_head != pinned_commit and not observed_head.startswith(pinned_commit):
+        if not observed_head:
+            return {
+                "status": "fail",
+                "reason": "missing_git_head",
+                "expected": pinned_commit,
+                "actual": None,
+                "summary": "Cannot verify expected_commit without an active Git HEAD",
+            }
+        if observed_head != pinned_commit and not observed_head.startswith(pinned_commit):
             return {
                 "status": "fail",
                 "reason": "commit_mismatch",
                 "expected": pinned_commit,
                 "actual": observed_head,
                 "summary": f"Pinned commit {pinned_commit!r} does not match Git HEAD {observed_head!r}",
+            }
+        attested_head = payload.get("git_head")
+        if (
+            not isinstance(attested_head, str)
+            or not attested_head.strip()
+            or (attested_head != pinned_commit and not attested_head.startswith(pinned_commit))
+            or (
+                attested_head != observed_head
+                and not attested_head.startswith(observed_head)
+                and not observed_head.startswith(attested_head)
+            )
+        ):
+            return {
+                "status": "fail",
+                "reason": "attested_commit_mismatch",
+                "expected": observed_head,
+                "actual": attested_head,
+                "summary": f"Attested payload git_head {attested_head!r} does not match Git HEAD {observed_head!r}",
             }
 
     # Report freshness / expiry age check (both attestation and check execution timestamp)

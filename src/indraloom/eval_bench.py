@@ -1463,7 +1463,7 @@ def run_paired_ablation(
     summary: dict[str, dict] = {}
     for arm, all_arm_rows in per_arm_rows.items():
         held_rows = [r for r in all_arm_rows if r["split"] == "held_out"]
-        rows = held_rows if held_rows else all_arm_rows
+        rows = held_rows
         n = len(rows)
         valid_trials = [r for r in rows if r["label"] == "valid_fix"]
         buggy_trials = [r for r in rows if r["label"] == "buggy_patch"]
@@ -1475,9 +1475,11 @@ def run_paired_ablation(
         )
         summary[arm] = {
             "sample_size_n": n,
+            "held_out_missing": n == 0,
             "all_splits_sample_size_n": len(all_arm_rows),
             "small_sample_warning": n < 20,
             "independent_grading": grader_fn is not None,
+            "unverified_self_reported": grader_fn is None,
             "verified_task_success_rate": (
                 round(sum(success_vals) / len(success_vals), 4) if success_vals else None
             ),
