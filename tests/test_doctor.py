@@ -91,7 +91,8 @@ class DoctorAndSetupTests(unittest.TestCase):
             self.assertEqual(res["status"], "inconclusive")
             self.assertEqual(len(res["executed"]), 1)
             self.assertEqual(res["manual_required"][0]["id"], "formal-lean")
-            self.assertNotIn("lean", " ".join(res["executed"][0]["argv"]))
+            self.assertNotIn("lean", res["executed"][0]["argv"])
+            self.assertTrue(res["executed"][0]["argv"][-1].endswith("[property]"))
 
     def test_setup_apply_failure_returns_fail(self):
         with (
