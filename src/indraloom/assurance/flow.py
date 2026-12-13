@@ -534,6 +534,39 @@ def explain_paths(
     return paths
 
 
+_PURE_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "float",
+        "frozenset",
+        "int",
+        "isinstance",
+        "issubclass",
+        "len",
+        "list",
+        "max",
+        "min",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "zip",
+    }
+)
+
+
 def slice_side_effects(cfg: CFG, target_pred: Callable[[ast.AST], bool] | None = None) -> dict:
     """Compute backward PDG-style slice around side-effect blocks and explain reachability."""
 
@@ -542,13 +575,43 @@ def slice_side_effects(cfg: CFG, target_pred: Callable[[ast.AST], bool] | None =
             if isinstance(sub, ast.Call):
                 name = ast.unparse(sub.func)
                 if any(
-                    tok in name for tok in ("save", "post", "send", "execute", "commit", "write", "close")
+                    tok in name
+                    for tok in (
+                        "save",
+                        "post",
+                        "put",
+                        "patch",
+                        "delete",
+                        "remove",
+                        "unlink",
+                        "send",
+                        "execute",
+                        "commit",
+                        "write",
+                        "close",
+                    )
                 ):
                     return True
         return False
 
     pred = target_pred or _default_effect
     effect_blocks = [bid for bid, blk in sorted(cfg.blocks.items()) if any(pred(stmt) for stmt in blk.stmts)]
+    unclassified_calls: list[dict] = []
+    for bid, blk in sorted(cfg.blocks.items()):
+        for stmt in blk.stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Call):
+                    cname = ast.unparse(sub.func)
+                    if not pred(sub) and cname not in _PURE_BUILTINS:
+                        unclassified_calls.append(
+                            {
+                                "kind": "unclassified_call",
+                                "call": cname,
+                                "block": bid,
+                                "line": getattr(sub, "lineno", None),
+                            }
+                        )
+    all_unknowns = list(cfg.unknowns) + unclassified_calls
     du = compute_def_use(cfg)
     preds: dict[int, list[int]] = {b: [] for b in cfg.blocks}
     for e in cfg.edges:
@@ -572,13 +635,13 @@ def slice_side_effects(cfg: CFG, target_pred: Callable[[ast.AST], bool] | None =
                 q.append(p)
 
     paths = {bid: explain_paths(cfg, bid) for bid in effect_blocks}
-    no_effect_proven = (not effect_blocks) and (not cfg.truncated) and (not cfg.unknowns)
+    no_effect_proven = (not effect_blocks) and (not cfg.truncated) and (not all_unknowns)
     return {
         "function": cfg.name,
         "effect_blocks": effect_blocks,
         "slice_blocks": sorted(slice_blocks),
         "paths": paths,
         "truncated": cfg.truncated,
-        "unknowns": cfg.unknowns,
+        "unknowns": all_unknowns,
         "no_effect_proven": no_effect_proven,
     }

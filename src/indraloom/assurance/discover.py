@@ -116,32 +116,93 @@ def load_intent_sources(
 
 
 def _norm_constraint(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
+    """Normalize whitespace while preserving case inside string literals."""
+    parts = re.split(r"""('[^']*'|"[^"]*")""", text.strip())
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+        else:
+            out.append(re.sub(r"\s+", " ", part).lower())
+    return "".join(out).strip()
+
+
+def _parse_numeric_bound(op: str, rhs: str) -> tuple[float | None, bool, float | None, bool] | None:
+    try:
+        val = float(rhs)
+    except ValueError:
+        return None
+    if op == "==":
+        return (val, True, val, True)
+    if op == ">=":
+        return (val, True, None, False)
+    if op == ">":
+        return (val, False, None, False)
+    if op == "<=":
+        return (None, False, val, True)
+    if op == "<":
+        return (None, False, val, False)
+    return None
+
+
+def _bounds_disjoint(
+    b1: tuple[float | None, bool, float | None, bool],
+    b2: tuple[float | None, bool, float | None, bool],
+) -> bool:
+    lo1, lo1_inc, hi1, hi1_inc = b1
+    lo2, lo2_inc, hi2, hi2_inc = b2
+    if lo1 is None:
+        lo, lo_inc = lo2, lo2_inc
+    elif lo2 is None or lo1 > lo2:
+        lo, lo_inc = lo1, lo1_inc
+    elif lo2 > lo1:
+        lo, lo_inc = lo2, lo2_inc
+    else:
+        lo, lo_inc = lo1, (lo1_inc and lo2_inc)
+
+    if hi1 is None:
+        hi, hi_inc = hi2, hi2_inc
+    elif hi2 is None or hi1 < hi2:
+        hi, hi_inc = hi1, hi1_inc
+    elif hi2 < hi1:
+        hi, hi_inc = hi2, hi2_inc
+    else:
+        hi, hi_inc = hi1, (hi1_inc and hi2_inc)
+
+    if lo is not None and hi is not None:
+        return lo > hi or (lo == hi and not (lo_inc and hi_inc))
+    return False
 
 
 def _are_conflicting(c1: str, c2: str) -> bool:
     n1, n2 = _norm_constraint(c1), _norm_constraint(c2)
     if n1 == n2:
         return False
-    for op_a, op_b in (
-        ("<=", "<"),
-        ("<=", ">"),
-        ("<", ">="),
-        ("==", "!="),
-        ("never ", "always "),
-        ("0", "1"),
-    ):
-        if (op_a in n1 and op_b in n2) or (op_b in n1 and op_a in n2):
-            return True
-    # Detect identical left-hand token or same scope keyword with distinct equality/threshold RHS
     m1 = re.match(r"^([a-zA-Z0-9_.\s+*-]+?)\s*(==|!=|<=|>=|<|>)\s*(.+)$", n1)
     m2 = re.match(r"^([a-zA-Z0-9_.\s+*-]+?)\s*(==|!=|<=|>=|<|>)\s*(.+)$", n2)
-    if (
-        m1
-        and m2
-        and m1.group(1).strip() == m2.group(1).strip()
-        and (m1.group(2), m1.group(3)) != (m2.group(2), m2.group(3))
-    ):
+    if m1 and m2 and m1.group(1).strip() == m2.group(1).strip():
+        op1, r1 = m1.group(2), m1.group(3).strip()
+        op2, r2 = m2.group(2), m2.group(3).strip()
+        if (op1, op2) == ("==", "!=") or (op1, op2) == ("!=", "=="):
+            if r1 == r2:
+                return True
+        if op1 == "==" and op2 == "==" and r1 != r2:
+            return True
+        b1 = _parse_numeric_bound(op1, r1)
+        b2 = _parse_numeric_bound(op2, r2)
+        if b1 is not None and b2 is not None:
+            return _bounds_disjoint(b1, b2)
+        if r1 == r2 and {op1, op2} in (
+            {"<=", "<"},
+            {">=", ">"},
+            {"<=", ">"},
+            {"<", ">="},
+            {"<", ">"},
+            {"==", "!="},
+        ):
+            return True
+        return False
+    if ("never " in n1 and "always " in n2) or ("always " in n1 and "never " in n2):
         return True
     return False
 

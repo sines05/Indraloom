@@ -153,7 +153,13 @@ def approve_invariant(
     datetime.fromisoformat(expiry.replace("Z", "+00:00"))
 
     norm = validate_record(inv)
-    if norm["producer"]["name"] == approver or norm["body"].get("author") == approver:
+    app_norm = approver.strip()
+    if app_norm != approver:
+        raise ValueError(f"Approver identity must not have leading/trailing whitespace: {approver!r}")
+    if (
+        str(norm["producer"]["name"]).strip() == app_norm
+        or str(norm["body"].get("author", "")).strip() == app_norm
+    ):
         raise ValueError(f"Self-approval is forbidden ({approver!r})")
     if _is_tautological_assumption(norm):
         raise ValueError(
@@ -269,7 +275,13 @@ def verify_approval(
     if body.get("decision") != "approved":
         raise ValueError("Approval decision is not 'approved'")
     approver = body.get("approver", "")
-    if approver == inv_norm["producer"]["name"] or approver == inv_norm["body"].get("author"):
+    if not isinstance(approver, str) or not approver.strip() or approver.strip() != approver:
+        raise ValueError(f"Invalid approver identity: {approver!r}")
+    approver_clean = approver.strip()
+    if (
+        str(inv_norm["producer"]["name"]).strip() == approver_clean
+        or str(inv_norm["body"].get("author", "")).strip() == approver_clean
+    ):
         raise ValueError(f"Self-approval detected: {approver!r}")
 
     expected_dig = record_digest(inv_norm)

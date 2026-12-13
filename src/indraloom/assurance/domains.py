@@ -228,7 +228,7 @@ def _eval_expr(expr: ast.AST, env: dict[str, AbsVal], unknowns: list[dict]) -> A
     return AbsVal.top()
 
 
-def _flip_op(op: ast.cmpop) -> ast.cmpop:
+def _flip_op(op: ast.cmpop) -> ast.cmpop | None:
     mapping = {
         ast.Lt: ast.Gt,
         ast.LtE: ast.GtE,
@@ -237,10 +237,11 @@ def _flip_op(op: ast.cmpop) -> ast.cmpop:
         ast.Eq: ast.Eq,
         ast.NotEq: ast.NotEq,
     }
-    return mapping.get(type(op), op)()
+    cls = mapping.get(type(op))
+    return cls() if cls is not None else None
 
 
-def _negate_op(op: ast.cmpop) -> ast.cmpop:
+def _negate_op(op: ast.cmpop) -> ast.cmpop | None:
     mapping = {
         ast.Lt: ast.GtE,
         ast.LtE: ast.Gt,
@@ -251,7 +252,8 @@ def _negate_op(op: ast.cmpop) -> ast.cmpop:
         ast.Is: ast.IsNot,
         ast.IsNot: ast.Is,
     }
-    return mapping.get(type(op), op)()
+    cls = mapping.get(type(op))
+    return cls() if cls is not None else None
 
 
 def _apply_cmp(var: str, op: ast.cmpop, c: int, env: dict[str, AbsVal]) -> dict[str, AbsVal]:
@@ -281,6 +283,8 @@ def _refine_env(env: dict[str, AbsVal], expr: ast.AST, truth: bool) -> dict[str,
     left, op, right = expr.left, expr.ops[0], expr.comparators[0]
     if not truth:
         op = _negate_op(op)
+        if op is None:
+            return env
 
     if (
         isinstance(op, (ast.Is, ast.IsNot))
@@ -296,7 +300,8 @@ def _refine_env(env: dict[str, AbsVal], expr: ast.AST, truth: bool) -> dict[str,
     if isinstance(left, ast.Name) and isinstance(right, ast.Constant) and type(right.value) is int:
         return _apply_cmp(left.id, op, right.value, env)
     if isinstance(right, ast.Name) and isinstance(left, ast.Constant) and type(left.value) is int:
-        return _apply_cmp(right.id, _flip_op(op), left.value, env)
+        flipped = _flip_op(op)
+        return _apply_cmp(right.id, flipped, left.value, env) if flipped is not None else env
     return env
 
 
@@ -336,12 +341,19 @@ def interpret_function(
 
         # Skip final test expression statement? Keep non-expr statements & handle Calls inside Expr
         for idx, stmt in enumerate(block.stmts):
-            if (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-            ):
-                state[stmt.targets[0].id] = _eval_expr(stmt.value, state, unknowns)
+            if isinstance(stmt, ast.Assign):
+                rhs_val = _eval_expr(stmt.value, state, unknowns)
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        state[tgt.id] = rhs_val
+                    else:
+                        unknowns.append(
+                            {
+                                "kind": "complex_assign_target",
+                                "target": ast.unparse(tgt),
+                                "line": getattr(stmt, "lineno", None),
+                            }
+                        )
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lhs = state.get(stmt.target.id, AbsVal.top())
                 rhs = _eval_expr(stmt.value, state, unknowns)

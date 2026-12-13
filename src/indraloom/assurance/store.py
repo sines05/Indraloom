@@ -214,18 +214,62 @@ def compute_freshness(
     """Determine fresh/stale status per record and propagate staleness along reverse DAG edges."""
     root_res = root.resolve()
     norm_records = [validate_record(r) for r in records]
-    by_key = {(r["id"], r["revision"]): r for r in norm_records}
+    by_key: dict[tuple[str, int], dict] = {}
     by_id: dict[str, list[dict]] = {}
     digests = {}
     for rec in norm_records:
         key = (rec["id"], rec["revision"])
+        if key in by_key:
+            raise ValueError(f"Duplicate record key in compute_freshness: {key[0]}@{key[1]}")
+        by_key[key] = rec
         by_id.setdefault(rec["id"], []).append(rec)
         digests[key] = record_digest(rec)
+
+    # Detect cycles on DAG edges before propagating freshness/staleness
+    adj: dict[tuple[str, int], list[tuple[str, int]]] = {k: [] for k in by_key}
+    for key, rec in by_key.items():
+        for lnk in rec["links"]:
+            if lnk["edge"] not in DAG_EDGE_TYPES:
+                continue
+            tid, trev = lnk["target_id"], lnk["target_revision"]
+            if trev is not None:
+                tgt = by_key.get((tid, trev))
+            else:
+                cands = by_id.get(tid, [])
+                tgt = max(cands, key=lambda c: c["revision"]) if cands else None
+            if tgt is not None:
+                adj[key].append((tgt["id"], tgt["revision"]))
+
+    cycle_nodes: set[tuple[str, int]] = set()
+    color: dict[tuple[str, int], int] = {}
+    stack: list[tuple[str, int]] = []
+
+    def _dfs(node: tuple[str, int]) -> None:
+        st = color.get(node, 0)
+        if st == 1:
+            if node in stack:
+                cycle_nodes.update(stack[stack.index(node) :])
+            cycle_nodes.add(node)
+            return
+        if st == 2:
+            return
+        color[node] = 1
+        stack.append(node)
+        for nxt in adj.get(node, ()):
+            _dfs(nxt)
+        stack.pop()
+        color[node] = 2
+
+    for k in by_key:
+        if color.get(k, 0) == 0:
+            _dfs(k)
 
     direct_reasons: dict[tuple[str, int], list[str]] = {k: [] for k in by_key}
 
     for key, rec in by_key.items():
         reasons = direct_reasons[key]
+        if key in cycle_nodes:
+            reasons.append("cyclic_dependency")
         # 1. Check pinned source_refs against current files on disk
         for ref in rec["source_refs"]:
             if ref["blob_sha256"] is not None:

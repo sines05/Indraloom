@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -138,9 +139,16 @@ class JobTrackerSdlcTests(unittest.TestCase):
         budget = brief["slo"]["p95_budget_ms"]
         self.assertEqual(brief["human_ux_approval"], "required_outside_runtime")
 
-        perf_ok = evaluate_perf_profile(
-            [12.0, 14.0, 13.0, 15.0, 12.5], warmup_discarded=2, p95_budget_ms=budget
-        )
+        # Real timed workload for perf_ok plus deterministic slow/noisy controls
+        measured_ms = []
+        for idx in range(7):
+            t0 = time.process_time()
+            for j in range(400):
+                payload = {"items": [{"id": f"j{idx}_{j}", "status": "completed", "receipt": f"r{j}"}]}
+                res = validate_api_contract(contract, 200, payload)
+                self.assertEqual(res["status"], "pass")
+            measured_ms.append((time.process_time() - t0) * 1000.0)
+        perf_ok = evaluate_perf_profile(measured_ms, warmup_discarded=2, p95_budget_ms=budget)
         self.assertEqual(perf_ok["status"], "pass", perf_ok)
 
         perf_slow = evaluate_perf_profile([80.0, 85.0, 82.0, 90.0], warmup_discarded=2, p95_budget_ms=budget)

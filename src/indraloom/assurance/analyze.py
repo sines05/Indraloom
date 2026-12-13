@@ -16,11 +16,55 @@ from .records import loads_strict, normalize_rel_path
 
 _HTTP_MODULES = frozenset({"requests", "httpx", "aiohttp", "urllib", "urllib.request", "http.client"})
 _DB_MODULES = frozenset({"sqlite3", "psycopg", "psycopg2", "pymysql", "sqlalchemy"})
-_SQL_READ_RE = re.compile(r"^\s*(?:SELECT|PRAGMA|EXPLAIN|SHOW|WITH\b.*\bSELECT)\b", re.IGNORECASE | re.DOTALL)
+_SQL_READ_RE = re.compile(r"^\s*(?:SELECT|PRAGMA|EXPLAIN|SHOW)\b", re.IGNORECASE)
 _SQL_WRITE_RE = re.compile(
     r"^\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|MERGE)\b",
     re.IGNORECASE,
 )
+
+
+def _classify_sql_hint(sql_text: str) -> str:
+    stripped = sql_text.strip()
+    if _SQL_READ_RE.match(stripped):
+        return "db_read"
+    if _SQL_WRITE_RE.match(stripped):
+        return "db_write"
+    if re.match(r"^WITH\b", stripped, re.IGNORECASE):
+        # Walk balanced parentheses across CTE definitions to inspect the top-level main statement.
+        i = 4
+        n = len(stripped)
+        depth = 0
+        in_str: str | None = None
+        last_top_stmt = stripped[4:]
+        while i < n:
+            ch = stripped[i]
+            if in_str:
+                if ch == in_str:
+                    in_str = None
+                elif ch == "\\" and i + 1 < n:
+                    i += 1
+            elif ch in ("'", '"'):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+                if depth == 0:
+                    rem = stripped[i + 1 :].lstrip()
+                    last_top_stmt = rem
+                    if not rem.startswith(","):
+                        break
+            i += 1
+        head = last_top_stmt.lstrip(", \t\r\n")
+        if _SQL_WRITE_RE.match(head):
+            return "db_write"
+        if _SQL_READ_RE.match(head):
+            return "db_read"
+        # Fall back conservatively when top-level statement after CTE is unclear or contains writes.
+        if re.search(r"\b(?:INSERT|UPDATE|DELETE|REPLACE)\b", head, re.IGNORECASE):
+            return "db_write"
+        return "unknown"
+    return "unknown"
 
 
 @dataclass(frozen=True)
@@ -357,6 +401,14 @@ class _FileVisitor(ast.NodeVisitor):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
                         self.var_types[-1][tgt.id] = aliased
+        elif isinstance(node.value, ast.Attribute):
+            chain = _call_root_chain(node.value)
+            if chain:
+                base = self._lookup_var(chain[0]) or chain[0]
+                resolved_expr = ".".join([base, *chain[1:]])
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        self.var_types[-1][tgt.id] = resolved_expr
         for tgt in node.targets:
             self._record_target_write(tgt, node)
         self.generic_visit(node)
@@ -417,7 +469,8 @@ class _FileVisitor(ast.NodeVisitor):
         # Real HTTP library calls vs injected/fake clients
         top_mod = full_chain[0]
         mod_two = ".".join(full_chain[:2])
-        if (top_mod in _HTTP_MODULES or mod_two in _HTTP_MODULES) and method in {
+        resolved_method = full_chain[-1]
+        if (top_mod in _HTTP_MODULES or mod_two in _HTTP_MODULES) and resolved_method in {
             "get",
             "post",
             "put",
@@ -426,7 +479,7 @@ class _FileVisitor(ast.NodeVisitor):
             "request",
             "urlopen",
         }:
-            hint = "network_read" if method == "get" else "network_write"
+            hint = "network_read" if resolved_method == "get" else "network_write"
             self._add_fact(
                 node,
                 kind="call",
@@ -441,18 +494,13 @@ class _FileVisitor(ast.NodeVisitor):
 
         # DB alias / connection / cursor execute
         is_db_target = any(m in _DB_MODULES for m in full_chain) or (
-            method in {"execute", "executemany", "commit", "rollback"} and resolved_head is not None
+            resolved_method in {"execute", "executemany", "commit", "rollback"} and resolved_head is not None
         )
-        if is_db_target and method in {"execute", "executemany"}:
+        if is_db_target and resolved_method in {"execute", "executemany"}:
             sql_arg = node.args[0] if node.args else None
             if isinstance(sql_arg, ast.Constant) and isinstance(sql_arg.value, str):
                 sql_text = sql_arg.value
-                if _SQL_READ_RE.match(sql_text):
-                    hint = "db_read"
-                elif _SQL_WRITE_RE.match(sql_text):
-                    hint = "db_write"
-                else:
-                    hint = "unknown"
+                hint = _classify_sql_hint(sql_text)
                 self._add_fact(
                     node,
                     kind="call",

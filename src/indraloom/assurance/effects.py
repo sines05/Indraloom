@@ -27,15 +27,9 @@ def classify_external_operations(trace_report: dict) -> list[dict]:
         reqs = [e for e in evs if e["kind"] == "HttpRequest"]
         resps = [e for e in evs if e["kind"] == "HttpResponse"]
         timeouts_or_errs = [e for e in evs if e["kind"] in ("Timeout", "Exception")]
-        persisted = any(
-            (
-                e["kind"] == "HttpResponse"
-                and e.get("sanitized_attributes", {}).get("receipt_present") is True
-                and not timeouts_or_errs
-            )
-            or e["kind"] in ("DbWrite", "TransactionCommit")
-            for e in evs
-        )
+        has_db_write = any(e["kind"] == "DbWrite" for e in evs)
+        has_commit = any(e["kind"] == "TransactionCommit" for e in evs)
+        persisted = has_db_write and has_commit
         methods = sorted(
             {
                 str(e.get("sanitized_attributes", {}).get("method", ""))
@@ -56,14 +50,16 @@ def classify_external_operations(trace_report: dict) -> list[dict]:
         elif reqs and timeouts_or_errs:
             # Timeout or lost ACK after request NEVER becomes 'rejected'
             state = "ambiguous"
-        elif reqs and resps and persisted:
+        elif persisted:
             state = "persisted"
         elif reqs and resps:
             state = "acked"
         elif reqs:
             state = "ambiguous"
+        elif has_db_write:
+            state = "uncommitted_write"
         else:
-            state = "persisted" if persisted else "request_sent"
+            state = "request_sent"
 
         classified.append(
             {
@@ -116,27 +112,60 @@ def reconcile_effects(
             "triage_items": [],
         }
 
-    violations: list[dict] = []
-    for seam, forbidden in (forbid_effects_in_seams or {}).items():
-        forb_set = set(forbidden)
-        for ev in events:
-            attrs = ev.get("sanitized_attributes", {})
-            ev_seam = attrs.get("seam") or attrs.get("function")
-            if ev_seam != seam:
-                continue
-            method = attrs.get("method")
-            if ev["kind"] in forb_set or (method and method in forb_set):
-                violations.append(
-                    {
-                        "seam": seam,
-                        "event_id": ev["event_id"],
-                        "kind": ev["kind"],
-                        "method": method,
-                        "operation_id": ev.get("operation_id"),
-                    }
-                )
-
     operations = classify_external_operations(trace_report)
+    if forbid_effects_in_seams and not operations:
+        return {
+            "status": "inconclusive",
+            "reasons": ["no_observed_operations"],
+            "observed_seams": sorted(observed_seams),
+            "operations": operations,
+            "violations": [],
+            "triage_items": [],
+        }
+
+    # Track per-actor active seam stack from FunctionEnter / FunctionExit markers as well as explicit seam tags.
+    active_stack: dict[str, list[str]] = {}
+    violations: list[dict] = []
+    seen_viol: set[tuple[str, str]] = set()
+    for ev in events:
+        attrs = ev.get("sanitized_attributes", {})
+        actor = str(ev.get("actor", "main"))
+        ev_seam = attrs.get("seam") or attrs.get("function")
+        if ev["kind"] == "FunctionEnter" and ev_seam:
+            active_stack.setdefault(actor, []).append(str(ev_seam))
+        elif ev["kind"] == "FunctionExit":
+            stk = active_stack.get(actor, [])
+            if stk:
+                if ev_seam and ev_seam in stk:
+                    while stk:
+                        popped = stk.pop()
+                        if popped == ev_seam:
+                            break
+                else:
+                    stk.pop()
+
+        candidate_seams = set(active_stack.get(actor, []))
+        if ev_seam:
+            candidate_seams.add(str(ev_seam))
+
+        method = attrs.get("method")
+        for seam, forbidden in (forbid_effects_in_seams or {}).items():
+            if seam not in candidate_seams:
+                continue
+            forb_set = set(forbidden)
+            if ev["kind"] in forb_set or (method and method in forb_set):
+                key = (seam, str(ev["event_id"]))
+                if key not in seen_viol:
+                    seen_viol.add(key)
+                    violations.append(
+                        {
+                            "seam": seam,
+                            "event_id": ev["event_id"],
+                            "kind": ev["kind"],
+                            "method": method,
+                            "operation_id": ev.get("operation_id"),
+                        }
+                    )
     observed_methods = {m for op in operations for m in op["methods"]}
     triage_items: list[dict] = []
 

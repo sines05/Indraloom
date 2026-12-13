@@ -591,7 +591,9 @@ def dispatch(a):
             if not resolved_cand.is_relative_to(root):
                 raise ValueError("Candidate path must stay inside project root")
             cand = loads_strict(resolved_cand.read_bytes())
-            author = cand.get("producer", {}).get("name", "")
+            if not isinstance(cand, dict):
+                raise ValueError("Candidate record must be a JSON object")
+            author = (cand.get("producer") if isinstance(cand.get("producer"), dict) else {}).get("name", "")
             if author and a.reviewer.strip() == str(author).strip():
                 raise ValueError("Independent review forbids reviewer == author self-approval")
             if a.decision == "approve":

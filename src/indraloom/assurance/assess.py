@@ -99,7 +99,7 @@ def assess_risk(
     code_changes = [p for p in changed_files if p.endswith(".py") or p.endswith(JS_EXTENSIONS)]
     if code_changes:
         imp = impact(root_res, code_changes)
-        affected_files = imp["affected"]
+        affected_files = sorted(set(changed_files) | set(imp["affected"]))
         uncertain_graph = imp["uncertain"]
         impact_warnings = imp["warnings"]
 

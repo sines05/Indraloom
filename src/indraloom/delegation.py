@@ -240,7 +240,21 @@ def _review_worktree(task, judge, root, out, timeout, verify_argv):
             vinfo = None
             if verify_argv:
                 stage = "verifier"
-                vinfo = _run_verifier(verify_argv, wt_path, evidence, timeout)
+                if "diff" in proposal:
+                    with TemporaryDirectory(prefix="indraloom-verify-") as v_parent:
+                        v_path = Path(v_parent) / "clean"
+                        _git(root, "worktree", "add", "--detach", str(v_path), "HEAD")
+                        try:
+                            _apply_unified_diff(v_path, proposal["diff"])
+                            vinfo = _run_verifier(verify_argv, v_path, evidence, timeout)
+                        finally:
+                            subprocess.run(
+                                ["git", "worktree", "remove", "--force", str(v_path)],
+                                cwd=root,
+                                capture_output=True,
+                            )
+                else:
+                    vinfo = _run_verifier(verify_argv, wt_path, evidence, timeout)
                 row["verification"] = vinfo
                 judge_payload["verification"] = vinfo
 

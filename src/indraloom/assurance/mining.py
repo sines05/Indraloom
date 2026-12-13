@@ -25,8 +25,10 @@ def _state_vars(sample: dict) -> dict[str, int | float]:
 def _eval_predicate(pred: dict, sample: dict) -> bool:
     tpl = pred["template"]
     vals = _state_vars(sample)
-    before = {k: v for k, v in (sample.get("before") or {}).items() if _is_num(v)}
-    after = {k: v for k, v in (sample.get("after") or {}).items() if _is_num(v)}
+    raw_before = sample.get("before")
+    raw_after = sample.get("after")
+    before = {k: v for k, v in (raw_before or {}).items() if _is_num(v)}
+    after = {k: v for k, v in (raw_after or {}).items() if _is_num(v)}
 
     if tpl == "constant":
         var = pred["var"]
@@ -60,8 +62,8 @@ def _eval_predicate(pred: dict, sample: dict) -> bool:
             return True
         return after[var] >= before[var] if d == "non_decreasing" else after[var] <= before[var]
     if tpl == "pre_post":
-        if sample.get("accepted") is False and before and after:
-            return before == after
+        if sample.get("accepted") is False and isinstance(raw_before, dict) and isinstance(raw_after, dict):
+            return raw_before == raw_after
         return True
     if tpl == "no_op":
         delta = sample.get("delta") or {}
@@ -76,6 +78,35 @@ def _eval_predicate(pred: dict, sample: dict) -> bool:
         if isinstance(owners, list):
             return len(set(owners)) <= 1
         return True
+    return True
+
+
+def _is_applicable(pred: dict, sample: dict) -> bool:
+    tpl = pred["template"]
+    vals = _state_vars(sample)
+    raw_before = sample.get("before")
+    raw_after = sample.get("after")
+    before = {k: v for k, v in (raw_before or {}).items() if _is_num(v)}
+    after = {k: v for k, v in (raw_after or {}).items() if _is_num(v)}
+    if tpl in ("constant", "bounds"):
+        return pred["var"] in vals
+    if tpl == "pairwise":
+        return pred["left"] in vals and pred["right"] in vals
+    if tpl == "linear_conservation":
+        c = pred.get("rhs_var")
+        return pred["left"] in vals and pred["right"] in vals and (c is None or c in vals)
+    if tpl == "order":
+        return pred["var"] in before and pred["var"] in after
+    if tpl == "pre_post":
+        return (
+            sample.get("accepted") is False and isinstance(raw_before, dict) and isinstance(raw_after, dict)
+        )
+    if tpl == "no_op":
+        delta = sample.get("delta") or {}
+        var = pred["var"]
+        return (var in delta and _is_num(delta[var])) or (var in before and var in after)
+    if tpl == "uniqueness":
+        return isinstance(sample.get("active_owners"), list)
     return True
 
 
@@ -255,7 +286,11 @@ def mine_invariants(
     eval_set = holdout_samples if holdout_samples is not None else []
     for conj in raw_conjectures:
         counterexample = None
+        checked_count = 0
         for hs in eval_set:
+            if not _is_applicable(conj, hs):
+                continue
+            checked_count += 1
             if not _eval_predicate(conj, hs):
                 counterexample = hs
                 break
@@ -264,7 +299,7 @@ def mine_invariants(
             "status": "refuted" if counterexample is not None else "candidate",
             "auto_promoted": False,
             "support_count": len(discovery_samples),
-            "holdout_checked": len(eval_set),
+            "holdout_checked": checked_count,
             "trace_ids": trace_ids,
         }
         if counterexample is not None:

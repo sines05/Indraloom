@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -182,15 +183,29 @@ class TraceRecorder:
             allowed_keys=self.allowed_keys,
             sentinels=self.forbid_sentinels,
         )
+
+        def _redact_ident(raw_val: str) -> str:
+            text = str(raw_val)
+            for pat in _SECRET_PATTERNS:
+                text = pat.sub(
+                    lambda m: f"h-{hashlib.sha256(m.group(0).encode('utf-8')).hexdigest()[:10]}",
+                    text,
+                )
+            for s in self.forbid_sentinels:
+                if s and s in text:
+                    tag = f"h-{hashlib.sha256(s.encode('utf-8')).hexdigest()[:10]}"
+                    text = text.replace(s, tag)
+            return text[:120]
+
         ev = {
             "event_id": event_id,
-            "case_id": self.case_id,
-            "action_id": action_id,
-            "actor": actor,
+            "case_id": _redact_ident(self.case_id),
+            "action_id": _redact_ident(action_id),
+            "actor": _redact_ident(actor),
             "seq": seq,
             "causal_parent": causal_parent,
             "kind": kind,
-            "operation_id": redact_text(operation_id, sentinels=self.forbid_sentinels)[:120],
+            "operation_id": _redact_ident(operation_id),
             "phase": phase,
             "monotonic_ns": self.clock.advance_ns(1_000),
             "sanitized_attributes": sanitized,
@@ -267,15 +282,16 @@ def validate_trace(report: dict) -> dict:
     if not events:
         reasons.append("empty_trace")
 
-    # Verify per-actor monotonic seq & valid causal parents
+    # Verify per-actor contiguous seq starting at 1 & valid causal parents
     actor_last: dict[str, int] = {}
     seen_ids: set[str] = set()
     for ev in events:
         eid = ev.get("event_id")
         actor = ev.get("actor", "main")
         seq = ev.get("seq")
-        if not isinstance(seq, int) or seq <= actor_last.get(actor, 0):
-            reasons.append(f"non_monotonic_seq:{actor}")
+        expected_seq = actor_last.get(actor, 0) + 1
+        if type(seq) is not int or seq != expected_seq:
+            reasons.append(f"non_contiguous_seq:{actor}")
             break
         actor_last[actor] = seq
         cp = ev.get("causal_parent")

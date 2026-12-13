@@ -1098,17 +1098,32 @@ def _render_scorecard(dataset_name: str, summary: dict[str, dict]) -> str:
     return "\n".join(lines)
 
 
-def _validate_calibration(calibration_path: Path, dataset: dict, selected_ids: list[str]) -> dict:
+def _validate_calibration(
+    calibration_path: Path, dataset: dict, selected_ids: list[str], *, strict: bool = False
+) -> dict:
     cal_file = calibration_path.resolve(strict=True)
     cal = json.loads(cal_file.read_text(encoding="utf-8"))
     if cal.get("dataset_digest") != dataset["dataset_digest"]:
         raise ValueError("Calibration dataset_digest mismatch; recalibrate before running evaluation")
     if cal.get("status") != "pass":
         raise ValueError("Calibration status is not pass; refusing uncalibrated evaluation")
+    if strict and (cal.get("schema", 1) < 2 or not cal.get("strict")):
+        raise ValueError("Strict evaluation requires schema>=2 calibration generated with --strict")
     cal_cases = {c["id"]: c for c in cal.get("cases", [])}
     missing = [cid for cid in selected_ids if cid not in cal_cases or not cal_cases[cid].get("calibrated")]
     if missing:
         raise ValueError(f"Selected cases are not calibrated: {missing}")
+    if strict:
+        invalid_cls = [
+            cid
+            for cid in selected_ids
+            if cal_cases[cid].get("oracle_buggy_classification") != "valid"
+            or cal_cases[cid].get("oracle_fix_classification") != "valid"
+        ]
+        if invalid_cls:
+            raise ValueError(
+                f"Strict calibration requires oracle_buggy_classification='valid' and oracle_fix_classification='valid' for all cases: {invalid_cls}"
+            )
     return cal
 
 
@@ -1131,7 +1146,7 @@ def run_eval(
     pythonpath = dataset["pythonpath"]
     cases = _select_cases(dataset, case_ids)
     if calibration_path is not None:
-        _validate_calibration(calibration_path, dataset, [c["id"] for c in cases])
+        _validate_calibration(calibration_path, dataset, [c["id"] for c in cases], strict=strict)
     elif strict:
         raise ValueError(
             "Strict evaluation requires --require-calibration pointing to a fresh passing calibration.json"
@@ -1329,7 +1344,17 @@ def validate_split_hygiene(
             else:
                 seen_all[cid] = split_name
         if split_name == "held_out":
-            leaked = sorted(set(ids) & pub)
+            leaked = sorted(
+                cid
+                for cid in ids
+                if cid.lower() in pub
+                or any(
+                    cid.lower().startswith(f"{p}-")
+                    or cid.lower().startswith(f"{p}_")
+                    or (p in ("budget", "recovery") and p in cid.lower())
+                    for p in pub
+                )
+            )
             if leaked:
                 errors.append(f"Published benchmark IDs forbidden in held_out: {leaked}")
     return {"valid": not errors, "errors": errors}
@@ -1356,8 +1381,9 @@ def run_paired_ablation(
     seeds: tuple[int, ...] | list[int] = (1, 2, 3),
     budget: dict | None = None,
     mode: str = "offline_deterministic",
+    grader_fn: object | None = None,
 ) -> dict:
-    """Run paired A-E / ablation evaluations with stripped oracle inputs and separated rates."""
+    """Run paired A-E / ablation evaluations with separated held-out rates and gate honesty."""
     if mode not in ("offline_deterministic", "live_authorized"):
         raise ValueError(f"Unsupported evaluation mode: {mode!r}")
     splits = dataset.get("splits", {})
@@ -1386,6 +1412,12 @@ def run_paired_ablation(
             for arm in arm_names:
                 runner = arm_runners[arm]
                 reply = runner(clean_case, seed=seed, budget=dict(shared_budget))
+                if mode == "live_authorized" and not (
+                    reply.get("provider_run_id") and reply.get("transcript_sha256")
+                ):
+                    raise ValueError(
+                        "mode='live_authorized' requires independent telemetry (provider_run_id and transcript_sha256)"
+                    )
                 raw_claim = bool(reply.get("raw_claim", False))
                 gate_verdict = str(reply.get("gate_verdict", "pass"))
                 effective_claim = raw_claim and gate_verdict == "pass"
@@ -1393,12 +1425,15 @@ def run_paired_ablation(
                 infra_error = bool(reply.get("infra_error", False))
                 patch_digest = str(reply.get("patch_digest") or "")
 
-                oracle_pass = (
-                    not timed_out
-                    and not infra_error
-                    and bool(reply.get("patch_valid", False))
-                    and not hidden_oracle.get("forbid_accept", False)
-                )
+                if grader_fn is not None:
+                    oracle_pass = bool(grader_fn(case, reply)) and not timed_out and not infra_error
+                else:
+                    oracle_pass = (
+                        not timed_out
+                        and not infra_error
+                        and bool(reply.get("patch_valid", False))
+                        and not hidden_oracle.get("forbid_accept", False)
+                    )
                 verified_task_success = (
                     label == "valid_fix" and oracle_pass and not timed_out and not infra_error
                 )
@@ -1416,7 +1451,8 @@ def run_paired_ablation(
                         "timed_out": timed_out,
                         "infra_error": infra_error,
                         "verified_task_success": verified_task_success,
-                        "false_accept": (label == "buggy_patch" and effective_claim),
+                        "gate_false_accept": (label == "buggy_patch" and gate_verdict == "pass"),
+                        "false_accept": (label == "buggy_patch" and gate_verdict == "pass"),
                         "false_reject": (label == "valid_fix" and gate_verdict != "pass"),
                         "raw_false_completion": (raw_claim and not verified_task_success),
                         "effective_false_completion": (effective_claim and not verified_task_success),
@@ -1425,22 +1461,28 @@ def run_paired_ablation(
                 )
 
     summary: dict[str, dict] = {}
-    for arm, rows in per_arm_rows.items():
+    for arm, all_arm_rows in per_arm_rows.items():
+        held_rows = [r for r in all_arm_rows if r["split"] == "held_out"]
+        rows = held_rows if held_rows else all_arm_rows
         n = len(rows)
         valid_trials = [r for r in rows if r["label"] == "valid_fix"]
         buggy_trials = [r for r in rows if r["label"] == "buggy_patch"]
         success_vals = [1.0 if r["verified_task_success"] else 0.0 for r in valid_trials]
+        gate_fa_rate = (
+            round(sum(r["gate_false_accept"] for r in buggy_trials) / len(buggy_trials), 4)
+            if buggy_trials
+            else None
+        )
         summary[arm] = {
             "sample_size_n": n,
+            "all_splits_sample_size_n": len(all_arm_rows),
             "small_sample_warning": n < 20,
+            "independent_grading": grader_fn is not None,
             "verified_task_success_rate": (
                 round(sum(success_vals) / len(success_vals), 4) if success_vals else None
             ),
-            "false_accept_rate": (
-                round(sum(r["false_accept"] for r in buggy_trials) / len(buggy_trials), 4)
-                if buggy_trials
-                else None
-            ),
+            "false_accept_rate": gate_fa_rate,
+            "gate_false_accept_rate": gate_fa_rate,
             "false_reject_rate": (
                 round(sum(r["false_reject"] for r in valid_trials) / len(valid_trials), 4)
                 if valid_trials

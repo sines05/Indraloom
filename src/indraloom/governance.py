@@ -11,8 +11,15 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 
 from .core import _runs, digest, require_pass
+
+_NONCE_LOCK = threading.Lock()
+
+
+def _hmac_sha256_hex(secret: str, payload: dict) -> str:
+    return hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
 
 
 def _git_head(root: Path) -> str | None:
@@ -69,8 +76,11 @@ def attest(root: Path, report_path: str, key_env: str | None = None, out: Path |
         secret = os.environ.get(key_env, "")
         if not secret:
             raise ValueError(f"Signing secret missing in environment variable {key_env!r}")
-        sig = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
-        record["signature"] = {"alg": "hmac-sha256", "key_env": key_env, "value": sig}
+        record["signature"] = {
+            "alg": "hmac-sha256",
+            "key_env": key_env,
+            "value": _hmac_sha256_hex(secret, payload),
+        }
 
     if out is not None:
         dest = _safe_out(root, out)
@@ -90,8 +100,7 @@ def sign_record_payload(payload: dict, key_env: str) -> dict:
     secret = os.environ.get(key_env, "")
     if not secret:
         raise ValueError(f"Signing secret missing in environment variable {key_env!r}")
-    sig = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
-    return {"alg": "hmac-sha256", "key_env": key_env, "value": sig}
+    return {"alg": "hmac-sha256", "key_env": key_env, "value": _hmac_sha256_hex(secret, payload)}
 
 
 def verify_record_signature(payload: dict, signature: object, *, key_env: str | None = None) -> bool:
@@ -104,7 +113,7 @@ def verify_record_signature(payload: dict, signature: object, *, key_env: str | 
     secret = os.environ.get(env_name, "")
     if not secret:
         raise ValueError(f"Verification secret missing in environment variable {env_name!r}")
-    expected = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
+    expected = _hmac_sha256_hex(secret, payload)
     if not hmac.compare_digest(expected, str(signature.get("value", ""))):
         raise ValueError("Assurance HMAC signature mismatch")
     return True
@@ -208,12 +217,11 @@ def attest_bundle(
         secret = os.environ.get(key_env, "")
         if not secret:
             raise ValueError(f"Signing secret missing in environment variable {key_env!r}")
-        sig = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
         record["signature"] = {
             "alg": "hmac-sha256",
             "key_env": key_env,
             "key_source": {"type": "env", "name": key_env},
-            "value": sig,
+            "value": _hmac_sha256_hex(secret, payload),
         }
 
     if export_intoto:
@@ -257,6 +265,7 @@ def verify_trust_boundary(
     forbidden_sentinels: list[str] | None = None,
     patch_modified_files: list[str] | None = None,
     protected_policy_paths: list[str] | None = None,
+    actual_git_head: str | None = None,
 ) -> dict:
     """Enforce fail-closed trust-boundary gates before accepting CI or release evidence."""
     root = root.resolve()
@@ -289,7 +298,7 @@ def verify_trust_boundary(
     payload = record.get("payload", {})
     pins = payload.get("pins", {}) if isinstance(payload.get("pins"), dict) else {}
 
-    # Pin checks against payload and payload["pins"]
+    # Pin checks against payload and payload["pins"] + verify expected_commit against trusted Git HEAD
     for key, exp_val in (expected_pins or {}).items():
         actual_val = payload.get(key) if key in payload else pins.get(key)
         if actual_val != exp_val:
@@ -302,7 +311,19 @@ def verify_trust_boundary(
                 "summary": f"Trust boundary pin mismatch for {key!r}",
             }
 
-    # Report freshness / expiry age check
+    pinned_commit = pins.get("expected_commit") or (expected_pins or {}).get("expected_commit")
+    if isinstance(pinned_commit, str) and pinned_commit.strip():
+        observed_head = actual_git_head if actual_git_head is not None else _git_head(root)
+        if observed_head and observed_head != pinned_commit and not observed_head.startswith(pinned_commit):
+            return {
+                "status": "fail",
+                "reason": "commit_mismatch",
+                "expected": pinned_commit,
+                "actual": observed_head,
+                "summary": f"Pinned commit {pinned_commit!r} does not match Git HEAD {observed_head!r}",
+            }
+
+    # Report freshness / expiry age check (both attestation and check execution timestamp)
     ts_raw = payload.get("timestamp_utc")
     if not isinstance(ts_raw, str):
         return {"status": "fail", "reason": "report_expired", "summary": "Missing attestation timestamp_utc"}
@@ -320,16 +341,48 @@ def verify_trust_boundary(
             "max_age_seconds": max_age_seconds,
             "summary": f"Attestation age {age_s:.1f}s outside allowed window",
         }
-
-    # Cross-session replay nonce protection
-    if seen_nonces is not None:
-        nonce = pins.get("session_nonce") or payload.get("session_nonce")
-        if not isinstance(nonce, str) or not nonce.strip() or nonce in seen_nonces:
+    exec_ts_raw = payload.get("executed_at_utc")
+    exec_dt: datetime | None = None
+    if isinstance(exec_ts_raw, str):
+        try:
+            exec_dt = datetime.strptime(exec_ts_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
             return {
                 "status": "fail",
-                "reason": "replay_detected",
-                "summary": "Missing or replayed session_nonce",
+                "reason": "report_expired",
+                "summary": f"Invalid executed_at_utc: {exec_ts_raw!r}",
             }
+    else:
+        run_id = str(payload.get("run") or "")
+        m_run = re.match(r"^(\d{8}T\d{6})", run_id)
+        if m_run:
+            try:
+                exec_dt = datetime.strptime(m_run.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+            except ValueError:
+                exec_dt = None
+    if exec_dt is not None:
+        exec_age_s = (now - exec_dt).total_seconds()
+        if exec_age_s > max_age_seconds or exec_age_s < -60:
+            return {
+                "status": "fail",
+                "reason": "report_expired",
+                "age_seconds": exec_age_s,
+                "max_age_seconds": max_age_seconds,
+                "summary": f"Execution run age {exec_age_s:.1f}s outside allowed window",
+            }
+
+    # Cross-session replay nonce pre-check under lock
+    nonce: str | None = None
+    if seen_nonces is not None:
+        raw_nonce = pins.get("session_nonce") or payload.get("session_nonce")
+        with _NONCE_LOCK:
+            if not isinstance(raw_nonce, str) or not raw_nonce.strip() or raw_nonce in seen_nonces:
+                return {
+                    "status": "fail",
+                    "reason": "replay_detected",
+                    "summary": "Missing or replayed session_nonce",
+                }
+        nonce = raw_nonce
 
     # Mandatory job execution enforcement (discovery != execution)
     if mandatory_jobs is not None:
@@ -371,6 +424,16 @@ def verify_trust_boundary(
                 "touched_paths": touched,
                 "summary": f"Patch modified protected policy paths without out-of-band approval: {touched}",
             }
+
+    if seen_nonces is not None and nonce is not None:
+        with _NONCE_LOCK:
+            if nonce in seen_nonces:
+                return {
+                    "status": "fail",
+                    "reason": "replay_detected",
+                    "summary": "Concurrent replay detected for session_nonce",
+                }
+            seen_nonces.add(nonce)
 
     return {
         "status": "pass",

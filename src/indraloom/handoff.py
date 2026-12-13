@@ -111,8 +111,18 @@ def assurance_packet(
     if type(budget) is not int or budget <= 0:
         raise ValueError("Expected a positive integer budget")
     from .assurance.assess import assess_risk
+    from .config import load as load_config
 
-    assessment = assess_risk(root, base=base, task=task)
+    baseline_obligations: list[dict] = []
+    if (root / "indraloom.toml").is_file():
+        try:
+            cfg = load_config(root)
+            if "assurance" in cfg:
+                baseline_obligations = list(cfg["assurance"].get("obligations", []))
+        except Exception:
+            pass
+
+    assessment = assess_risk(root, base=base, task=task, baseline_obligations=baseline_obligations)
     obligations = assessment["obligations"]
     unresolved = assessment["analysis_summary"]["unresolved_count"]
     high_risk = any(

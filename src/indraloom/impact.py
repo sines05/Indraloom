@@ -27,13 +27,95 @@ _JS_IMPORT = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"\n;]*?\bfrom\s+)?['"]([^'"\n]+)['"]|\brequire\s*\(\s*['"]([^'"\n]+)['"]\s*\)"""
 )
 _JS_DYNAMIC = re.compile(r"\b(?:import\s*\(|require\s*\(\s*[^'\"`\s)])")
-_JS_TOKEN = re.compile(
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\n]*)"""
+_JS_REGEX_PREFIX_KW = frozenset(
+    {"return", "case", "throw", "typeof", "void", "delete", "in", "of", "new", "yield", "await", "else"}
 )
 
 
 def _strip_js_comments(text: str) -> str:
-    return _JS_TOKEN.sub(lambda m: " " if m.group(1) else m.group(0), text)
+    """Strip JS/TS line & block comments while preserving strings, templates, and regex literals."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    expect_regex = True
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            expect_regex = False
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2 if i + 1 < n else 0
+            out.append(" ")
+        elif ch == "/" and expect_regex:
+            out.append(ch)
+            i += 1
+            in_class = False
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    i += 1
+                    while i < n and text[i].isalpha():
+                        out.append(text[i])
+                        i += 1
+                    break
+                elif c in ("\n", "\r"):
+                    i += 1
+                    break
+                i += 1
+            expect_regex = False
+        elif ch.isspace():
+            out.append(ch)
+            i += 1
+        elif ch.isalpha() or ch in ("_", "$"):
+            start = i
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            word = text[start:i]
+            out.append(word)
+            expect_regex = word in _JS_REGEX_PREFIX_KW
+        elif ch.isdigit():
+            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
+                out.append(text[i])
+                i += 1
+            expect_regex = False
+        else:
+            out.append(ch)
+            if ch in (")", "]", "}"):
+                expect_regex = False
+            else:
+                expect_regex = True
+            i += 1
+    return "".join(out)
 
 
 def _sources(root, warnings):
