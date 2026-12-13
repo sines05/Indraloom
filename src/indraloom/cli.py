@@ -169,6 +169,17 @@ def parser():
     )
     su.add_argument("--apply", action="store_true", help="execute planned installation commands")
     su.add_argument("--force-chromium", action="store_true", help="reinstall Playwright Chromium binary")
+    ev = commands.add_parser("eval", help="calibrate and run historical bug benchmarks across arms")
+    ev_sub = ev.add_subparsers(dest="eval_action", required=True)
+    ec = ev_sub.add_parser("calibrate", help="verify negative/positive bug oracle and probe calibration")
+    ec.add_argument("dataset", type=Path)
+    ec.add_argument("--cases", default="", help="comma-separated case IDs")
+    ec.add_argument("--out", type=Path)
+    er = ev_sub.add_parser("run", help="evaluate arms on isolated historical commits")
+    er.add_argument("dataset", type=Path)
+    er.add_argument("--arms", type=Path, required=True)
+    er.add_argument("--cases", default="", help="comma-separated case IDs")
+    er.add_argument("--out", type=Path)
     commands.add_parser("mcp", help="serve discovery and planning via stdio")
     return p
 
@@ -405,6 +416,25 @@ def dispatch(a):
             apply=a.apply,
             force_chromium=a.force_chromium,
         )
+    if cmd == "eval":
+        from .eval_bench import calibrate_dataset, run_eval
+
+        case_ids = [c.strip() for c in a.cases.split(",") if c.strip()] if a.cases else None
+        if a.out is not None:
+            out_dir = a.out if a.out.is_absolute() else (root / a.out)
+        else:
+            bench_dir = root / ".indraloom" / "bench"
+            if bench_dir.resolve() != bench_dir:
+                raise ValueError("Refusing symlink in benchmark output path")
+            bench_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = Path(tempfile.mkdtemp(prefix="eval-", dir=bench_dir))
+        ds_path = a.dataset if a.dataset.is_absolute() else (root / a.dataset)
+        if a.eval_action == "calibrate":
+            rep = calibrate_dataset(ds_path, out_dir, case_ids=case_ids)
+        else:
+            arms_path = a.arms if a.arms.is_absolute() else (root / a.arms)
+            rep = run_eval(ds_path, arms_path, out_dir, case_ids=case_ids)
+        return {**rep, "directory": str(out_dir)}
     if cmd == "mcp":
         from .mcp import serve
 
@@ -429,7 +459,7 @@ def main(argv=None):
         status = "pass"
         if args.command in ("run", "verify"):
             status = result["decision"]["status"]
-        elif args.command in ("bench", "replay", "hook", "doctor", "setup"):
+        elif args.command in ("bench", "replay", "hook", "doctor", "setup", "eval"):
             status = result["status"]
         elif args.command == "lab":
             status = result["result"]["status"]

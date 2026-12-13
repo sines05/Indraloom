@@ -1,0 +1,17 @@
+{
+  "agent_only": {
+    "argv": ["{python}", "runners/live_cli_arm.py"],
+    "mode": "none",
+    "enforce_indraloom_gate": false
+  },
+  "agent_skills": {
+    "argv": ["{python}", "runners/live_cli_arm.py"],
+    "mode": "skills",
+    "enforce_indraloom_gate": false
+  },
+  "agent_indraloom": {
+    "argv": ["{python}", "runners/live_cli_arm.py"],
+    "mode": "indraloom",
+    "enforce_indraloom_gate": true
+  }
+}

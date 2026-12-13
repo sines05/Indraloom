@@ -36,7 +36,7 @@ To install locally use `uv tool install .` or `python -m pip install .` (add `[p
 | Calibrate oracles and run TLC, Lean 4, Z3, or VStack anchors | [Calibration](docs/calibration.md) · [Formal methods](docs/formal.md) · [Upstream anchors](docs/upstream.md) |
 | Orchestrate parallel workers in snapshots or git worktrees | [Multi-agent delegation](docs/orchestrate.md) |
 | Wire anti-laziness hooks, MCP tools, and CI attestations | [Agent integrations & hooks](docs/integrations.md) · [Governance & attestation](docs/governance.md) |
-| Compare variants and prompt/context costs offline | [Paired benchmarks](docs/benchmark.md) |
+| Compare variants and prompt/context costs offline | [Paired benchmarks](docs/benchmark.md) · [Historical bug eval](docs/eval.md) |
 | Architecture and upstream attribution | [Architecture](docs/architecture.md) |
 
 ## Enforcement & anti-laziness gates

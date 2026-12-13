@@ -62,6 +62,7 @@ def _extract_git_tree(root: Path, treeish: str, dest: Path) -> None:
     if proc.returncode != 0:
         raise ValueError(proc.stderr.decode(errors="replace").strip() or f"git archive failed for {treeish}")
     dest_root = dest.resolve()
+    extract_kw = {"filter": "data"} if sys.version_info >= (3, 12) else {}
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tf:
         for member in tf.getmembers():
             rel = Path(member.name)
@@ -80,7 +81,7 @@ def _extract_git_tree(root: Path, treeish: str, dest: Path) -> None:
             target = (dest_root / rel).resolve()
             if not target.is_relative_to(dest_root) and target != dest_root:
                 raise ValueError(f"Escaping archive path: {member.name}")
-            tf.extract(member, dest_root, set_attrs=False)
+            tf.extract(member, dest_root, set_attrs=False, **extract_kw)
 
 
 def _staged_changes(root: Path) -> list[str] | None:

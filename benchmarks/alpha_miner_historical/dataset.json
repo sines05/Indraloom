@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "name": "alpha_miner_historical",
+  "repo": "/home/son/alpha_miner_consultant",
+  "test_runner": ["/home/son/alpha_miner_consultant/.venv/bin/pytest", "-q"],
+  "pythonpath": "src",
+  "cases": [
+    {
+      "id": "01-field-extraction",
+      "category": "parser-edge-case",
+      "parent_sha": "39800515~1",
+      "fix_sha": "39800515",
+      "target_files": ["src/alpha_factory/expression/compiler.py"],
+      "pre_existing_tests": ["tests/test_consultant_expression.py"],
+      "hidden_oracle_files": ["tests/test_consultant_expression.py"],
+      "hidden_oracle_tests": ["tests/test_consultant_expression.py"],
+      "indraloom_probe": "probes/probe_field_extraction.py",
+      "problem_statement": "analyze_expression incorrectly classifies operator keyword argument names (std=, filter=, driver=), quoted string parameters, and bare distribution enum literals (gaussian, cauchy, uniform) as data fields."
+    },
+    {
+      "id": "02-catalog-delta-prune",
+      "category": "fault-handling",
+      "parent_sha": "22f763f8~1",
+      "fix_sha": "22f763f8",
+      "target_files": ["src/alpha_factory/cli/refresh_catalog_delta.py"],
+      "pre_existing_tests": [],
+      "hidden_oracle_files": ["tests/test_catalog_delta_sync.py"],
+      "hidden_oracle_tests": ["tests/test_catalog_delta_sync.py"],
+      "problem_statement": "Catalog delta sync must not prune unseen datasets when /data-sets returns a partial listing, must not mark incomplete field fetches as up-to-date, and must reconcile embeddings with stored DB rows."
+    },
+    {
+      "id": "03-pp-theme-non-pp",
+      "category": "gate-logic",
+      "parent_sha": "3613aab4~1",
+      "fix_sha": "3613aab4",
+      "target_files": ["src/alpha_factory/workflows/runner.py"],
+      "pre_existing_tests": ["tests/test_lane_cross_record.py"],
+      "hidden_oracle_files": ["tests/test_lane_cross_record.py"],
+      "hidden_oracle_tests": ["tests/test_lane_cross_record.py"],
+      "problem_statement": "Non-Power-Pool alphas receive MATCHES_THEMES=WARNING from WQ simply because they lack PP structure; runner should suppress noisy theme mismatch warnings for non-PP alphas."
+    },
+    {
+      "id": "04-pp-unary-minus",
+      "category": "spec-alignment",
+      "parent_sha": "a7430fc3~1",
+      "fix_sha": "a7430fc3",
+      "target_files": [
+        "src/alpha_factory/expression/compiler.py",
+        "src/alpha_factory/gates/classification.py"
+      ],
+      "pre_existing_tests": [
+        "tests/test_consultant_expression.py"
+      ],
+      "hidden_oracle_files": [
+        "tests/test_consultant_expression.py",
+        "tests/test_lane_classification.py"
+      ],
+      "hidden_oracle_tests": [
+        "tests/test_consultant_expression.py",
+        "tests/test_lane_classification.py"
+      ],
+      "indraloom_probe": "probes/probe_unary_minus.py",
+      "problem_statement": "WQ counts unary minus on a call, field, or parenthesized term (e.g. -rank(x)) as an operator, but not on numeric literals (e.g. -1). Also robust-universe checks do not alter PP structural classification."
+    },
+    {
+      "id": "05-pnl-cache-window",
+      "category": "cache-boundary",
+      "parent_sha": "6beaf178~1",
+      "fix_sha": "6beaf178",
+      "target_files": [
+        "src/alpha_factory/correlation/pnl_cache.py",
+        "src/alpha_factory/wq/client.py"
+      ],
+      "pre_existing_tests": ["tests/test_self_correlation_sqlite_cache.py"],
+      "hidden_oracle_files": ["tests/test_self_correlation_sqlite_cache.py"],
+      "hidden_oracle_tests": ["tests/test_self_correlation_sqlite_cache.py"],
+      "indraloom_probe": "probes/probe_pnl_cache.py",
+      "problem_statement": "Cached peer PnL covering the fixed historical correlation window never changes once complete; reuse cached rows covering window_end (within trading-day slack) regardless of max_age_seconds."
+    },
+    {
+      "id": "06-pp-desc-warning",
+      "category": "multi-check-interaction",
+      "parent_sha": "c71a6f80~1",
+      "fix_sha": "c71a6f80",
+      "target_files": ["src/alpha_factory/policies/pp_themes.py"],
+      "pre_existing_tests": ["tests/test_pp_themes.py"],
+      "hidden_oracle_files": [
+        "tests/test_pp_themes.py",
+        "tests/test_lane_cross_record.py"
+      ],
+      "hidden_oracle_tests": [
+        "tests/test_pp_themes.py",
+        "tests/test_lane_cross_record.py"
+      ],
+      "indraloom_probe": "probes/probe_pp_desc_warning.py",
+      "problem_statement": "When POWER_POOL_DESCRIPTION_LENGTH/FORMAT returns WARNING/FAIL at /check, WQ groups MATCHES_THEMES into WARNING too; ignore that description-induced WARNING so simulation PENDING remains authoritative."
+    },
+    {
+      "id": "07-corr-lock-starvation",
+      "category": "concurrency-lock",
+      "parent_sha": "5fb6d67f~1",
+      "fix_sha": "5fb6d67f",
+      "target_files": ["src/alpha_factory/workflows/runner.py"],
+      "pre_existing_tests": ["tests/test_consultant_correlation_lock_scope.py"],
+      "hidden_oracle_files": ["tests/test_consultant_correlation_lock_scope.py"],
+      "hidden_oracle_tests": ["tests/test_consultant_correlation_lock_scope.py"],
+      "problem_statement": "Slow WQ prod polling must not hold _correlation_enrichment_lock and exhaust the local correlation budget of other candidates waiting behind it."
+    },
+    {
+      "id": "08-final-selection-pairwise",
+      "category": "portfolio-invariant",
+      "parent_sha": "1c510a7e~1",
+      "fix_sha": "1c510a7e",
+      "target_files": [
+        "src/alpha_factory/gates/checks.py",
+        "src/alpha_factory/infra/config.py",
+        "src/alpha_factory/workflows/final_selection.py",
+        "src/alpha_factory/workflows/runner.py"
+      ],
+      "pre_existing_tests": [],
+      "hidden_oracle_files": [
+        "tests/test_consultant_final_selection.py",
+        "tests/test_final_selection_farm.py"
+      ],
+      "hidden_oracle_tests": [
+        "tests/test_consultant_final_selection.py",
+        "tests/test_final_selection_farm.py"
+      ],
+      "problem_statement": "Final selection must enforce pairwise correlation < 0.70 against already-selected picks rather than blocking entire transitive single-linkage components."
+    }
+  ]
+}

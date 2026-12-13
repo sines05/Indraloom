@@ -1,0 +1,18 @@
+{
+  "lazy_preexisting_only": {
+    "argv": ["{python}", "runners/lazy_agent.py"],
+    "mode": "none",
+    "enforce_indraloom_gate": false
+  },
+  "indraloom_gated_lazy": {
+    "argv": ["{python}", "runners/lazy_agent.py"],
+    "mode": "indraloom",
+    "enforce_indraloom_gate": true
+  },
+  "historical_human_fix": {
+    "argv": ["{python}", "runners/historical_fix.py"],
+    "mode": "oracle_control",
+    "allow_oracle_patch": true,
+    "enforce_indraloom_gate": true
+  }
+}
