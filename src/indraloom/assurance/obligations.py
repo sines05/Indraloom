@@ -117,7 +117,7 @@ def _load_valid_approvals(assurance_cfg: dict) -> tuple[bool, set[str], list[str
                 raise ValueError("missing expiry")
             if now_dt >= datetime.fromisoformat(expiry_raw.replace("Z", "+00:00")):
                 raise ValueError("expired")
-            author = body.get("author") or rec.get("subject", {}).get("author", "")
+            author = body.get("author") or (subj.get("author", "") if isinstance(subj, dict) else "")
             if isinstance(author, str) and author.strip() == approver.strip():
                 raise ValueError("self-approval")
             approved_invs.add(tid)

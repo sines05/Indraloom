@@ -93,21 +93,20 @@ def _call(root: Path, name: str, args: dict):
 
         return assess_risk(root, task=args["task"])
     if name == "obligations":
-        from .assurance.assess import assess_risk
-        from .config import load
+        from .assurance.compiler import compile_assurance_plan
 
-        if (root / "indraloom.toml").exists():
-            cfg = load(root)
-            if "assurance" in cfg:
-                return {
-                    "source": "manifest",
-                    "mode": cfg["assurance"]["mode"],
-                    "manifest": cfg["assurance"]["manifest"],
-                    "manifest_digest": cfg["assurance"]["manifest_digest"],
-                    "obligations": cfg["assurance"]["obligations"],
-                }
-        risk = assess_risk(root)
-        return {"source": "assessed", "scope": risk["scope"], "obligations": risk["obligations"]}
+        compiled = compile_assurance_plan(root)
+        return {
+            "source": compiled["source"],
+            "mode": compiled["mode"],
+            "manifest": compiled["manifest"],
+            "manifest_digest": compiled["manifest_digest"],
+            "scope": compiled["scope"],
+            "obligations": compiled["obligations"],
+            "compiled_schema": compiled["schema"],
+            "compiled_digest": compiled["digest"],
+            "unbound_required_obligations": compiled["unbound_required_obligations"],
+        }
     from .core import plan
 
     full = plan(root)

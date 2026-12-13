@@ -188,6 +188,11 @@ def parser():
     as_cmd = commands.add_parser("assess", help="read-only monotone risk assessment and obligation routing")
     as_cmd.add_argument("--task", default="")
     as_cmd.add_argument("--base")
+    as_cmd.add_argument(
+        "--compile",
+        action="store_true",
+        help="compile unified v2 assurance plan merging manifest and assessed obligations",
+    )
     inv_cmd = commands.add_parser(
         "invariants", help="invariant discovery, proposal, review, formalization, and verification"
     )
@@ -219,6 +224,14 @@ def parser():
     inv_r.add_argument("--decision", choices=("approve", "reject"), required=True)
     inv_r.add_argument("--rationale", required=True)
     inv_r.add_argument("--write", action="store_true")
+    inv_r.add_argument(
+        "--publish-approval",
+        action="store_true",
+        help="also publish formal approval artifact into [assurance].approvals_dir when --write and approve",
+    )
+    inv_r.add_argument("--authority", default="maintainer")
+    inv_r.add_argument("--expiry", default="2099-01-01T00:00:00Z")
+    inv_r.add_argument("--key-env")
     inv_c = inv_sub.add_parser(
         "challenge", help="run SMT/AST specification quality challenge on structured spec JSON"
     )
@@ -508,6 +521,10 @@ def dispatch(a):
     if cmd == "assess":
         from .assurance.assess import assess_risk
 
+        if a.compile:
+            from .assurance.compiler import compile_assurance_plan
+
+            return compile_assurance_plan(root, base=a.base, task=a.task)
         return assess_risk(root, base=a.base, task=a.task)
     if cmd == "invariants":
         from .assurance.discover import discover_invariants, load_intent_sources
@@ -607,12 +624,46 @@ def dispatch(a):
             if a.write:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(json.dumps(reviewed, indent=2) + "\n", encoding="utf-8")
-            return {
+            result = {
                 "status": "written" if a.write else "preview",
                 "decision": a.decision,
                 "path": out_path.relative_to(root).as_posix(),
                 "record": reviewed,
             }
+            if a.write and a.decision == "approve" and a.publish_approval:
+                from .assurance.lifecycle import approve_invariant
+                from .assurance.records import dumps_strict
+                from .config import load as load_cfg
+
+                cfg = load_cfg(root)
+                ass_cfg = cfg.get("assurance") if isinstance(cfg, dict) else None
+                approvals_rel = ass_cfg.get("approvals_dir") if isinstance(ass_cfg, dict) else None
+                if not isinstance(approvals_rel, str) or not approvals_rel.strip():
+                    raise ValueError("[assurance].approvals_dir must be configured to use --publish-approval")
+                cand_dir = root / approvals_rel
+                if cand_dir.is_symlink():
+                    raise ValueError(f"Symlink prohibited in [assurance].approvals_dir: {approvals_rel}")
+                approvals_path = cand_dir.resolve()
+                if not approvals_path.is_relative_to(root):
+                    raise ValueError(f"Escaping [assurance].approvals_dir: {approvals_rel}")
+                approved, approval = approve_invariant(
+                    reviewed,
+                    approver=a.reviewer,
+                    authority=a.authority,
+                    reason=a.rationale,
+                    expiry=a.expiry,
+                    approvals_dir=approvals_path,
+                    key_env=a.key_env,
+                )
+                inv_file = approvals_path / f"{approved['id']}--r{approved['revision']}.invariant.json"
+                if inv_file.is_symlink():
+                    raise ValueError(f"Refusing symlink invariant output: {inv_file}")
+                inv_file.write_text(dumps_strict(approved, indent=2), encoding="utf-8")
+                app_file = approvals_path / f"{approved['id']}--r{approved['revision']}.approval.json"
+                result["approved_invariant_path"] = inv_file.relative_to(root).as_posix()
+                result["approval_path"] = app_file.relative_to(root).as_posix()
+                result["approval_digest"] = approval["digest"]
+            return result
         if a.inv_action == "challenge":
             from .formal import evaluate_spec_quality
 

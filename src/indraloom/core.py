@@ -162,12 +162,19 @@ def plan(root: Path, base: str | None = None, *, changed_override: list[str] | N
         ],
     }
     if "assurance" in config:
+        from .assurance.compiler import compile_assurance_plan
+
         ass = config["assurance"]
+        compiled = compile_assurance_plan(root, base=base, changed=changed, config=config)
         p_ass = {
             "mode": ass["mode"],
             "manifest": ass["manifest"],
             "manifest_digest": ass["manifest_digest"],
             "obligations": ass["obligations"],
+            "compiled_schema": compiled["schema"],
+            "compiled_digest": compiled["digest"],
+            "assessed_obligations": [o for o in compiled["obligations"] if o.get("source") == "assessed"],
+            "unbound_required_obligations": compiled["unbound_required_obligations"],
         }
         for opt_k in ("root", "requirements", "invariants", "approvals_dir", "approvals_dir_exists"):
             if opt_k in ass and ass[opt_k] is not None:

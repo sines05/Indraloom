@@ -12,6 +12,7 @@ from .alignment import (
     run_proof_pinned_alignment,
 )
 from .assess import POLICY_RULES_VERSION, assess_risk
+from .compiler import COMPILED_PLAN_SCHEMA, compile_assurance_plan
 from .discover import discover_invariants, load_intent_sources
 from .domains import AbsVal, Interval, interpret_function
 from .effects import classify_external_operations, reconcile_effects
@@ -100,6 +101,7 @@ __all__ = [
     "CFG",
     "CFGBlock",
     "CFGEdge",
+    "COMPILED_PLAN_SCHEMA",
     "CONTENT_STATES",
     "DAG_EDGE_TYPES",
     "EDGE_TYPES",
@@ -127,6 +129,7 @@ __all__ = [
     "check_refinement",
     "classify_external_operations",
     "compare_effects",
+    "compile_assurance_plan",
     "compute_def_use",
     "compute_dominators",
     "compute_freshness",

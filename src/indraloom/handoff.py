@@ -110,21 +110,11 @@ def assurance_packet(
     """Build a bounded assurance packet that never trims obligations or gates when over budget."""
     if type(budget) is not int or budget <= 0:
         raise ValueError("Expected a positive integer budget")
-    from .assurance.assess import assess_risk
-    from .config import load as load_config
+    from .assurance.compiler import compile_assurance_plan
 
-    baseline_obligations: list[dict] = []
-    if (root / "indraloom.toml").is_file():
-        try:
-            cfg = load_config(root)
-            if "assurance" in cfg:
-                baseline_obligations = list(cfg["assurance"].get("obligations", []))
-        except Exception:
-            pass
-
-    assessment = assess_risk(root, base=base, task=task, baseline_obligations=baseline_obligations)
-    obligations = assessment["obligations"]
-    unresolved = assessment["analysis_summary"]["unresolved_count"]
+    compiled = compile_assurance_plan(root, base=base, task=task)
+    obligations = compiled["obligations"]
+    unresolved = compiled["analysis_summary"]["unresolved_count"]
     high_risk = any(
         o.get("domain") in ("external_effects", "reliability", "concurrency", "verifier_policy")
         for o in obligations
@@ -183,9 +173,11 @@ def assurance_packet(
         "objective": task,
         "level": chosen_level,
         "level_reason": level_reason,
-        "scope": assessment["scope"],
-        "changed": assessment["changed"],
-        "analysis_summary": assessment["analysis_summary"],
+        "scope": compiled["scope"],
+        "changed": compiled["changed"],
+        "analysis_summary": compiled["analysis_summary"],
+        "compiled_schema": compiled["schema"],
+        "compiled_digest": compiled["digest"],
         "obligation_ids": obligation_ids,
         "obligations": obligations,
         "prohibited_shortcuts": prohibited_shortcuts,
