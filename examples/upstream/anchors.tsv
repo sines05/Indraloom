@@ -1,0 +1,3 @@
+state_field	site	kind	status	model_operator	reason	quoted_code
+value	counter.py:3@demo	write	modeled	Init		self.value = 0
+value	counter.py:6@demo	write	modeled	Increment		self.value += 1

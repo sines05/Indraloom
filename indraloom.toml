@@ -1,0 +1,70 @@
+version = 1
+
+[[checks]]
+id = "unit"
+kind = "plugin"
+argv = ["python", "scripts/suite.py"]
+min_count = 110
+timeout = 180
+
+[[checks]]
+id = "guides"
+kind = "plugin"
+argv = ["python", "scripts/audit_guides.py"]
+min_count = 36
+
+[[checks]]
+id = "roundtrip"
+kind = "property"
+driver = "examples/exploration/driver.py"
+seed = 17
+cases = 12
+domains = {value = ["", "ASCII", "雪", "a/b"], repeat = [0, 1, 7]}
+
+[[checks]]
+id = "queue"
+kind = "stateful"
+driver = "examples/exploration/driver.py"
+actions = ["push", "pop"]
+depth = 3
+min_count = 15
+
+[[checks]]
+id = "retry"
+kind = "fault"
+driver = "examples/exploration/driver.py"
+faults = ["timeout", "disconnect"]
+
+[[checks]]
+id = "palette"
+kind = "visual"
+expected = "examples/design/expected.ppm"
+candidate = "examples/design/candidate.ppm"
+
+[[checks]]
+id = "oracle-calibration"
+kind = "calibration"
+argv = ["python", "examples/calibration/checker.py", "{target}"]
+positive = "examples/calibration/good.txt"
+negative = "examples/calibration/bad.txt"
+fingerprint = "DEFECT_FOUND"
+include = ["examples/calibration/checker.py"]
+min_count = 2
+
+[[contracts]]
+id = "adapters"
+expect = "Offline drivers witness all configured exploration scenarios."
+require = ["roundtrip", "queue", "retry"]
+paths = ["src/indraloom/exploration.py", "examples/exploration/*"]
+
+[[contracts]]
+id = "brand"
+expect = "Example palette matches approved swatches."
+require = ["palette"]
+paths = ["examples/design/*", "src/indraloom/design.py"]
+
+[[contracts]]
+id = "calibration"
+expect = "Positive controls pass and negative controls detect seeded defects."
+require = ["oracle-calibration"]
+paths = ["src/indraloom/calibration.py", "examples/calibration/*"]

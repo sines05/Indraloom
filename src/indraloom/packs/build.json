@@ -1,0 +1,233 @@
+[
+  {
+    "id": "design.review",
+    "title": "Review interface design",
+    "summary": "Evaluate visual hierarchy and responsive behavior against a user task.",
+    "inputs": [
+      "Task flow",
+      "Viewport screenshots"
+    ],
+    "outputs": [
+      "Annotated design findings"
+    ],
+    "steps": [
+      "Identify the primary action and inspect its prominence.",
+      "Compare spacing, type and alignment across narrow and wide screens.",
+      "Exercise loading, empty, error and long-content states."
+    ],
+    "checks": [
+      "Can the task finish on a small screen without clipping?",
+      "Does each error offer recovery?"
+    ],
+    "tags": [
+      "ui",
+      "ux",
+      "frontend",
+      "visual",
+      "layout",
+      "responsive",
+      "screenshot"
+    ]
+  },
+  {
+    "id": "accessibility.audit",
+    "title": "Audit accessibility",
+    "summary": "Check whether a critical flow works without a mouse or visual cues.",
+    "inputs": [
+      "Running interface",
+      "Target accessibility standard"
+    ],
+    "outputs": [
+      "Barrier report"
+    ],
+    "steps": [
+      "Complete the flow using Tab, Enter and Escape, tracking focus.",
+      "Inspect names, roles and status announcements with assistive technology.",
+      "Measure contrast and repeat at increased zoom."
+    ],
+    "checks": [
+      "Does focus return after a dialog closes?",
+      "Can errors be identified without color?"
+    ],
+    "tags": [
+      "a11y",
+      "wcag",
+      "keyboard",
+      "contrast",
+      "screenreader"
+    ]
+  },
+  {
+    "id": "implementation.change",
+    "title": "Implement a bounded change",
+    "summary": "Add behavior through an existing public interface with minimal disruption.",
+    "inputs": [
+      "Acceptance example",
+      "Repository conventions"
+    ],
+    "outputs": [
+      "Focused patch",
+      "Regression test"
+    ],
+    "steps": [
+      "Locate the owning module and nearest related tests.",
+      "Demonstrate the missing behavior with an executable example.",
+      "Make the smallest coherent change and run affected tests."
+    ],
+    "checks": [
+      "Does the example now pass for the intended reason?",
+      "Are existing callers still supported?"
+    ],
+    "tags": [
+      "implement",
+      "code",
+      "feature",
+      "coding",
+      "develop"
+    ]
+  },
+  {
+    "id": "debugging.isolate",
+    "title": "Isolate a bug",
+    "summary": "Turn a failure into a reproducible case and test a causal explanation.",
+    "inputs": [
+      "Failure report",
+      "Environment details"
+    ],
+    "outputs": [
+      "Minimal reproduction",
+      "Root cause note"
+    ],
+    "steps": [
+      "Record expected and actual output with exact versions.",
+      "Remove one variable at a time until the failure disappears.",
+      "Predict a distinct observation for each hypothesis and test the cheapest first."
+    ],
+    "checks": [
+      "Can the failure be toggled by the suspected cause?",
+      "Does a regression test fail before the fix?"
+    ],
+    "tags": [
+      "debug",
+      "diagnose",
+      "error",
+      "crash",
+      "broken",
+      "fix"
+    ]
+  },
+  {
+    "id": "refactoring.extract",
+    "title": "Refactor behind a stable boundary",
+    "summary": "Simplify internals while preserving observable behavior.",
+    "inputs": [
+      "Call sites",
+      "Existing tests"
+    ],
+    "outputs": [
+      "Behavior-preserving patch"
+    ],
+    "steps": [
+      "Capture outputs, exceptions and side effects with characterization tests.",
+      "Extract one responsibility and migrate callers incrementally.",
+      "Remove the old path after checking references."
+    ],
+    "checks": [
+      "Do before and after tests agree?",
+      "Is unrelated behavior change excluded?"
+    ],
+    "tags": [
+      "refactor",
+      "cleanup",
+      "simplify",
+      "restructure"
+    ]
+  },
+  {
+    "id": "review.diff",
+    "title": "Review a code diff",
+    "summary": "Find correctness and compatibility risks in a proposed change.",
+    "inputs": [
+      "Base revision",
+      "Patch",
+      "Acceptance criteria"
+    ],
+    "outputs": [
+      "Prioritized findings"
+    ],
+    "steps": [
+      "Trace changed contracts through callers and persisted data.",
+      "Walk through missing inputs, retries and partial writes.",
+      "For each finding cite a location, trigger, impact and verification step."
+    ],
+    "checks": [
+      "Is each finding introduced by the patch?",
+      "Are blocking defects separated from style preferences?"
+    ],
+    "tags": [
+      "pr",
+      "pull",
+      "request",
+      "code",
+      "regression"
+    ]
+  },
+  {
+    "id": "testing.strategy",
+    "title": "Design a risk-based test suite",
+    "summary": "Select unit, integration and end-to-end tests by failure cost.",
+    "inputs": [
+      "Behavior rules",
+      "Failure history"
+    ],
+    "outputs": [
+      "Test matrix"
+    ],
+    "steps": [
+      "Rank failures by impact and likelihood.",
+      "Choose the lowest test layer that exposes each failure.",
+      "Include boundaries and one cross-component success path."
+    ],
+    "checks": [
+      "Can each assertion detect a plausible defect?",
+      "Do tests run independently without shared mutable state?"
+    ],
+    "tags": [
+      "test",
+      "tests",
+      "coverage",
+      "unit",
+      "integration",
+      "e2e",
+      "qa"
+    ]
+  },
+  {
+    "id": "verification.evidence",
+    "title": "Verify completion with evidence",
+    "summary": "Check claims against fresh results for the exact revision.",
+    "inputs": [
+      "Acceptance criteria",
+      "Candidate revision"
+    ],
+    "outputs": [
+      "Evidence ledger"
+    ],
+    "steps": [
+      "Map each claim to a command or manual observation.",
+      "Record revision, environment, exit status and artifact location.",
+      "Mark missing, skipped or stale results as unverified."
+    ],
+    "checks": [
+      "Can another person repeat each check?",
+      "Are unresolved failures visible in the conclusion?"
+    ],
+    "tags": [
+      "verify",
+      "validation",
+      "proof",
+      "checks",
+      "done"
+    ]
+  }
+]

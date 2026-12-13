@@ -1,0 +1,26 @@
+version = 1
+
+[[checks]]
+id = "ui-audit"
+kind = "browser"
+path = "index.html"
+widths = [375, 1280]
+tokens = "tokens.json"
+min_count = 2
+
+[[checks]]
+id = "checkout-flow"
+kind = "journey"
+path = "index.html"
+widths = [375, 1280]
+audit = true
+steps = [
+  { action = "press", key = "Tab" },
+  { action = "expect_focus", selector = "#customer-name" },
+  { action = "fill", selector = "#customer-name", value = "An" },
+  { action = "expect_accessible_name", selector = "#submit-btn", value = "Complete order" },
+  { action = "click", selector = "#submit-btn" },
+  { action = "expect_text", selector = "#status", value = "Confirmed for An" },
+  { action = "expect_no_overflow" }
+]
+min_count = 6

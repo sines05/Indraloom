@@ -1,0 +1,14 @@
+version = 1
+
+[[checks]]
+id = "ink"
+kind = "visual"
+expected = "expected.ppm"
+candidate = "candidate.ppm"
+threshold = 0.0
+
+[[contracts]]
+id = "palette"
+expect = "Paper, ink and accent swatches match the approved RGB samples."
+paths = ["*.ppm"]
+require = ["ink"]

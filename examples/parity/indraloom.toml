@@ -1,0 +1,6 @@
+version=1
+[[checks]]
+id="prices"
+kind="json_parity"
+cases=[{id="order",reference='{"id":9007199254740993,"amount":1.25}', candidate='{"id":9007199254740993, "amount":1.251}'}]
+tolerances=[{name="display",cases=["order"],path="/amount",abs=0.002,reason="Sub-cent rounding in display value"}]

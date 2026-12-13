@@ -1,0 +1,390 @@
+"""Indraloom CLI: the same interface for terminals, agents and CI."""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from . import __version__
+from .catalog import catalog, render_guidance, search
+from .config import KINDS, load
+from .core import explain, plan, run
+from .workflow import list_workflows, workflow
+
+STARTER = """version = 1
+
+# Runs are inconclusive until you define a project-specific check.
+# Example for a Python project with pytest installed:
+# [[checks]]
+# id = "tests"
+# kind = "junit"
+# argv = ["python", "-m", "pytest", "--junitxml={junit}"]
+# expected_ids = ["tests.test_example.test_public_behavior"]
+"""
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="indraloom", description="Plan, execute and verify engineering work.")
+    p.add_argument("--version", action="version", version=__version__)
+    p.add_argument(
+        "--root", type=Path, default=Path.cwd(), help="project directory (default: current directory)"
+    )
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    commands = p.add_subparsers(dest="command", required=True)
+    commands.add_parser("init", help="create an empty policy without overwriting")
+    commands.add_parser("inspect", help="list installed capabilities and configured checks")
+    q = commands.add_parser("search", help="find capability guides")
+    q.add_argument("query", nargs="+")
+    q.add_argument("--limit", type=int, default=5)
+    q = commands.add_parser("show", help="load one capability")
+    q.add_argument("id")
+    q.add_argument("--level", choices=["native", "assisted", "guided"])
+    q = commands.add_parser("suggest", help="detect stack and suggest capabilities or next actions")
+    q.add_argument("--base")
+    q.add_argument("--limit", type=int, default=6)
+    for cmd, brief in [
+        ("plan", "list required checks without running them"),
+        ("run", "execute trusted checks, optionally scoped"),
+        ("verify", "execute the full policy and decide"),
+    ]:
+        sub = commands.add_parser(cmd, help=brief)
+        if cmd != "verify":
+            sub.add_argument("--base", help="opt into changed-path selection against Git revision")
+        if cmd == "verify":
+            sub.add_argument("--policy-pin", help="require this trusted plan.policy SHA-256 before execution")
+        if cmd != "plan":
+            sub.add_argument("-j", "--jobs", type=int, default=1)
+    q = commands.add_parser("explain", help="show one recorded check, not a new verdict")
+    q.add_argument("id")
+    q.add_argument("--run", dest="run_id")
+    q = commands.add_parser("replay", help="rerun one exploration request with the current driver")
+    q.add_argument("id")
+    q.add_argument("--run", dest="run_id")
+    q.add_argument("--case", type=int, help="zero-based case; defaults to last attempted")
+    q = commands.add_parser("workflow", help="local artifact checkpoints and approvals")
+    q.add_argument("action", choices=["start", "status", "complete", "next", "reset", "list"])
+    q.add_argument("name", nargs="?", default="lifecycle")
+    q.add_argument("--step", default="")
+    q.add_argument("--artifact", default="")
+    q.add_argument("--approve", action="store_true")
+    commands.add_parser("bench", help="evaluate command variants with an offline oracle").add_argument(
+        "manifest", type=Path
+    )
+    q = commands.add_parser("impact", help="inspect changed files and Python/JS/TS dependents")
+    q.add_argument("--base", default="HEAD")
+    q = commands.add_parser("handoff", help="prepare a bounded brief for a ready step")
+    q.add_argument("name", nargs="?", default="lifecycle")
+    q.add_argument("--step", default="")
+    q.add_argument("--budget", type=int, default=3000)
+    q.add_argument("--level", choices=["native", "assisted", "guided"], default="assisted")
+    q = commands.add_parser("scaffold", help="write a new capability-specific brief")
+    q.add_argument("capability")
+    q.add_argument("path", type=Path)
+    q = commands.add_parser("derive", help="derive reviewable contracts from Python source and examples")
+    q.add_argument("source", type=Path)
+    q.add_argument("--requirements", type=Path)
+    q.add_argument("--out", type=Path)
+    q = commands.add_parser("audit", help="check a full passing run and optionally its external digest")
+    q.add_argument("report", type=Path)
+    q.add_argument("--sha256")
+    q.add_argument("--policy-pin")
+    q.add_argument("--attestation", type=Path)
+    q.add_argument("--key-env")
+    at = commands.add_parser("attest", help="emit a tamper-evident attestation for a fresh full pass")
+    at.add_argument("report", type=Path)
+    at.add_argument("--out", type=Path)
+    at.add_argument("--key-env")
+    lab_cmd = commands.add_parser("lab", help="run ad-hoc verification primitives without indraloom.toml")
+    lab_sub = lab_cmd.add_subparsers(dest="lab_action", required=True)
+    lc = lab_sub.add_parser("check", help="execute a raw JSON check specification")
+    lc.add_argument("--spec", required=True, help="JSON string or - for stdin")
+    lu = lab_sub.add_parser("ui", help="run a live browser layout/a11y audit on a local HTML file")
+    lu.add_argument("path")
+    lu.add_argument("--widths", default="375,1280")
+    lu.add_argument("--height", type=int, default=800)
+    lu.add_argument("--tokens")
+    lm = lab_sub.add_parser(
+        "mutate", help="run Python AST mutation testing on a target file (pass command after --)"
+    )
+    lm.add_argument("source")
+    lm.add_argument("--fingerprint", required=True)
+    lm.add_argument("--include", action="append", default=[])
+    lm.add_argument("--limit", type=int, default=20)
+    lf = lab_sub.add_parser("fuzz", help="run Hypothesis property search on a Python driver")
+    lf.add_argument("driver")
+    lf.add_argument("--domains", required=True, help="JSON object of field domains")
+    lf.add_argument("--cases", type=int, default=100)
+    lf.add_argument("--seed", type=int, default=0)
+    ld = lab_sub.add_parser("diff", help="run differential comparison between reference and candidate")
+    ld.add_argument("--ref", required=True, help="JSON array argv")
+    ld.add_argument("--cand", required=True, help="JSON array argv")
+    ld.add_argument("--cases", required=True, help="JSON array of cases")
+    cr = commands.add_parser("crystallize", help="save a failing run or lab counterexample into regressions")
+    cr.add_argument("--run", dest="run_id")
+    cr.add_argument("--check", dest="check_id")
+    cr.add_argument("--lab", dest="lab_id")
+    cr.add_argument("--name")
+    cr.add_argument("--note", default="")
+    cr.add_argument("--overwrite", action="store_true")
+    dg = commands.add_parser("design", help="design baseline operations")
+    dg_sub = dg.add_subparsers(dest="design_action", required=True)
+    dp = dg_sub.add_parser(
+        "promote", help="promote screenshots from a recorded run into a baseline directory"
+    )
+    dp.add_argument("--check", required=True)
+    dp.add_argument("--to", required=True)
+    dp.add_argument("--run", dest="run_id")
+    ig = commands.add_parser("integrate", help="generate host-native MCP, hook, and CI configurations")
+    ig.add_argument(
+        "host",
+        choices=[
+            "claude-code",
+            "cursor",
+            "codex",
+            "gemini-cli",
+            "opencode",
+            "prime-agent",
+            "git-hooks",
+            "github-actions",
+            "all",
+        ],
+    )
+    ig.add_argument("--write", action="store_true", help="write/merge configuration files in project")
+    hk = commands.add_parser("hook", help="run anti-laziness verification gate for agent/git hooks")
+    hk.add_argument("event", choices=["stop", "pre-commit", "pre-push"])
+    commands.add_parser("mcp", help="serve discovery and planning via stdio")
+    return p
+
+
+def dispatch(a):
+    root = a.root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("Project root must be a directory")
+    cmd = a.command
+    if cmd == "audit":
+        from .core import require_pass
+        from .governance import verify_attestation
+        import hashlib
+
+        require_pass(root, str(a.report))
+        report_file = root / a.report
+        result = hashlib.sha256(report_file.read_bytes()).hexdigest()
+        if a.sha256 is not None and a.sha256 != result:
+            raise ValueError("External report digest mismatch")
+        if a.policy_pin is not None:
+            rep = json.loads(report_file.read_text(encoding="utf-8"))
+            if rep["plan"]["policy"] != a.policy_pin:
+                raise ValueError("Report policy does not match --policy-pin")
+        signed = False
+        if a.attestation is not None:
+            att = verify_attestation(root, a.attestation, key_env=a.key_env, policy_pin=a.policy_pin)
+            signed = att["signed"]
+        return {
+            "status": "pass",
+            "sha256": result,
+            "externally_pinned": a.sha256 is not None,
+            "attested": a.attestation is not None,
+            "signed": signed,
+        }
+    if cmd == "attest":
+        from .governance import attest
+
+        return attest(root, str(a.report), key_env=a.key_env, out=a.out)
+    if cmd == "impact":
+        from .impact import impact
+        from .core import changes
+
+        return impact(root, changes(root, a.base))
+    if cmd == "derive":
+        from .derive import derive
+
+        return derive(root, a.source, a.requirements, a.out)
+    if cmd in ("handoff", "scaffold"):
+        from .handoff import handoff, scaffold
+
+        if cmd == "handoff":
+            return handoff(root, a.name, a.step, a.budget, level=a.level)
+        return scaffold(root, a.capability, a.path)
+    if cmd == "suggest":
+        from .detect import suggest
+
+        return suggest(root, a.base, a.limit)
+    if cmd == "init":
+        with (root / "indraloom.toml").open("x", encoding="utf-8") as f:
+            f.write(STARTER)
+        return {
+            "created": "indraloom.toml",
+            "next": "Define [[checks]] in indraloom.toml, then run indraloom plan.",
+        }
+    if cmd == "inspect":
+        from .detect import detect_stack
+
+        return {
+            "version": __version__,
+            "stack": detect_stack(root),
+            "capabilities": [e["id"] for e in catalog(root)],
+            "adapters": sorted(KINDS),
+            "workflows": [w["name"] for w in list_workflows(root)],
+            "checks": list(load(root)["checks"]) if (root / "indraloom.toml").exists() else [],
+        }
+    if cmd == "search":
+        return [
+            {k: c[k] for k in ("id", "title", "summary")} for c in search(root, " ".join(a.query), a.limit)
+        ]
+    if cmd == "show":
+        for item in catalog(root):
+            if item["id"] == a.id:
+                return render_guidance(item, a.level) if a.level else item
+        raise ValueError("Unknown capability: " + a.id)
+    if cmd == "plan":
+        return plan(root, a.base)
+    if cmd in ("run", "verify"):
+        return run(root, getattr(a, "base", None), a.jobs, policy_pin=getattr(a, "policy_pin", None))
+    if cmd == "explain":
+        return explain(root, a.id, a.run_id)
+    if cmd == "replay":
+        from .exploration import replay
+
+        check = load(root)["checks"].get(a.id)
+        if not check or check["kind"] not in ("stateful", "fault", "property"):
+            raise ValueError("Replay requires an exploration check")
+        recorded = explain(root, a.id, a.run_id)
+        case = a.case
+        if case is None:
+            case = int(recorded["evidence"]["details"]["case_dir"].removeprefix("case-"))
+        if case < 0:
+            raise ValueError("Case must be nonnegative")
+        folder = root / ".indraloom/runs" / recorded["run"] / a.id
+        path = folder / f"case-{case:04d}" / "request.json"
+        if path.resolve() != path:
+            raise ValueError("Unexpected symlink in case path")
+        request = json.loads(path.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as out:
+            return replay(check, root, Path(out), request) | {"original_tree": recorded["fresh_tree"]}
+    if cmd == "workflow":
+        if a.action == "list":
+            return {"workflows": list_workflows(root)}
+        return workflow(root, a.action, a.name, a.step, a.artifact, a.approve)
+    if cmd == "bench":
+        from .bench import benchmark
+
+        path = root / ".indraloom" / "bench"
+        if path.resolve() != path:
+            raise ValueError("Refusing symlink in benchmark output path")
+        path.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(dir=path))
+        return {**benchmark(root, a.manifest, folder), "directory": str(folder)}
+    if cmd == "lab":
+        from .lab import run_lab
+
+        act = a.lab_action
+        if act == "check":
+            raw = sys.stdin.read() if a.spec == "-" else a.spec
+            spec = json.loads(raw)
+        elif act == "ui":
+            widths = [int(w.strip()) for w in a.widths.split(",") if w.strip()]
+            spec = {"kind": "browser", "path": a.path, "widths": widths, "height": a.height}
+            if a.tokens:
+                spec["tokens"] = a.tokens
+        elif act == "mutate":
+            argv = list(getattr(a, "tail_argv", []))
+            if not argv:
+                raise ValueError("Expected command after -- for lab mutate")
+            spec = {
+                "kind": "python_mutation",
+                "source": a.source,
+                "include": a.include,
+                "fingerprint": a.fingerprint,
+                "limit": a.limit,
+                "argv": argv,
+            }
+        elif act == "fuzz":
+            spec = {
+                "kind": "hypothesis",
+                "driver": a.driver,
+                "domains": json.loads(a.domains),
+                "cases": a.cases,
+                "seed": a.seed,
+            }
+        else:  # diff
+            spec = {
+                "kind": "differential",
+                "reference": json.loads(a.ref),
+                "candidate": json.loads(a.cand),
+                "cases": json.loads(a.cases),
+            }
+        return run_lab(root, spec)
+    if cmd == "crystallize":
+        from .regressions import crystallize
+
+        return crystallize(
+            root,
+            run_id=a.run_id,
+            check_id=a.check_id,
+            lab_id=a.lab_id,
+            name=a.name,
+            note=a.note,
+            overwrite=a.overwrite,
+        )
+    if cmd == "design":
+        from .design import promote_baseline
+
+        run_id = None if a.run_id in (None, "", "latest") else a.run_id
+        return promote_baseline(root, a.check, a.to, run_id)
+    if cmd == "integrate":
+        from .integrate import integrate
+
+        return integrate(root, a.host, write=a.write)
+    if cmd == "hook":
+        from .integrate import hook_run
+
+        return hook_run(root, a.event)
+    if cmd == "mcp":
+        from .mcp import serve
+
+        serve(root)
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    tail_argv: list[str] = []
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        head = raw_argv[:sep]
+        if "lab" in head and "mutate" in head:
+            tail_argv = raw_argv[sep + 1 :]
+            raw_argv = head
+    args = parser().parse_args(raw_argv)
+    args.tail_argv = tail_argv
+    try:
+        result = dispatch(args)
+        if result is None:
+            return 0
+        status = "pass"
+        if args.command in ("run", "verify"):
+            status = result["decision"]["status"]
+        elif args.command in ("bench", "replay", "hook"):
+            status = result["status"]
+        elif args.command == "lab":
+            status = result["result"]["status"]
+        if not args.json and args.command in ("run", "verify"):
+            for e in result["evidence"]:
+                print(
+                    f"{e['status'].upper():12} {e['id']} ({e['kind']}, n={e['count']}): {e['summary'][:240]}"
+                )
+            for issue in result["decision"]["issues"]:
+                print("! " + issue[:260])
+            print(f"{status.upper()} [{result['plan']['scope']}] .indraloom/runs/{result['run']}/report.json")
+        else:
+            print(json.dumps(result, ensure_ascii=True, indent=None if args.json else 2, allow_nan=False))
+        return {"pass": 0, "fail": 1}.get(status, 2)
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.SubprocessError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc), "status": "inconclusive"}))
+        else:
+            print(f"indraloom: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130

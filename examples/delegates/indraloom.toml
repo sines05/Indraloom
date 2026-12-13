@@ -1,0 +1,18 @@
+version = 1
+
+[[checks]]
+id = "review"
+kind = "delegates"
+include = ["note.txt", "worker.py", "judge.py"]
+judge = ["python3", "judge.py"]
+jobs = 2
+
+[[checks.tasks]]
+id = "words"
+argv = ["python3", "worker.py"]
+prompt = "Report the word count."
+
+[[checks.tasks]]
+id = "lines"
+argv = ["python3", "worker.py"]
+prompt = "Report the line count."

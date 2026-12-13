@@ -1,0 +1,11 @@
+version = 1
+
+[[checks]]
+id = "oracle-calibration"
+kind = "calibration"
+argv = ["python", "checker.py", "{target}"]
+positive = "good.txt"
+negative = "bad.txt"
+fingerprint = "DEFECT_FOUND"
+include = ["checker.py"]
+min_count = 2

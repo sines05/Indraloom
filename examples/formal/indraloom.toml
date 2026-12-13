@@ -1,0 +1,39 @@
+version = 1
+
+[[checks]]
+id = "toggle"
+kind = "tlc"
+file = "Toggle.tla"
+cfg = "Toggle.cfg"
+# jar = "tools/tla2tools.jar"
+timeout = 60
+
+[[checks]]
+id = "identity"
+kind = "lean"
+file = "Identity.lean"
+theorem = "identityNat"
+
+[[checks]]
+id = "bounds"
+kind = "z3"
+file = "bounds.smt2"
+expected = "unsat"
+
+[[contracts]]
+id = "boolean-toggle"
+expect = "The toggle flag remains Boolean in every reachable state."
+paths = ["Toggle.tla", "Toggle.cfg"]
+require = ["toggle"]
+
+[[contracts]]
+id = "reflexivity"
+expect = "Every natural number equals itself."
+paths = ["Identity.lean"]
+require = ["identity"]
+
+[[contracts]]
+id = "integer-gap"
+expect = "No integer lies strictly between zero and one."
+paths = ["bounds.smt2"]
+require = ["bounds"]

@@ -1,0 +1,4 @@
+[
+  {"id":"shipping","function":"handling_fee","expect":"Free from ten items, reject negative quantities.",
+   "examples":[{"args":[-1],"raises":"ValueError"},{"args":[9],"returns":2},{"args":[10],"returns":0}]}
+]

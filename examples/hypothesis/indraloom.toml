@@ -1,0 +1,12 @@
+version = 1
+
+[[checks]]
+id = "roundtrip"
+kind = "hypothesis"
+driver = "roundtrip.py"
+cases = 100
+seed = 42
+
+[checks.domains]
+number = { min = -10000, max = 10000 }
+base = [2, 8, 16]

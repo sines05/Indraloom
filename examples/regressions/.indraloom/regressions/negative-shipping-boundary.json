@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "negative-shipping-boundary",
+  "kind": "hypothesis",
+  "source_check": "pricing-prop",
+  "driver": "driver.py",
+  "request": {
+    "price": 1,
+    "discount_pct": 100,
+    "shipping": -5
+  },
+  "created_from": "example",
+  "note": "100% discount plus negative shipping must clamp total to >= 0"
+}

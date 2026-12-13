@@ -1,0 +1,27 @@
+name: verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+      - run: python -m pip install '.[property,visual,browser]' ruff==0.17.7
+      - run: playwright install chromium
+      - run: ruff check --config pyproject.toml src tests examples scripts
+      - run: ruff format --config pyproject.toml --check src tests examples scripts
+      - run: indraloom verify -j 2
+      - run: indraloom bench examples/bench/manifest.json

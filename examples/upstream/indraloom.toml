@@ -1,0 +1,8 @@
+version = 1
+
+[[checks]]
+id = "counter-writes"
+kind = "vstack-anchors"
+anchors = "anchors.tsv"
+paths = ["counter.py"]
+fields = ["value"]

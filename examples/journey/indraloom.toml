@@ -1,0 +1,22 @@
+version = 1
+
+[[checks]]
+id = "signup"
+kind = "journey"
+path = "index.html"
+widths = [375, 1280]
+steps = [
+  { action = "press", key = "Tab" },
+  { action = "expect_focus", selector = "#email" },
+  { action = "fill", selector = "#email", value = "reader@example.org" },
+  { action = "expect_value", selector = "#email", value = "reader@example.org" },
+  { action = "press", key = "Tab" },
+  { action = "expect_focus", selector = "#join" },
+  { action = "press", key = "Enter" },
+  { action = "expect_hidden", selector = "form" },
+  { action = "expect_text", selector = "#message", value = "Subscribed: reader@example.org" },
+  { action = "expect_visible", selector = "#message" },
+  { action = "click", selector = "#reset" },
+  { action = "expect_focus", selector = "#email" },
+  { action = "expect_value", selector = "#email", value = "" },
+]

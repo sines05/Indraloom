@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Garden notes | Demo sign-up</title>
+<style>
+  body { max-width: 32rem; margin: 12vh auto; padding: 1rem; background: #faf9ef; color: #174235;
+         font: 1.125rem/1.5 system-ui; }
+  h1 { font: bold 2.8rem Georgia, serif; }
+  input, button:not([hidden]) { display: block; box-sizing: border-box; font: inherit; border: 1px solid;
+                  padding: .6rem 1rem; margin: .5rem 0 1rem; }
+  input { width: 100%; }
+  button { background: #174235; color: white; cursor: pointer; }
+  :focus-visible { outline: 3px solid #aa4313; outline-offset: 4px; }
+</style>
+<main>
+  <h1>Garden notes</h1>
+  <p>Try signing up for monthly planting tips. This demo sends no email.</p>
+  <form>
+    <label for="email">Email address</label>
+    <input id="email" type="email" required>
+    <button id="join">Subscribe</button>
+  </form>
+  <p id="message" role="status"></p>
+  <button hidden id="reset">Start over</button>
+</main>
+<script>
+  const form = document.querySelector('form');
+  const email = document.querySelector('#email');
+  const message = document.querySelector('#message');
+  const reset = document.querySelector('#reset');
+  form.onsubmit = event => {
+    event.preventDefault();
+    message.textContent = `Subscribed: ${email.value}`;
+    form.hidden = true;
+    reset.hidden = false;
+    reset.focus();
+  };
+  reset.onclick = () => {
+    form.reset();
+    message.textContent = '';
+    reset.hidden = true;
+    form.hidden = false;
+    email.focus();
+  };
+</script>
+</html>

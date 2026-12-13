@@ -1,0 +1,167 @@
+[
+  {
+    "id": "discovery.problem",
+    "title": "Frame a user problem",
+    "summary": "Find the costly step in a real workflow before choosing a solution.",
+    "inputs": [
+      "Interview notes",
+      "Support reports"
+    ],
+    "outputs": [
+      "Problem statement",
+      "Open questions"
+    ],
+    "steps": [
+      "Trace the last failed task from trigger to workaround.",
+      "Separate observations from interpretations.",
+      "Estimate affected users and time lost, with uncertainty."
+    ],
+    "checks": [
+      "Can a user recognize the problem without hearing a proposed feature?",
+      "Is there evidence that contradicts it?"
+    ],
+    "tags": [
+      "discover",
+      "interviews",
+      "needs",
+      "ux"
+    ]
+  },
+  {
+    "id": "research.sources",
+    "title": "Research a technical question",
+    "summary": "Compare primary sources against the exact version and environment in use.",
+    "inputs": [
+      "Question",
+      "Version constraints"
+    ],
+    "outputs": [
+      "Evidence table"
+    ],
+    "steps": [
+      "Write the decision the answer will change.",
+      "Record source URL, publication date, version and relevant passage.",
+      "Resolve contradictions with a minimal local example or mark them unresolved."
+    ],
+    "checks": [
+      "Does each claim cite a source?",
+      "Are outdated examples flagged?"
+    ],
+    "tags": [
+      "investigate",
+      "documentation",
+      "citations",
+      "api"
+    ]
+  },
+  {
+    "id": "product.scope",
+    "title": "Scope a product experiment",
+    "summary": "Choose the smallest feature that could change a measurable outcome.",
+    "inputs": [
+      "Problem statement",
+      "Usage baseline"
+    ],
+    "outputs": [
+      "Experiment brief",
+      "Non-goals"
+    ],
+    "steps": [
+      "Define a target cohort and success metric with a denominator.",
+      "Compare a manual intervention with a software change.",
+      "Set a decision date and stop condition."
+    ],
+    "checks": [
+      "Is the metric observable before launch?",
+      "Is there a guardrail against harm to other cohorts?"
+    ],
+    "tags": [
+      "mvp",
+      "prd",
+      "roadmap",
+      "feature"
+    ]
+  },
+  {
+    "id": "requirements.acceptance",
+    "title": "Write acceptance criteria",
+    "summary": "Translate stakeholder requirements into observable examples.",
+    "inputs": [
+      "Feature brief",
+      "User roles"
+    ],
+    "outputs": [
+      "Acceptance matrix"
+    ],
+    "steps": [
+      "List allowed actions for each role.",
+      "Write given, when and then examples for success, denial and boundary values.",
+      "Resolve conflicting expectations with the decision owner."
+    ],
+    "checks": [
+      "Does each example name an observable result?",
+      "Can each rule map to a test?"
+    ],
+    "tags": [
+      "spec",
+      "specification",
+      "stories",
+      "bdd"
+    ]
+  },
+  {
+    "id": "architecture.decision",
+    "title": "Record an architecture decision",
+    "summary": "Choose a system boundary under explicit constraints.",
+    "inputs": [
+      "Quality targets",
+      "Current dependencies"
+    ],
+    "outputs": [
+      "Decision record",
+      "Dependency sketch"
+    ],
+    "steps": [
+      "Trace data ownership across the proposed boundary.",
+      "Compare two alternatives including the existing design.",
+      "Record failure behavior, migration cost and triggers for revisiting the decision."
+    ],
+    "checks": [
+      "Does each tradeoff reference a constraint?",
+      "Can callers recover from partial failure?"
+    ],
+    "tags": [
+      "adr",
+      "system",
+      "tradeoffs",
+      "dependency"
+    ]
+  },
+  {
+    "id": "planning.slices",
+    "title": "Plan incremental delivery",
+    "summary": "Split a milestone into independently demonstrable changes.",
+    "inputs": [
+      "Acceptance matrix",
+      "Capacity"
+    ],
+    "outputs": [
+      "Ordered work plan"
+    ],
+    "steps": [
+      "Trace one thin path from input to visible result.",
+      "Map prerequisites and mark external blockers.",
+      "Assign an owner, demo and completion rule to each slice."
+    ],
+    "checks": [
+      "Can the first slice ship safely alone?",
+      "Does every requirement have a slice?"
+    ],
+    "tags": [
+      "plan",
+      "tasks",
+      "estimate",
+      "dependencies"
+    ]
+  }
+]

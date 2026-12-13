@@ -1,0 +1,13 @@
+{
+  "timeout": 5,
+  "variants": {
+    "regex": ["python3", "examples/bench/regex.py"],
+    "direct": ["python3", "examples/bench/direct.py"]
+  },
+  "cases": {
+    "leading-zero": {"input": "007", "accepted": true, "output": 7},
+    "negative": {"input": "-12", "accepted": false},
+    "unicode": {"input": "٣", "accepted": false},
+    "empty": {"input": "", "accepted": false}
+  }
+}

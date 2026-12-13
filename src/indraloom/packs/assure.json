@@ -1,0 +1,113 @@
+[
+  {
+    "id": "security.review",
+    "title": "Review security boundaries",
+    "summary": "Check authorization, secret handling and least privilege across a change.",
+    "inputs": [
+      "Data flow",
+      "Role matrix"
+    ],
+    "outputs": [
+      "Control review"
+    ],
+    "steps": [
+      "Mark trust boundaries and owners of sensitive operations.",
+      "Compare server-side access rules with the approved role matrix.",
+      "Review secret storage and redaction policies with maintainers."
+    ],
+    "checks": [
+      "Are permissions denied by default?",
+      "Do logs omit credentials and sensitive payloads?"
+    ],
+    "tags": [
+      "secure",
+      "threat",
+      "model",
+      "auth",
+      "permissions"
+    ]
+  },
+  {
+    "id": "privacy.data",
+    "title": "Map personal data",
+    "summary": "Minimize collection and retention across the data lifecycle.",
+    "inputs": [
+      "Field inventory",
+      "Processing purposes"
+    ],
+    "outputs": [
+      "Retention map"
+    ],
+    "steps": [
+      "Trace each field through storage, logs, analytics and exports.",
+      "Remove fields without an approved purpose.",
+      "Assign deletion deadlines and owners for every copy."
+    ],
+    "checks": [
+      "Can a deletion request reach downstream copies?",
+      "Are optional fields truly optional?"
+    ],
+    "tags": [
+      "pii",
+      "consent",
+      "retention",
+      "deletion"
+    ]
+  },
+  {
+    "id": "performance.profile",
+    "title": "Profile a bottleneck",
+    "summary": "Measure latency and resource use under a representative workload.",
+    "inputs": [
+      "Workload",
+      "Performance budget"
+    ],
+    "outputs": [
+      "Profile comparison"
+    ],
+    "steps": [
+      "Fix dataset size, machine settings and warmup policy.",
+      "Record repeated baseline timings and capture a profile.",
+      "Change one suspected bottleneck and repeat the same workload."
+    ],
+    "checks": [
+      "Does improvement exceed run-to-run variation?",
+      "Are tail latency and memory still within budget?"
+    ],
+    "tags": [
+      "optimize",
+      "slow",
+      "speed",
+      "latency",
+      "memory",
+      "profiling"
+    ]
+  },
+  {
+    "id": "docs.guide",
+    "title": "Write a task guide",
+    "summary": "Document a reproducible path from prerequisites to verified success.",
+    "inputs": [
+      "User goal",
+      "Supported version"
+    ],
+    "outputs": [
+      "Tested guide"
+    ],
+    "steps": [
+      "Start with a clean environment and list prerequisites.",
+      "Record commands with sample inputs and expected outputs.",
+      "Describe recovery from the most common error and how to undo changes."
+    ],
+    "checks": [
+      "Can a new reader reproduce the result?",
+      "Are examples free of personal paths and credentials?"
+    ],
+    "tags": [
+      "documentation",
+      "readme",
+      "tutorial",
+      "write"
+    ]
+  }
+]

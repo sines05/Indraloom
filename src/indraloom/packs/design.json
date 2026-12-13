@@ -1,0 +1,34 @@
+[
+  {
+    "id": "design.create",
+    "title": "Create a responsive interface",
+    "summary": "Turn a task brief into screen layouts and an interaction prototype.",
+    "inputs": [
+      "User task",
+      "Brand constraints"
+    ],
+    "outputs": [
+      "Annotated wireframes",
+      "Component states"
+    ],
+    "steps": [
+      "Sketch the shortest path from entry to confirmation.",
+      "Arrange content by priority at the narrowest viewport before widening it.",
+      "Specify type, spacing, focus order and recovery actions for each state."
+    ],
+    "checks": [
+      "Can a first-time user find the next action?",
+      "Can the flow finish with a keyboard and enlarged text?"
+    ],
+    "tags": [
+      "ui",
+      "ux",
+      "visual",
+      "layout",
+      "frontend",
+      "mockup",
+      "prototype",
+      "wireframe"
+    ]
+  }
+]

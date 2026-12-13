@@ -1,0 +1,10 @@
+version = 1
+
+[[checks]]
+id = "eligibility"
+kind = "python_mutation"
+source = "policy.py"
+include = ["test_policy.py"]
+argv = ["python3", "-m", "unittest", "test_policy"]
+fingerprint = "FAIL: test_eligibility"
+limit = 10

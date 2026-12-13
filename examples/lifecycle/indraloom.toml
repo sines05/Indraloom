@@ -1,0 +1,7 @@
+version = 1
+
+[[checks]]
+id = "duration-boundaries"
+kind = "command"
+argv = ["python", "check_duration.py"]
+require = "4 durations matched"

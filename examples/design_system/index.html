@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Checkout | Studio Desk</title>
+  <style>
+    :root {
+      --surface: #fbfaf6;
+      --ink: #18221e;
+      --accent: #0f4c3a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0 auto;
+      max-width: 44rem;
+      padding: 1.5rem;
+      background: var(--surface);
+      color: var(--ink);
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    h1 { font: 700 2rem/1.15 Georgia, serif; margin: 0 0 0.75rem; }
+    form { display: grid; gap: 0.75rem; }
+    label { font-weight: 600; }
+    input, button {
+      font: inherit;
+      padding: 0.65rem 0.9rem;
+      border-radius: 6px;
+      border: 1px solid #35473f;
+    }
+    button {
+      background: var(--accent);
+      color: #ffffff;
+      cursor: pointer;
+      justify-self: start;
+    }
+    button:focus-visible, input:focus-visible {
+      outline: 3px solid #9a3412;
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Checkout</h1>
+    <form id="checkout-form">
+      <label for="customer-name">Full name</label>
+      <input id="customer-name" type="text" required>
+      <button id="submit-btn" type="submit">Complete order</button>
+    </form>
+    <p id="status" role="status"></p>
+  </main>
+  <script>
+    document.querySelector('#checkout-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = document.querySelector('#customer-name').value.trim();
+      document.querySelector('#status').textContent = `Confirmed for ${name}`;
+    });
+  </script>
+</body>
+</html>

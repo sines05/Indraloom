@@ -1,0 +1,146 @@
+[
+  {
+    "id": "delivery.release",
+    "title": "Release with rollback",
+    "summary": "Stage deployment using explicit health checks and stop conditions.",
+    "inputs": [
+      "Build artifact",
+      "Health baseline"
+    ],
+    "outputs": [
+      "Release checklist",
+      "Rollback plan"
+    ],
+    "steps": [
+      "Pin the artifact digest and review migration compatibility.",
+      "Rehearse recovery with a representative data snapshot in staging.",
+      "Roll out to a small cohort and compare health before expanding."
+    ],
+    "checks": [
+      "Does the previous version read migrated data?",
+      "Is someone authorized to halt rollout available?"
+    ],
+    "tags": [
+      "deploy",
+      "deployment",
+      "ci",
+      "cd",
+      "rollout",
+      "ship"
+    ]
+  },
+  {
+    "id": "operations.incident",
+    "title": "Coordinate incident response",
+    "summary": "Restore service safely while preserving a timeline for follow-up.",
+    "inputs": [
+      "Alert",
+      "Service runbook"
+    ],
+    "outputs": [
+      "Incident timeline",
+      "Recovery confirmation"
+    ],
+    "steps": [
+      "Assign a lead and establish an update channel.",
+      "Estimate affected users and correlate symptoms with recent changes.",
+      "Apply an approved reversible mitigation and watch user-facing signals."
+    ],
+    "checks": [
+      "Has recovery held for the agreed observation window?",
+      "Have stakeholders received the current impact and next update time?"
+    ],
+    "tags": [
+      "ops",
+      "outage",
+      "reliability",
+      "oncall",
+      "monitoring"
+    ]
+  },
+  {
+    "id": "governance.policy",
+    "title": "Define a governance rule",
+    "summary": "Turn a policy into a reviewable decision with accountable exceptions.",
+    "inputs": [
+      "Policy text",
+      "Affected workflows"
+    ],
+    "outputs": [
+      "Control register"
+    ],
+    "steps": [
+      "Name the owner, scope and evidence required for compliance.",
+      "Trial the rule against representative accepted and rejected changes.",
+      "Document exception approval, expiry and review schedule."
+    ],
+    "checks": [
+      "Can reviewers reach the same decision from the evidence?",
+      "Are expired exceptions visible?"
+    ],
+    "tags": [
+      "compliance",
+      "audit",
+      "approval",
+      "controls"
+    ]
+  },
+  {
+    "id": "learning.retrospective",
+    "title": "Run a learning retrospective",
+    "summary": "Turn a project outcome into one testable process improvement.",
+    "inputs": [
+      "Timeline",
+      "Team feedback"
+    ],
+    "outputs": [
+      "Learning note",
+      "Follow-up experiment"
+    ],
+    "steps": [
+      "Compare expected milestones with actual outcomes.",
+      "Identify contributing conditions without blaming individuals.",
+      "Assign one experiment with a review date and observable signal."
+    ],
+    "checks": [
+      "Does the experiment address an observed cause?",
+      "Is a prior action ready for reassessment?"
+    ],
+    "tags": [
+      "lessons",
+      "postmortem",
+      "retro",
+      "improvement"
+    ]
+  },
+  {
+    "id": "evaluation.benchmark",
+    "title": "Evaluate competing approaches",
+    "summary": "Compare candidates against a fixed rubric and unseen examples.",
+    "inputs": [
+      "Candidate versions",
+      "Representative cases"
+    ],
+    "outputs": [
+      "Scorecard",
+      "Error analysis"
+    ],
+    "steps": [
+      "Reserve a holdout set before tuning.",
+      "Define scoring anchors and have reviewers calibrate on examples.",
+      "Run candidates on identical cases and inspect disagreements by segment."
+    ],
+    "checks": [
+      "Is the baseline scored under the same conditions?",
+      "Are sample size and uncertainty reported?"
+    ],
+    "tags": [
+      "eval",
+      "evaluate",
+      "benchmark",
+      "metrics",
+      "rubric",
+      "agent"
+    ]
+  }
+]

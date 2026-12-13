@@ -1,0 +1,164 @@
+[
+  {
+    "id": "architecture.adr",
+    "title": "Record an architecture decision (ADR)",
+    "domain": "architecture",
+    "execution_kind": "analytical",
+    "applies_to": {
+      "files": ["*.py", "*.ts", "*.rs", "*.go", "docs/*"],
+      "tools": ["git"]
+    },
+    "adapters": ["command"],
+    "summary": "Document irreversible structural choices, module seams, trade-offs and rollback boundaries.",
+    "inputs": ["Problem context", "Candidate architectural options"],
+    "outputs": ["Decision record with consequences and invariants"],
+    "steps": [
+      "State the concrete driver, constraints and non-goals for the boundary change.",
+      "Compare at least two viable seams or data models with explicit failure modes.",
+      "Record what invariants must hold and which checks enforce them."
+    ],
+    "checks": [
+      "Are module boundaries deep enough to hide volatile internals behind simple interfaces?",
+      "Are migration and rollback paths clear if assumptions change?"
+    ],
+    "pitfalls": [
+      "Splitting cohesive logic into tiny shallow wrappers that scatter invariants."
+    ],
+    "tags": ["architecture", "adr", "design", "seams", "modules"]
+  },
+  {
+    "id": "debugging.systematic",
+    "title": "Reproduce, isolate and crystallize a bug",
+    "domain": "debugging",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.py", "*.ts", "*.js", "*.rs", "*.go"],
+      "tools": ["pytest", "vitest", "jest", "git"]
+    },
+    "adapters": ["junit", "python_mutation", "regression"],
+    "summary": "Turn a failure report into a minimal failing reproduction before fixing and locking it into regression.",
+    "inputs": ["Failure symptom or trace", "Suspected module"],
+    "outputs": ["Minimal failing reproduction", "Fix verified by mutation and regression"],
+    "steps": [
+      "Reproduce the failure reliably in an isolated test or lab check before editing logic.",
+      "Trace root cause across boundaries using impact analysis rather than patching symptoms.",
+      "Verify the fix kills relevant mutants and crystallize boundary counterexamples."
+    ],
+    "checks": [
+      "Did the new reproduction fail on the unfixed code and pass after the fix?",
+      "Are adjacent boundary inputs checked with property or regression tests?"
+    ],
+    "pitfalls": [
+      "Patching symptoms in callers instead of fixing the broken invariant in the owning module."
+    ],
+    "tags": ["debug", "bugfix", "reproduce", "root-cause", "regression"]
+  },
+  {
+    "id": "refactoring.differential",
+    "title": "Refactor safely against a reference oracle",
+    "domain": "engineering",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.py", "*.ts", "*.js", "*.rs"],
+      "tools": ["pytest", "git"]
+    },
+    "adapters": ["differential", "json_parity", "hypothesis"],
+    "summary": "Compare an existing implementation and a rewritten candidate across shared inputs before switching.",
+    "inputs": ["Reference implementation", "Refactored candidate", "Shared corpus or generators"],
+    "outputs": ["Differential parity evidence", "Impact graph of callers"],
+    "steps": [
+      "Inspect reverse dependencies with impact analysis before changing public seams.",
+      "Compare candidate outputs against the reference across boundary and generated inputs.",
+      "Switch callers only after differential and stateful checks match within declared tolerances."
+    ],
+    "checks": [
+      "Do reference and candidate agree on error cases as well as happy paths?",
+      "Are all downstream callers covered by tests or impact checks?"
+    ],
+    "pitfalls": [
+      "Changing edge-case error behavior silently during a structural cleanup."
+    ],
+    "tags": ["refactor", "differential", "parity", "migration", "rewrite"]
+  },
+  {
+    "id": "security.threat-model",
+    "title": "Audit trust boundaries and untrusted inputs",
+    "domain": "security",
+    "execution_kind": "analytical",
+    "applies_to": {
+      "files": ["*.py", "*.ts", "*.js", "*.toml", "*.yml", "*.yaml"],
+      "tools": ["git", "docker"]
+    },
+    "adapters": ["command", "calibration"],
+    "summary": "Map attacker-controlled inputs, path/symlink boundaries, privilege seams and secret exposure risks.",
+    "inputs": ["Entry points", "Filesystem, network and subprocess boundaries"],
+    "outputs": ["Trust boundary review", "Negative-control security tests"],
+    "steps": [
+      "List every untrusted input, path, URL, JSON payload and subprocess boundary.",
+      "Verify fail-closed handling for path traversal, symlinks, timeouts and malformed data.",
+      "Back critical guards with negative controls showing attacks are actively rejected."
+    ],
+    "checks": [
+      "Do path and symlink checks resolve cleanly and fail closed on escape attempts?",
+      "Are secrets kept out of logs, snapshots, diffs and prompts?"
+    ],
+    "pitfalls": [
+      "Checking string prefixes like startswith instead of resolved Path.is_relative_to."
+    ],
+    "tags": ["security", "trust", "sandbox", "secrets", "traversal", "audit"]
+  },
+  {
+    "id": "performance.benchmark",
+    "title": "Measure paired performance and context cost",
+    "domain": "performance",
+    "execution_kind": "deterministic",
+    "applies_to": {
+      "files": ["*.py", "*.ts", "*.js", "*.rs", "examples/bench/*"],
+      "tools": ["pytest", "python"]
+    },
+    "adapters": ["command"],
+    "summary": "Compare latency, correctness and prompt/context budget across implementations with paired trials.",
+    "inputs": ["Baseline command", "Candidate variant", "Labeled offline dataset"],
+    "outputs": ["Paired benchmark report with accuracy and timing deltas"],
+    "steps": [
+      "Define an offline labeled evaluation dataset before tuning.",
+      "Run paired comparisons across variants under identical inputs.",
+      "Reject faster variants that regress correctness on any oracle case."
+    ],
+    "checks": [
+      "Did every benchmarked variant preserve 100% oracle accuracy?",
+      "Were measurements paired on the same machine and workload?"
+    ],
+    "pitfalls": [
+      "Optimizing runtime speed while silently degrading edge-case accuracy."
+    ],
+    "tags": ["performance", "benchmark", "latency", "context", "eval"]
+  },
+  {
+    "id": "learning.regression",
+    "title": "Crystallize failures into a regression corpus",
+    "domain": "learning",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": [".indraloom/regressions/*.json", "*.py"],
+      "tools": ["hypothesis", "pytest"]
+    },
+    "adapters": ["regression", "hypothesis", "stateful"],
+    "summary": "Convert discovered counterexamples and production bugs into permanent executable regression cases.",
+    "inputs": ["Failing property/stateful/fault/journey run or lab counterexample"],
+    "outputs": ["Crystallized regression JSON case", "Updated verification coverage"],
+    "steps": [
+      "Capture the minimal counterexample using `indraloom crystallize` instead of lengthening prompts.",
+      "Verify the regression corpus fails before the fix and passes after the fix.",
+      "Include the `regression` check kind in `indraloom.toml` so future verifications replay it."
+    ],
+    "checks": [
+      "Is the bug captured as deterministic executable data rather than prose reminders?",
+      "Does `indraloom verify` replay the entire regression corpus?"
+    ],
+    "pitfalls": [
+      "Adding more rules to prompt files instead of locking the bug into executable evidence."
+    ],
+    "tags": ["learning", "regression", "crystallize", "counterexample", "corpus"]
+  }
+]

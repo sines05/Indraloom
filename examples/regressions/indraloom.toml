@@ -1,0 +1,7 @@
+version = 1
+
+[[checks]]
+id = "corpus"
+kind = "regression"
+corpus = ".indraloom/regressions"
+min_count = 1

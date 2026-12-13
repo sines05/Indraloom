@@ -1,0 +1,169 @@
+[
+  {
+    "id": "design.tokens",
+    "title": "Define and verify design tokens",
+    "domain": "design",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.css", "*.scss", "*.html", "*tokens*.json", "*.tsx", "*.jsx"],
+      "tools": ["css", "html", "playwright"]
+    },
+    "adapters": ["browser", "visual"],
+    "summary": "Establish explicit typography, color, spacing and CSS variable tokens before building screens.",
+    "inputs": ["Brand or product brief", "Target surfaces"],
+    "outputs": ["Design tokens JSON or CSS custom properties", "Token audit coverage"],
+    "steps": [
+      "Declare palette, typography scale, spacing rhythm and radii as CSS custom properties or tokens JSON.",
+      "Bind interactive states, surface contrast and minimum readable body sizes to those tokens.",
+      "Verify computed styles in a rendered browser rather than relying on source inspection."
+    ],
+    "checks": [
+      "Do rendered body text and controls meet minimum legible font sizes and AA contrast?",
+      "Are required design token CSS variables resolved on the root document?"
+    ],
+    "pitfalls": [
+      "Hardcoding ad-hoc hex colors that break surface contrast on secondary states.",
+      "Omitting focus-visible styles or mobile font scaling from token definitions."
+    ],
+    "tags": ["design", "tokens", "typography", "color", "css", "ui"]
+  },
+  {
+    "id": "design.layout-responsive",
+    "title": "Audit responsive layout and overlaps",
+    "domain": "design",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.html", "*.css", "*.tsx", "*.jsx", "*.vue"],
+      "tools": ["html", "css", "playwright"]
+    },
+    "adapters": ["browser", "journey"],
+    "summary": "Verify layout structure across mobile and desktop viewports for overflow, collisions and hierarchy.",
+    "inputs": ["Rendered interface", "Target viewport widths"],
+    "outputs": ["Multi-viewport screenshots", "Layout and overlap findings"],
+    "steps": [
+      "Render the interface at narrow mobile (375px) and desktop (1280px+) widths.",
+      "Check for horizontal scroll overflow, clipped controls and sticky/fixed element overlaps.",
+      "Inspect visual hierarchy and primary call-to-action prominence on the captured screenshots."
+    ],
+    "checks": [
+      "Is horizontal overflow zero at every target viewport?",
+      "Are interactive controls unobstructed by sticky bars, headers or siblings?"
+    ],
+    "pitfalls": [
+      "Fixed bottom bars or sticky headers covering submit buttons at 375px width.",
+      "Wide tables or unbroken strings pushing document scrollWidth past clientWidth."
+    ],
+    "tags": ["design", "responsive", "layout", "overflow", "overlap", "ui", "ux"]
+  },
+  {
+    "id": "design.interaction",
+    "title": "Verify keyboard and interactive journeys",
+    "domain": "design",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.html", "*.tsx", "*.jsx", "*.vue", "*.ts", "*.js"],
+      "tools": ["playwright", "html"]
+    },
+    "adapters": ["journey"],
+    "summary": "Exercise real user journeys with keyboard navigation, form input, focus management and console hygiene.",
+    "inputs": ["Interactive page or prototype", "Critical user flow steps"],
+    "outputs": ["Executed browser journey evidence", "Console and pageerror findings"],
+    "steps": [
+      "Drive critical flows via Tab, Enter, Escape, fill and click actions in a real browser.",
+      "Assert visible feedback, focus restoration, accessible names and zero console/page errors.",
+      "Capture viewport screenshots at completion to inspect resulting states."
+    ],
+    "checks": [
+      "Can the primary journey complete via keyboard alone without trapped or lost focus?",
+      "Are there zero runtime console errors or uncaught page exceptions during interaction?"
+    ],
+    "pitfalls": [
+      "Clicking non-semantic div elements that fail keyboard Tab/Enter navigation.",
+      "Leaving validation or async error states untested."
+    ],
+    "tags": ["design", "interaction", "keyboard", "journey", "a11y", "ui"]
+  },
+  {
+    "id": "design.visual-regression",
+    "title": "Guard visual baselines deliberately",
+    "domain": "design",
+    "execution_kind": "hybrid",
+    "applies_to": {
+      "files": ["*.html", "*.css", "*.png", "*.ppm", "*.tsx", "*.jsx"],
+      "tools": ["playwright", "html"]
+    },
+    "adapters": ["visual", "browser"],
+    "summary": "Detect unintended pixel drift against approved screenshots and promote new baselines explicitly.",
+    "inputs": ["Approved baseline screenshots", "Candidate build"],
+    "outputs": ["Pixel diff mask", "Explicit baseline promotion decision"],
+    "steps": [
+      "Capture deterministic screenshots with reduced motion and animations disabled.",
+      "Compare candidate frames against approved baselines within an explicit pixel threshold.",
+      "Inspect any diff mask manually before promoting a new baseline; human judgment owns aesthetics."
+    ],
+    "checks": [
+      "Are visual changes intentional and approved rather than accidental CSS regressions?",
+      "Were baselines updated only via explicit promotion rather than auto-overwritten on run?"
+    ],
+    "pitfalls": [
+      "Auto-updating baseline screenshots inside CI, which silently rubber-stamps layout breakage.",
+      "Comparing screenshots with live animations or non-deterministic network fonts."
+    ],
+    "tags": ["design", "visual", "screenshot", "regression", "baseline", "ui"]
+  },
+  {
+    "id": "design.to-code",
+    "title": "Translate visual direction to clean UI code",
+    "domain": "design",
+    "execution_kind": "generative",
+    "applies_to": {
+      "files": ["*.html", "*.css", "*.tsx", "*.jsx", "*.vue"],
+      "tools": ["html", "css", "react", "vue"]
+    },
+    "adapters": ["browser", "journey", "visual"],
+    "summary": "Implement a visual concept faithfully with semantic markup, clean styling and verifiable runtime states.",
+    "inputs": ["Visual reference or design brief", "Design tokens"],
+    "outputs": ["Semantic UI implementation", "Rendered multi-viewport verification"],
+    "steps": [
+      "Structure content with semantic landmarks, headings and native form controls first.",
+      "Apply spacing, typography and color systematically from design tokens.",
+      "Render in Chromium, inspect screenshots against the brief and fix measured layout/a11y issues."
+    ],
+    "checks": [
+      "Does the implementation honor the layout structure and aesthetic intent of the brief?",
+      "Do empty, loading, error and long-text states render cleanly without clipping?"
+    ],
+    "pitfalls": [
+      "Nested cards-inside-cards clutter that dilutes visual hierarchy.",
+      "Div-soup markup without landmarks, labels or accessible button semantics."
+    ],
+    "tags": ["design", "frontend", "css", "html", "ui", "implementation"]
+  },
+  {
+    "id": "design.prototype",
+    "title": "Build a fast throwaway prototype",
+    "domain": "design",
+    "execution_kind": "generative",
+    "applies_to": {
+      "files": ["*.html", "*.tsx", "*.jsx", "*.py"],
+      "tools": ["html", "playwright"]
+    },
+    "adapters": ["browser", "journey"],
+    "summary": "Test an uncertain interaction model or layout direction with minimal code before committing to architecture.",
+    "inputs": ["Open UX or state-model question"],
+    "outputs": ["Interactive prototype", "Decision on what to keep or discard"],
+    "steps": [
+      "Isolate the single riskiest flow or state transition to test.",
+      "Build the smallest runnable artifact that lets humans and browsers exercise the flow.",
+      "Record what worked and discard throwaway scaffolding before production implementation."
+    ],
+    "checks": [
+      "Did the prototype resolve the specific UX or state uncertainty?",
+      "Are prototype assumptions documented before production coding starts?"
+    ],
+    "pitfalls": [
+      "Shipping unverified throwaway prototype code straight into production."
+    ],
+    "tags": ["design", "prototype", "ux", "experiment", "ui"]
+  }
+]

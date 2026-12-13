@@ -1,0 +1,6 @@
+Portions of anchors.py from Hao AI Lab's vstack, scripts/check_anchors.py
+https://github.com/hao-ai-lab/vstack/blob/c1398e2668e30472699f1cce08dd367135b7bde7/scripts/check_anchors.py
+Copyright (c) 2026 Hao AI Lab. MIT; see LICENSE.
+Indraloom retained header, site pattern, normalization, path containment and
+AST attribute write detection. Removed CLI, replaced file selection, source
+loading, TSV processing and reporting with a native adapter in upstream.py.

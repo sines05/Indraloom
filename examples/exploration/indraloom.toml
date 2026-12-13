@@ -1,0 +1,22 @@
+version = 1
+
+[[checks]]
+id = "roundtrip"
+kind = "property"
+driver = "driver.py"
+seed = 17
+cases = 12
+domains = { value = ["", "ASCII", "雪", "a/b"], repeat = [0, 1, 7] }
+
+[[checks]]
+id = "queue"
+kind = "stateful"
+driver = "driver.py"
+actions = ["push", "pop"]
+depth = 3
+
+[[checks]]
+id = "retry"
+kind = "fault"
+driver = "driver.py"
+faults = ["timeout", "disconnect"]
