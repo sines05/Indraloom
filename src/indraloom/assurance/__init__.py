@@ -1,0 +1,66 @@
+"""Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains)."""
+
+from .analyze import AnalysisLimits, Analyzer, PythonASTAnalyzer, analyze_project, run_external_analyzer
+from .domains import AbsVal, Interval, interpret_function
+from .flow import (
+    CFG,
+    CFGBlock,
+    CFGEdge,
+    build_cfg,
+    compute_def_use,
+    compute_dominators,
+    compute_postdominators,
+    explain_paths,
+    find_sccs,
+    slice_side_effects,
+)
+from .records import (
+    DAG_EDGE_TYPES,
+    EDGE_TYPES,
+    RECORD_TYPES,
+    SCHEMA_VERSION,
+    canonicalize_record,
+    dumps_strict,
+    loads_strict,
+    normalize_rel_path,
+    record_digest,
+    validate_graph,
+    validate_record,
+)
+from .store import AssuranceStore, build_reverse_index, compute_freshness, safe_load_record
+
+__all__ = [
+    "AbsVal",
+    "AnalysisLimits",
+    "Analyzer",
+    "AssuranceStore",
+    "CFG",
+    "CFGBlock",
+    "CFGEdge",
+    "DAG_EDGE_TYPES",
+    "EDGE_TYPES",
+    "Interval",
+    "PythonASTAnalyzer",
+    "RECORD_TYPES",
+    "SCHEMA_VERSION",
+    "analyze_project",
+    "build_cfg",
+    "build_reverse_index",
+    "canonicalize_record",
+    "compute_def_use",
+    "compute_dominators",
+    "compute_freshness",
+    "compute_postdominators",
+    "dumps_strict",
+    "explain_paths",
+    "find_sccs",
+    "interpret_function",
+    "loads_strict",
+    "normalize_rel_path",
+    "record_digest",
+    "run_external_analyzer",
+    "safe_load_record",
+    "slice_side_effects",
+    "validate_graph",
+    "validate_record",
+]

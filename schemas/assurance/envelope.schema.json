@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Assurance Record Envelope v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "type",
+    "id",
+    "revision",
+    "subject",
+    "producer",
+    "source_refs",
+    "body",
+    "links"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.assurance/v2" },
+    "type": {
+      "enum": [
+        "requirement",
+        "fact",
+        "hypothesis",
+        "invariant",
+        "obligation",
+        "evidence",
+        "counterexample",
+        "review",
+        "exception",
+        "decision"
+      ]
+    },
+    "id": { "type": "string", "minLength": 1, "maxLength": 96 },
+    "revision": { "type": "integer", "minimum": 1 },
+    "subject": { "type": "string", "minLength": 1 },
+    "producer": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "source_refs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "blob_sha256", "symbol", "start_line", "end_line"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "blob_sha256": { "type": ["string", "null"] },
+          "symbol": { "type": "string" },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "body": { "type": "object" },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["edge", "target_id"],
+        "properties": {
+          "edge": {
+            "enum": [
+              "derived_from",
+              "governed_by",
+              "requires",
+              "checks",
+              "supports",
+              "contradicts",
+              "projects",
+              "supersedes",
+              "invalidates"
+            ]
+          },
+          "target_id": { "type": "string", "minLength": 1 },
+          "target_revision": { "type": ["integer", "null"], "minimum": 1 },
+          "target_digest": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "digest": { "type": "string" },
+    "signature": { "type": ["object", "string", "null"] },
+    "recorded_at": { "type": "string" },
+    "created_at": { "type": "string" }
+  }
+}

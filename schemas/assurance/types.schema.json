@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Assurance Record Bodies v2",
+  "type": "object",
+  "requiredFieldsByType": {
+    "requirement": ["text", "origin", "owner", "acceptance_examples", "constraint", "authority"],
+    "fact": ["kind", "location", "resolved_targets", "resolution", "conditions", "modality", "scope", "uncertainty"],
+    "hypothesis": ["claim", "supporting_facts", "contradicting_facts", "alternative", "unknowns", "strategy_to_disprove"],
+    "invariant": ["category", "severity", "variables", "transitions", "predicate_ref", "assumptions", "scope", "excludes", "harm", "owner"],
+    "obligation": ["invariant_or_risk_id", "method", "target", "required_check_ids", "coverage", "witness_ids", "negative_control", "bound", "policy_rule", "applicability"],
+    "evidence": ["obligation_id", "attempt", "target", "tool", "version", "method", "scope", "expected_ids", "executed_ids", "coverage", "valid_count", "discarded", "assumptions", "result", "replay", "log_digests"],
+    "counterexample": ["trace", "original", "minimized", "first_difference", "cause", "reproducibility", "seed", "generator_version"],
+    "review": ["subject_digest", "decision", "reason", "approver", "authority", "issue"],
+    "exception": ["subject_digest", "reason", "approver", "authority", "issue", "expiry", "residual_risk", "compensating_checks"],
+    "decision": ["status", "unmet_obligations", "reason_codes", "exceptions", "scope", "next_actions"]
+  }
+}
