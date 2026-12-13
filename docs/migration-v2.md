@@ -37,7 +37,7 @@ This guide covers adopting Indraloom 2.0 assurance features without breaking exi
 | Python + Node.js (`v22`) cross-language port | **Verified (Linux)** | BigInt, Unicode NFC, null vs missing, TZ UTC, order |
 | SMT Spec Quality (`Z3 4.16.0`) | **Verified (Linux)** | Tested with live `INDRALOOM_Z3` + fail-closed `inconclusive` fallback |
 | macOS / Windows CI targets | **Unverified locally** | CI defines Linux matrix; non-Linux runners not exercised here |
-| Live Lean 4 / Lake proofs (`P01`, `P02`) | **Pending external toolchain** | Lean model & receipt/pin gates verified; live `lean` binary not installed |
-| Live TLC (`tla2tools.jar`) / Apalache (`P03`) | **Pending external toolchain** | TLA+ model, anchors & coverage evaluator verified; jar not installed |
+| Live Lean 4 / Lake proofs (`P01`, `P02`) | **Verified (Linux)** | Live `leanprover/lean4:v4.16.0` proved 6/6 theorems; compiled `budget_ref` binary aligned 23/23 clean & caught `--buggy` at `m3` |
+| Live TLC (`tla2tools.jar`) (`P03`) | **Verified (Linux)** | Live TLC exhaustive BFS passed `Recovery.cfg` (116 distinct/385 generated) & `RecoveryTwoJobs.cfg` (3608/14850) and caught R1 & R2 mutants |
 | Multi-model live LLM benchmark (`E02`) | **Pending owner authorization** | Offline deterministic A–E ablation verified; no unauthorized API runs |
 | Claude / Codex / Gemini host integrations | **Protocol verified** | Tested locally via `integrate` & MCP protocol tests; live cloud hosts unverified |

@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to Indraloom are documented here.
-The package version remains at `1.0.1` (`2.0.0-rc` unreleased) pending owner authorization for external formal toolchain installation (`lean`/`lake`, `tla2tools.jar`), multi-OS CI sign-off, and independent release approval.
+The package version remains at `1.0.1` (`2.0.0-rc` unreleased) awaiting multi-OS CI sign-off, live paid LLM eval budget decision (if desired), independent external review, and explicit owner approval before bumping `2.0.0`, tagging, pushing, or publishing.
 
 ## [2.0.0-rc] - Unreleased
 
