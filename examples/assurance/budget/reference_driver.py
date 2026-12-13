@@ -24,6 +24,7 @@ def main() -> int:
 
     for act in req["actions"]:
         aid = act["id"]
+        key = act.get("operation_id") or aid
         op = act.get("op")
         amount = act.get("amount")
         accepted = False
@@ -31,28 +32,28 @@ def main() -> int:
 
         if not _is_nat(amount):
             err = f"amount must be non-negative int, got {amount!r}"
-        elif aid in memo:
-            prev_op, prev_amt, prev_acc = memo[aid]
+        elif key in memo:
+            prev_op, prev_amt, prev_acc = memo[key]
             if (prev_op, prev_amt) != (str(op), amount):
-                err = f"idempotency conflict on {aid!r}"
+                err = f"idempotency conflict on {key!r}"
             else:
                 accepted = prev_acc
         elif op == "reserve":
             if amount > 0 and (limit - used - reserved) >= amount:
                 reserved += amount
                 accepted = True
-            memo[aid] = (op, amount, accepted)
+            memo[key] = (op, amount, accepted)
         elif op == "commit":
             if 0 < amount <= reserved:
                 reserved -= amount
                 used += amount
                 accepted = True
-            memo[aid] = (op, amount, accepted)
+            memo[key] = (op, amount, accepted)
         elif op == "release":
             if 0 < amount <= reserved:
                 reserved -= amount
                 accepted = True
-            memo[aid] = (op, amount, accepted)
+            memo[key] = (op, amount, accepted)
         else:
             err = f"unsupported op {op!r}"
 

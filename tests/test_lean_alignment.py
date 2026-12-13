@@ -31,10 +31,23 @@ EXPECTED_THEOREMS = {
         "theorem Budget.release_preserves (s : State) (amount : Nat) (h : ValidState s) : "
         "ValidState (step s (.release amount)).1"
     ),
-    "Budget.retry_idempotent": (
-        "theorem Budget.retry_idempotent (seen : List (String × Action × Bool)) (id : String) "
+    "Budget.retry_valid_preserves": (
+        "theorem Budget.retry_valid_preserves (seen : List (String × Action × Bool)) (opId : String) "
         "(s : State) (act : Action) (h : ValidState s) : "
-        "ValidState (stepWithRetry seen id s act).1"
+        "ValidState (stepWithRetry seen opId s act).1"
+    ),
+    "Budget.retry_idempotent": (
+        "theorem Budget.retry_idempotent (seen : List (String × Action × Bool)) (opId : String) "
+        "(s : State) (act : Action) (prevOk : Bool) "
+        "(hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, act, prevOk)) : "
+        "stepWithRetry seen opId s act = (s, prevOk, none, seen)"
+    ),
+    "Budget.retry_conflict_rejected": (
+        "theorem Budget.retry_conflict_rejected (seen : List (String × Action × Bool)) (opId : String) "
+        "(s : State) (prevAct act : Action) (prevOk : Bool) "
+        "(hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, prevAct, prevOk)) "
+        "(hne : prevAct ≠ act) : "
+        'stepWithRetry seen opId s act = (s, false, some "Idempotency conflict", seen)'
     ),
     "Budget.fold_preserves": (
         "theorem Budget.fold_preserves (acts : List Action) (s : State) (h : ValidState s) : "

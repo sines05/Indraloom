@@ -220,13 +220,15 @@ def shrink_sequence_case(
             else:
                 low = mid + 1
 
-    # Reproducibility check on final shrunk counterexample
+    # Reproducibility check on final shrunk counterexample (must match failure AND divergence class)
     replay_res = evaluator(best_case)
-    if replay_res.get("status") != "fail":
+    if replay_res.get("status") != "fail" or _divergence_class(replay_res) != target_class:
         return {
             "status": "inconclusive",
             "reproducible": False,
-            "reason": "non_reproducible_counterexample",
+            "reason": "non_reproducible_counterexample"
+            if replay_res.get("status") != "fail"
+            else "divergence_class_mismatch",
             "original": case,
             "minimized": best_case,
             "divergence_class": list(target_class),

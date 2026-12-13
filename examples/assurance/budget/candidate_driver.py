@@ -31,8 +31,11 @@ def main() -> int:
     for act in req["actions"]:
         err = None
         accepted = False
+        step_act = dict(act)
+        if step_act.get("operation_id"):
+            step_act["id"] = step_act["operation_id"]
         try:
-            state, accepted = step_fn(state, act)
+            state, accepted = step_fn(state, step_act)
         except ValueError as exc:
             err = str(exc)
         observations.append(

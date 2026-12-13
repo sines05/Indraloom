@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 import random
@@ -11,6 +12,7 @@ from typing import Any
 from .trace import VirtualClock
 
 _VALID_MODES = frozenset({"parallel_independent", "true_interleaving"})
+_CRASHED_GENERATORS: deque[Any] = deque(maxlen=256)
 
 
 class VirtualNetwork:
@@ -30,6 +32,7 @@ class VirtualNetwork:
         self.next_fault = fault
 
     def send_submit(self, job_id: str, actor: str, payload: str = "work") -> str:
+        self.submit_attempts += 1
         t = self.clock.advance_ns(1_000_000)
         self.events.append({"t_ns": t, "actor": actor, "job_id": job_id, "kind": "request_sent"})
         fault = self.next_fault
@@ -39,7 +42,6 @@ class VirtualNetwork:
             self.events.append({"t_ns": t, "actor": actor, "job_id": job_id, "kind": "timeout_before_ack"})
             raise TimeoutError(f"Timed out before remote accepted {job_id}")
 
-        self.submit_attempts += 1
         receipt = f"rcpt-{job_id}"
         self.remote_accepted[job_id] = receipt
         self.events.append(
@@ -134,9 +136,14 @@ def run_schedule_campaign(
 
         if isinstance(outcome, dict):
             history.append({"step": step_idx, "actor": actor_name, "fault": fault, **outcome})
-        if fault == "crash":
+        if fault in ("crash", "cancel"):
             finished.add(actor_name)
-            gen.close()
+            gen_obj = generators.pop(actor_name, None)
+            if fault == "cancel" and gen_obj is not None:
+                gen_obj.close()
+            elif gen_obj is not None:
+                # Simulated SIGKILL/crash must never execute cooperative `try/finally` blocks.
+                _CRASHED_GENERATORS.append(gen_obj)
 
     return {
         "status": "pass",
@@ -179,7 +186,14 @@ def replay_schedule(
 
 
 def run_commit_interruption_campaign(db_path: Path, job_id: str) -> dict:
-    """Exercise interrupted SQLite transaction rollback, proving uncommitted writes leave zero residue."""
+    """Exercise interrupted SQLite transaction rollback on an isolated new DB without touching user data."""
+    if db_path.exists() and db_path.stat().st_size > 0:
+        return {
+            "status": "inconclusive",
+            "reason": "existing_db_prohibited",
+            "interrupted": False,
+            "summary": "Refused to run commit interruption campaign against non-empty existing DB.",
+        }
     conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
@@ -188,9 +202,10 @@ def run_commit_interruption_campaign(db_path: Path, job_id: str) -> dict:
             "id TEXT PRIMARY KEY, status TEXT NOT NULL, owner TEXT, receipt TEXT, result TEXT)"
         )
         conn.execute(
-            "INSERT OR REPLACE INTO jobs (id, status, owner, receipt, result) VALUES (?, 'pending', 'w1', 'rcpt-1', NULL)",
+            "INSERT INTO jobs (id, status, owner, receipt, result) VALUES (?, 'pending', 'w1', 'rcpt-1', NULL)",
             (job_id,),
         )
+        before_rows = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY id").fetchall()]
         interrupted = False
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -202,12 +217,22 @@ def run_commit_interruption_campaign(db_path: Path, job_id: str) -> dict:
         except RuntimeError:
             interrupted = True
             conn.execute("ROLLBACK")
-        row = dict(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
-        clean = row["status"] == "pending" and row["result"] is None
-        return {
-            "status": "pass" if (interrupted and clean) else "fail",
-            "interrupted": interrupted,
-            "job_after": row,
-        }
     finally:
         conn.close()
+
+    verify_conn = sqlite3.connect(db_path, timeout=5.0)
+    verify_conn.row_factory = sqlite3.Row
+    try:
+        after_rows = [dict(r) for r in verify_conn.execute("SELECT * FROM jobs ORDER BY id").fetchall()]
+    finally:
+        verify_conn.close()
+    row = next((r for r in after_rows if r["id"] == job_id), None)
+    clean = (
+        row is not None and after_rows == before_rows and row["status"] == "pending" and row["result"] is None
+    )
+    return {
+        "status": "pass" if (interrupted and clean) else "fail",
+        "interrupted": interrupted,
+        "snapshot_preserved": after_rows == before_rows,
+        "job_after": row,
+    }

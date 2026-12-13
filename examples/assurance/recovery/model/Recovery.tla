@@ -15,10 +15,11 @@ VARIABLES
     alive,               \* [Workers -> BOOLEAN]
     dbWritable,          \* BOOLEAN
     workerBelievesOwner, \* [Workers -> [Jobs -> BOOLEAN]]: independent local belief!
-    manualAuthorized     \* BOOLEAN: human operator recovery permission
+    manualAuthorized,    \* BOOLEAN: human operator recovery permission
+    everHadReceipt       \* [Jobs -> BOOLEAN]: history witness preventing silent receipt loss
 
 vars == <<owner, phase, receipt, committed, remoteAccepted, submitCount,
-          reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
+          reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized, everHadReceipt>>
 
 TypeOK ==
     /\ owner \in [Jobs -> Workers \cup {"NONE"}]
@@ -32,6 +33,7 @@ TypeOK ==
     /\ dbWritable \in BOOLEAN
     /\ workerBelievesOwner \in [Workers -> [Jobs -> BOOLEAN]]
     /\ manualAuthorized \in BOOLEAN
+    /\ everHadReceipt \in [Jobs -> BOOLEAN]
 
 NoReconcileSubmit ==
     reconcileSubmits = 0
@@ -42,7 +44,8 @@ ExclusiveBeliefOwnership ==
 
 ReceiptNotLostOnTimeout ==
     \A j \in Jobs :
-        receipt[j] = TRUE => (phase[j] \in {"submitted", "completed", "manual"})
+        everHadReceipt[j] = TRUE =>
+            (receipt[j] = TRUE /\ phase[j] \in {"submitted", "completed", "manual"})
 
 Init ==
     /\ owner = [j \in Jobs |-> "NONE"]
@@ -56,6 +59,7 @@ Init ==
     /\ dbWritable = TRUE
     /\ workerBelievesOwner = [w \in Workers |-> [j \in Jobs |-> FALSE]]
     /\ manualAuthorized = FALSE
+    /\ everHadReceipt = [j \in Jobs |-> FALSE]
 
 Claim(w, j) ==
     /\ alive[w]
@@ -65,7 +69,7 @@ Claim(w, j) ==
     /\ owner' = [owner EXCEPT ![j] = w]
     /\ workerBelievesOwner' = [workerBelievesOwner EXCEPT ![w][j] = TRUE]
     /\ UNCHANGED <<phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, manualAuthorized, everHadReceipt>>
 
 SubmitInitial(w, j) ==
     /\ alive[w]
@@ -77,7 +81,7 @@ SubmitInitial(w, j) ==
     /\ remoteAccepted' = [remoteAccepted EXCEPT ![j] = TRUE]
     /\ phase' = [phase EXCEPT ![j] = "submitted"]
     /\ UNCHANGED <<owner, receipt, committed, reconcileSubmits,
-                   alive, dbWritable, workerBelievesOwner, manualAuthorized>>
+                   alive, dbWritable, workerBelievesOwner, manualAuthorized, everHadReceipt>>
 
 AckSubmit(w, j) ==
     /\ alive[w]
@@ -87,6 +91,7 @@ AckSubmit(w, j) ==
     /\ remoteAccepted[j]
     /\ ~receipt[j]
     /\ receipt' = [receipt EXCEPT ![j] = TRUE]
+    /\ everHadReceipt' = [everHadReceipt EXCEPT ![j] = TRUE]
     /\ UNCHANGED <<owner, phase, committed, remoteAccepted, submitCount,
                    reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
 
@@ -100,7 +105,7 @@ LoseResponse(w, j) ==
     /\ owner' = [owner EXCEPT ![j] = "NONE"]
     /\ workerBelievesOwner' = [workerBelievesOwner EXCEPT ![w][j] = FALSE]
     /\ UNCHANGED <<phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, manualAuthorized, everHadReceipt>>
 
 PersistReceipt(w, j) ==
     /\ alive[w]
@@ -110,7 +115,7 @@ PersistReceipt(w, j) ==
     /\ owner' = [owner EXCEPT ![j] = "NONE"]
     /\ workerBelievesOwner' = [workerBelievesOwner EXCEPT ![w][j] = FALSE]
     /\ UNCHANGED <<phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, manualAuthorized, everHadReceipt>>
 
 ReconcilePollComplete(w, j) ==
     /\ alive[w]
@@ -121,7 +126,7 @@ ReconcilePollComplete(w, j) ==
     /\ committed' = [committed EXCEPT ![j] = TRUE]
     /\ phase' = [phase EXCEPT ![j] = "completed"]
     /\ UNCHANGED <<owner, receipt, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized, everHadReceipt>>
 
 ReconcileTimeoutRelease(w, j) ==
     /\ alive[w]
@@ -131,20 +136,20 @@ ReconcileTimeoutRelease(w, j) ==
     /\ owner' = [owner EXCEPT ![j] = "NONE"]
     /\ workerBelievesOwner' = [workerBelievesOwner EXCEPT ![w][j] = FALSE]
     /\ UNCHANGED <<phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, manualAuthorized, everHadReceipt>>
 
 Crash(w) ==
     /\ alive[w]
     /\ alive' = [alive EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<owner, phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, dbWritable, workerBelievesOwner, manualAuthorized>>
+                   reconcileSubmits, dbWritable, workerBelievesOwner, manualAuthorized, everHadReceipt>>
 
 Restart(w) ==
     /\ ~alive[w]
     /\ alive' = [alive EXCEPT ![w] = TRUE]
     /\ workerBelievesOwner' = [workerBelievesOwner EXCEPT ![w] = [j \in Jobs |-> FALSE]]
     /\ UNCHANGED <<owner, phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, dbWritable, manualAuthorized>>
+                   reconcileSubmits, dbWritable, manualAuthorized, everHadReceipt>>
 
 ConfirmOwnerDead(w, j) ==
     /\ dbWritable
@@ -152,7 +157,7 @@ ConfirmOwnerDead(w, j) ==
     /\ ~alive[w]
     /\ owner' = [owner EXCEPT ![j] = "NONE"]
     /\ UNCHANGED <<phase, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
+                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized, everHadReceipt>>
 
 ManualRecover(j) ==
     /\ dbWritable
@@ -162,7 +167,7 @@ ManualRecover(j) ==
     /\ manualAuthorized' = TRUE
     /\ phase' = [phase EXCEPT ![j] = "manual"]
     /\ UNCHANGED <<owner, receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, workerBelievesOwner>>
+                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, everHadReceipt>>
 
 Done ==
     /\ \A j \in Jobs : committed[j] \/ phase[j] = "manual"

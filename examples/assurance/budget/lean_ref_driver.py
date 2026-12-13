@@ -10,9 +10,11 @@ import sys
 
 
 def main() -> int:
-    bin_path = os.environ.get("INDRALOOM_BUDGET_REF_BIN", "").strip()
+    bin_path = (
+        os.environ.get("INDRALOOM_PINNED_REF_BIN") or os.environ.get("INDRALOOM_BUDGET_REF_BIN") or ""
+    ).strip()
     if not bin_path or not Path(bin_path).is_file():
-        sys.stderr.write("INDRALOOM_BUDGET_REF_BIN is missing or not executable\n")
+        sys.stderr.write("INDRALOOM_PINNED_REF_BIN / INDRALOOM_BUDGET_REF_BIN is missing or not executable\n")
         return 2
 
     req = json.loads(sys.stdin.read())
@@ -20,7 +22,8 @@ def main() -> int:
     lines = [f"{int(init['limit'])} {int(init.get('used', 0))} {int(init.get('reserved', 0))}"]
     for act in req["actions"]:
         amt = act.get("amount")
-        lines.append(f"{act.get('op')} {act['id']} {amt}")
+        op_id = act.get("operation_id") or act["id"]
+        lines.append(f"{act.get('op')} {act['id']} {op_id} {amt}")
     payload = "\n".join(lines) + "\n"
 
     proc = subprocess.run([bin_path], input=payload, capture_output=True, text=True, timeout=15)

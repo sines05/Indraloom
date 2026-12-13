@@ -207,17 +207,37 @@ def load(root: Path) -> dict:
             raise ValueError(f"[assurance].mode must be 'observe' or 'enforce', got {mode!r}")
 
         from .assurance.obligations import load_assurance_manifest
+        from .assurance.records import normalize_rel_path
 
         manifest_data = load_assurance_manifest(root, manifest_rel)
         for ob in manifest_data["obligations"]:
             missing_only = (set(ob["checks"]) | set(ob["negative_controls"])) - checks.keys()
             if missing_only:
                 raise ValueError(f"{ob['id']}: missing configured checks {sorted(missing_only)}")
+        approvals_rel = ass_raw.get("approvals_dir")
+        approvals_dir_norm = None
+        approvals_dir_exists = False
+        if approvals_rel is not None:
+            if not isinstance(approvals_rel, str) or not approvals_rel.strip():
+                raise ValueError("[assurance].approvals_dir must be a nonblank relative path")
+            approvals_dir_norm = normalize_rel_path(approvals_rel)
+            cand_dir = root.resolve() / approvals_dir_norm
+            if cand_dir.is_symlink():
+                raise ValueError(f"Symlink prohibited in [assurance].approvals_dir: {approvals_dir_norm}")
+            if cand_dir.exists():
+                resolved_app = cand_dir.resolve()
+                if not resolved_app.is_relative_to(root.resolve()):
+                    raise ValueError(f"Escaping [assurance].approvals_dir: {approvals_dir_norm}")
+                approvals_dir_exists = resolved_app.is_dir()
         groups["assurance"] = {
             "mode": mode,
+            "root": str(root.resolve()),
             "manifest": manifest_data["manifest_path"],
             "manifest_digest": manifest_data["manifest_digest"],
+            "requirements": manifest_data["requirements"],
+            "invariants": manifest_data["invariants"],
             "obligations": manifest_data["obligations"],
-            "approvals_dir": ass_raw.get("approvals_dir"),
+            "approvals_dir": approvals_dir_norm,
+            "approvals_dir_exists": approvals_dir_exists,
         }
     return groups

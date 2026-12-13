@@ -243,10 +243,11 @@ def check_refinement(
                 if isinstance(item, dict) and "state" in item and "effects" in item:
                     cand_state = item["state"]
                     cand_effects = item["effects"]
-                    if cand_effects != expected_effects:
-                        continue
                 else:
                     cand_state = item
+                    cand_effects = []
+                if cand_effects != expected_effects:
+                    continue
                 if observe(cand_state) == obs:
                     k = _state_key(cand_state)
                     if k not in seen_next:

@@ -32,11 +32,18 @@ def stepLines (s : State) (seen : List (String × Action × Bool)) : List String
       stepLines s seen rest
     else
       match line.splitOn " " with
+      | [op, stepId, opId, amtStr] =>
+        match amtStr.toNat?, parseAction? op (amtStr.toNat?.getD 0) with
+        | some _, some act =>
+          let (s', accepted, err, seen') := stepWithRetry seen opId s act
+          renderObs stepId accepted err s' :: stepLines s' seen' rest
+        | _, _ =>
+          renderObs stepId false (some "UNSUPPORTED_OR_INVALID_ACTION") s :: stepLines s seen rest
       | [op, id, amtStr] =>
         match amtStr.toNat?, parseAction? op (amtStr.toNat?.getD 0) with
         | some _, some act =>
-          let (s', accepted, seen') := stepWithRetry seen id s act
-          renderObs id accepted none s' :: stepLines s' seen' rest
+          let (s', accepted, err, seen') := stepWithRetry seen id s act
+          renderObs id accepted err s' :: stepLines s' seen' rest
         | _, _ =>
           renderObs id false (some "UNSUPPORTED_OR_INVALID_ACTION") s :: stepLines s seen rest
       | _ =>

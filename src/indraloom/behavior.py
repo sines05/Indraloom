@@ -124,9 +124,20 @@ def _judge_metamorphic(case, runs):
     if rel == "durable_no_extra_post":
         if not isinstance(left_json, dict) or not isinstance(right_json, dict):
             return "fail", "expected JSON dicts for durable_no_extra_post"
-        if left_json.get("durable") != right_json.get("durable"):
+        for side_name, payload in (("left", left_json), ("right", right_json)):
+            if "durable" not in payload or "submit_delta" not in payload:
+                return (
+                    "inconclusive",
+                    f"missing_observation_fields: {side_name} missing 'durable' or 'submit_delta'",
+                )
+            if type(payload["submit_delta"]) is not int:
+                return (
+                    "inconclusive",
+                    f"invalid submit_delta type on {side_name}: {type(payload['submit_delta']).__name__}",
+                )
+        if left_json["durable"] != right_json["durable"]:
             return "fail", "durable observation changed on repeated recovery"
-        if int(left_json.get("submit_delta", 0)) != 0 or int(right_json.get("submit_delta", 0)) != 0:
+        if left_json["submit_delta"] != 0 or right_json["submit_delta"] != 0:
             return "fail", "extra POST submit recorded during reconcile"
         return "pass", "durable observation preserved with zero extra submits"
     return "inconclusive", f"unsupported relation: {rel}"

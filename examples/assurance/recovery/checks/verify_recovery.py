@@ -53,6 +53,7 @@ def run_r1() -> dict:
 def run_r2() -> dict:
     FakeRemote, RecoveryStore, reconcile, submit_initial, _, _ = _mods()
     with TemporaryDirectory() as tmp:
+        # Path 1: Remote accepted, ACK lost (no DB receipt) -> reconcile must NOT re-POST
         db = Path(tmp) / "recovery.db"
         store = RecoveryStore(db)
         store.create_job("j2", status="pending")
@@ -65,18 +66,38 @@ def run_r2() -> dict:
         reconcile_store = RecoveryStore(db)
         outcome = reconcile(reconcile_store, remote, "j2", "worker-reconcile")
         delta = remote.submit_attempts - before_submits
+
+        # Path 2: DB already has receipt -> reconcile MUST poll and NEVER submit
+        store.create_job("j2-rcpt", status="pending", receipt="rcpt-j2-rcpt")
+        remote.remote_accepted["j2-rcpt"] = {
+            "receipt": "rcpt-j2-rcpt",
+            "payload": "payload-rcpt",
+            "result": "done:j2-rcpt",
+        }
+        before_submits_rcpt = remote.submit_attempts
+        before_polls_rcpt = remote.poll_calls
+        outcome_rcpt = reconcile(RecoveryStore(db), remote, "j2-rcpt", "worker-reconcile-2")
+        delta_rcpt = remote.submit_attempts - before_submits_rcpt
+        polls_rcpt = remote.poll_calls - before_polls_rcpt
+
         ok = (
             "j2" in remote.remote_accepted
             and before_submits == 1
             and outcome == "unresolved_missing_receipt"
             and delta == 0
+            and outcome_rcpt == "completed"
+            and delta_rcpt == 0
+            and polls_rcpt == 1
         )
         return {
             "status": "pass" if ok else "fail",
-            "count": 1 if ok else 0,
-            "summary": f"R2 reconcile observed delta_submit_attempts={delta} after lost ACK"
+            "count": 2 if ok else 0,
+            "summary": (
+                f"R2 reconcile observed delta_submit_attempts={delta} (no receipt) and "
+                f"delta={delta_rcpt}, polls={polls_rcpt} (with receipt)"
+            )
             if ok
-            else f"R2 failed: delta={delta}",
+            else f"R2 failed: delta={delta}, delta_rcpt={delta_rcpt}, polls_rcpt={polls_rcpt}",
             "details": {
                 "witnesses": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active"]
                 if ok
@@ -123,7 +144,7 @@ def run_neg_r2() -> dict:
         caught = delta > 0
         return {
             "status": "pass" if caught else "fail",
-            "count": 1,
+            "count": 1 if caught else 0,
             "summary": f"Negative control caught extra reconcile submit (delta={delta})"
             if caught
             else "Mutant escaped!",

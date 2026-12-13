@@ -38,13 +38,17 @@ def step (s : State) (act : Action) : State × Bool :=
     else
       (s, false)
 
-def stepWithRetry (seen : List (String × Action × Bool)) (id : String) (s : State) (act : Action) :
-    (State × Bool × List (String × Action × Bool)) :=
-  match seen.find? (fun entry => entry.1 == id) with
-  | some (_, _, prevAccepted) => (s, prevAccepted, seen)
+def stepWithRetry (seen : List (String × Action × Bool)) (opId : String) (s : State) (act : Action) :
+    (State × Bool × Option String × List (String × Action × Bool)) :=
+  match seen.find? (fun entry => entry.1 == opId) with
+  | some (_, prevAct, prevAccepted) =>
+    if prevAct == act then
+      (s, prevAccepted, none, seen)
+    else
+      (s, false, some "Idempotency conflict", seen)
   | none =>
     let (s', accepted) := step s act
-    (s', accepted, (id, act, accepted) :: seen)
+    (s', accepted, none, (opId, act, accepted) :: seen)
 
 def runActions (s : State) (acts : List Action) : State :=
   acts.foldl (fun cur a => (step cur a).1) s
@@ -75,13 +79,28 @@ theorem step_preserves (s : State) (act : Action) (h : ValidState s) :
   | commit a => exact commit_preserves s a h
   | release a => exact release_preserves s a h
 
-theorem retry_idempotent (seen : List (String × Action × Bool)) (id : String)
+theorem retry_valid_preserves (seen : List (String × Action × Bool)) (opId : String)
     (s : State) (act : Action) (h : ValidState s) :
-    ValidState (stepWithRetry seen id s act).1 := by
+    ValidState (stepWithRetry seen opId s act).1 := by
   simp only [stepWithRetry]
-  cases seen.find? (fun entry => entry.1 == id) with
-  | some entry => exact h
+  cases seen.find? (fun entry => entry.1 == opId) with
+  | some entry =>
+    by_cases hact : entry.2.1 == act <;> simp [hact, h]
   | none => exact step_preserves s act h
+
+theorem retry_idempotent (seen : List (String × Action × Bool)) (opId : String)
+    (s : State) (act : Action) (prevOk : Bool)
+    (hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, act, prevOk)) :
+    stepWithRetry seen opId s act = (s, prevOk, none, seen) := by
+  simp [stepWithRetry, hseen]
+
+theorem retry_conflict_rejected (seen : List (String × Action × Bool)) (opId : String)
+    (s : State) (prevAct act : Action) (prevOk : Bool)
+    (hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, prevAct, prevOk))
+    (hne : prevAct ≠ act) :
+    stepWithRetry seen opId s act = (s, false, some "Idempotency conflict", seen) := by
+  have hbeq : (prevAct == act) = false := beq_false_of_ne hne
+  simp [stepWithRetry, hseen, hbeq]
 
 theorem fold_preserves (acts : List Action) (s : State) (h : ValidState s) :
     ValidState (runActions s acts) := by

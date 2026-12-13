@@ -144,12 +144,12 @@ class ScheduleCampaignTests(unittest.TestCase):
         self.assertEqual(ref["status"], "pass", ref)
         self.assertFalse(ref["liveness_proved"])
 
-        # Distinguish timeout_before_ack: zero remote acceptances!
+        # Distinguish timeout_before_ack: submit attempt IS counted, zero remote acceptances!
         net_pre = VirtualNetwork(VirtualClock())
         net_pre.inject_fault("timeout_before_ack")
         with self.assertRaises(TimeoutError):
             net_pre.send_submit("J-pre", "A")
-        self.assertEqual(net_pre.submit_attempts, 0)
+        self.assertEqual(net_pre.submit_attempts, 1)
         self.assertEqual(net_pre.remote_accepted, {})
 
         # Exceeding max_steps returns inconclusive without promising liveness.

@@ -126,7 +126,8 @@ def submit_initial(
         return None
     try:
         receipt = remote.submit(job_id, payload)
-        store.save_receipt(job_id, worker_id, lease, receipt)
+        if not store.save_receipt(job_id, worker_id, lease, receipt):
+            raise RuntimeError(f"Failed to persist receipt for {job_id}")
     finally:
         store.release_execution(job_id, worker_id, lease)
     return lease
@@ -144,12 +145,17 @@ def reconcile(store: RecoveryStore, remote: FakeRemote, job_id: str, worker_id: 
             return "unresolved_missing_receipt"
         polled = remote.poll(job["receipt"])
         if polled and polled["status"] == "COMPLETE":
-            store.complete_job(job_id, worker_id, lease, polled["result"])
+            polled_job_id = polled.get("job_id")
+            if polled_job_id != job_id:
+                return "blocked"
+            if not store.complete_job(job_id, worker_id, lease, polled["result"]):
+                return "blocked"
             released = True
             return "completed"
         return "pending"
     except PollTimeoutError:
-        store.release_execution(job_id, worker_id, lease)
+        if not store.release_execution(job_id, worker_id, lease):
+            return "blocked"
         released = True
         return "timeout_released"
     finally:

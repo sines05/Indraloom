@@ -87,7 +87,7 @@ def project_observation(
     """Validate and project one step observation, distinguishing missing fields from explicit null."""
     if not isinstance(obs, dict):
         raise ValueError("Observation entry must be an object")
-    for field in ("accepted", "state"):
+    for field in ("accepted", "error", "state", "effects"):
         if field not in obs:
             raise ProjectionError(f"Missing required observation field: {field!r}")
     if type(obs["accepted"]) is not bool:
@@ -108,17 +108,20 @@ def project_observation(
     else:
         proj_state = dict(state)
 
-    effects = obs.get("effects", [])
+    effects = obs["effects"]
     if not isinstance(effects, list):
-        raise ValueError("Observation 'effects' must be a list when provided")
+        raise ValueError("Observation 'effects' must be a list")
 
     projected = {
         "id": obs.get("id"),
         "accepted": obs["accepted"],
-        "error": _normalize_error(obs.get("error"), error_taxonomy),
+        "error": _normalize_error(obs["error"], error_taxonomy),
         "state": proj_state,
         "effects": list(effects),
     }
+    for req in required_obs_fields or []:
+        if req not in projected:
+            projected[req] = obs[req]
     if callable(normalizer):
         projected = normalizer(projected)
     elif normalizer == "strip_volatile_ts":
@@ -185,6 +188,10 @@ def _validate_request_case(case: dict, default_seed: int = 0) -> dict:
         if aid in seen_ids:
             raise ValueError(f"Duplicate action id: {aid!r}")
         seen_ids.add(aid)
+        if "operation_id" in act and act["operation_id"] is not None:
+            op_id = act["operation_id"]
+            if not isinstance(op_id, str) or not op_id.strip():
+                raise ValueError(f"actions[{idx}].operation_id must be a nonblank string")
         clean_actions.append(dict(act))
     seed = case.get("seed", default_seed)
     if type(seed) is not int:
@@ -240,6 +247,8 @@ def run_alignment_case(
     effect_mode: str = "ordered",
     seed: int = 0,
     timeout: float = 30.0,
+    allow_init_only: bool = False,
+    reference_env: dict[str, str] | None = None,
 ) -> dict:
     """Execute one request across independent reference and candidate processes and compare prefixes."""
     try:
@@ -251,6 +260,13 @@ def run_alignment_case(
             "summary": str(exc),
             "first_divergence": None,
         }
+    if not allow_init_only and not req["actions"]:
+        return {
+            "status": "inconclusive",
+            "reason": "empty_actions_not_allowed",
+            "summary": "Alignment case must contain at least one action unless allow_init_only=True",
+            "first_divergence": None,
+        }
 
     stdin_payload = _canonical_json(req) + "\n"
     ref_dir = out / "ref"
@@ -258,7 +274,7 @@ def run_alignment_case(
     ref_dir.mkdir(parents=True, exist_ok=True)
     cand_dir.mkdir(parents=True, exist_ok=True)
 
-    ref_proc = execute(reference_argv, root, ref_dir, timeout=timeout, stdin=stdin_payload)
+    ref_proc = execute(reference_argv, root, ref_dir, timeout=timeout, env=reference_env, stdin=stdin_payload)
     cand_proc = execute(candidate_argv, root, cand_dir, timeout=timeout, stdin=stdin_payload)
 
     ref_data, ref_err = _parse_side_response(ref_proc, req["case_id"])
@@ -438,7 +454,11 @@ def run_alignment_case(
                 },
             }
 
-        for field in ("accepted", "error", "state"):
+        compare_fields = ["accepted", "error", "state"]
+        for req_f in req_obs_fields or []:
+            if req_f not in compare_fields and req_f not in ("id", "effects"):
+                compare_fields.append(req_f)
+        for field in compare_fields:
             ok_f, path_f, exp_f, act_f = _strict_equal(
                 r_proj[field], c_proj[field], f"observations[{idx}].{field}"
             )
@@ -536,6 +556,8 @@ def run_alignment(
     seed: int = 0,
     precondition_fn: Callable[[dict], bool] | None = None,
     timeout: float = 30.0,
+    allow_init_only: bool = False,
+    reference_env: dict[str, str] | None = None,
 ) -> dict:
     """Run two-process alignment over a list of cases with strict protocol accounting."""
     root = root.resolve()
@@ -567,6 +589,8 @@ def run_alignment(
             effect_mode=effect_mode,
             seed=seed,
             timeout=timeout,
+            allow_init_only=allow_init_only,
+            reference_env=reference_env,
         )
         rows.append({"index": idx, "case_id": case.get("case_id"), **res})
         if res["status"] == "pass":
@@ -669,8 +693,11 @@ def run_proof_pinned_alignment(
     effect_mode: str = "ordered",
     seed: int = 0,
     timeout: float = 30.0,
+    reference_adapter_rel: str | None = None,
+    expected_adapter_sha256: str | None = None,
+    require_certified_receipt: bool = False,
 ) -> dict:
-    """Enforce Lean proof receipt, toolchain, closure, binary, and oracle pins before running alignment."""
+    """Enforce Lean proof receipt, toolchain, closure, binary/adapter binding, and oracle pins."""
     from ..formal import hash_file_closure
 
     root = root.resolve()
@@ -692,6 +719,12 @@ def run_proof_pinned_alignment(
             "inconclusive",
             "missing_or_invalid_proof_receipt",
             "Mandatory proof-pinned alignment requires a passing Lean proof receipt",
+        )
+    if require_certified_receipt and not proof_receipt.get("certified_execution", False):
+        return blocked(
+            "inconclusive",
+            "uncertified_proof_receipt",
+            "Mandatory live alignment requires a proof receipt from certified Lean execution",
         )
     if proof_receipt.get("toolchain") != expected_toolchain.strip():
         return blocked(
@@ -727,6 +760,60 @@ def run_proof_pinned_alignment(
             "Reference executable hash does not match pinned build artifact",
         )
 
+    def _resolve_argv_target(arg: str) -> Path:
+        p = Path(arg)
+        return (p if p.is_absolute() else (root / p)).resolve()
+
+    ref_env: dict[str, str] | None = None
+    if reference_adapter_rel is not None:
+        adapter_path = (root / reference_adapter_rel).resolve()
+        if not adapter_path.is_relative_to(root) or adapter_path.is_symlink() or not adapter_path.is_file():
+            return blocked(
+                "inconclusive",
+                "missing_reference_adapter",
+                f"Missing or unsafe reference adapter: {reference_adapter_rel!r}",
+            )
+        actual_adapter_sha = hashlib.sha256(adapter_path.read_bytes()).hexdigest()
+        if not expected_adapter_sha256 or actual_adapter_sha != expected_adapter_sha256:
+            return blocked(
+                "inconclusive",
+                "reference_adapter_hash_mismatch",
+                "Reference adapter hash does not match pinned digest",
+            )
+        argv_ok = (
+            isinstance(reference_argv, list)
+            and len(reference_argv) >= 2
+            and _resolve_argv_target(reference_argv[1]) == adapter_path
+        )
+        if not argv_ok:
+            return blocked(
+                "inconclusive",
+                "unpinned_reference_argv",
+                "Executed reference_argv does not match pinned reference_adapter_rel",
+            )
+        ref_env = {
+            "INDRALOOM_BUDGET_REF_BIN": str(bin_path),
+            "INDRALOOM_PINNED_REF_BIN": str(bin_path),
+        }
+    else:
+        direct_exec = (
+            isinstance(reference_argv, list)
+            and len(reference_argv) >= 1
+            and _resolve_argv_target(reference_argv[0]) == bin_path
+        )
+        python_script_exec = (
+            isinstance(reference_argv, list)
+            and len(reference_argv) >= 2
+            and Path(reference_argv[0]).name.startswith("python")
+            and _resolve_argv_target(reference_argv[1]) == bin_path
+        )
+        if not (direct_exec or python_script_exec):
+            return blocked(
+                "inconclusive",
+                "unpinned_reference_argv",
+                "Executed reference_argv must execute the pinned reference_binary_rel directly or use a pinned reference_adapter_rel",
+            )
+
     actual_oracle = oracle_digest_fn()
     if actual_oracle != expected_oracle_digest:
         return blocked(
@@ -747,6 +834,7 @@ def run_proof_pinned_alignment(
         effect_mode=effect_mode,
         seed=seed,
         timeout=timeout,
+        reference_env=ref_env,
     )
     return {
         **res,

@@ -574,6 +574,32 @@ def evaluate_spec_quality(
             "details": {"queries": queries},
         }
 
+    # Query 1b: SAT(Domain & Preconditions & Assumptions & Target) -> invariant itself must be satisfiable!
+    q_sat = run_query(
+        "target_sat",
+        [*base_lines, *pre_lines, *assump_lines, f"(assert {target_smt})"],
+    )
+    if q_sat == "inconclusive":
+        return {
+            "status": "inconclusive",
+            "finding": "solver_inconclusive",
+            "summary": f"Invariant satisfiability query inconclusive in {fragment}",
+            "proved": False,
+            "fragment": fragment,
+            "count": len(queries),
+            "details": {"queries": queries},
+        }
+    if q_sat == "unsat":
+        return {
+            "status": "fail",
+            "finding": "unsatisfiable_invariant",
+            "summary": "Target invariant is unsatisfiable under preconditions and assumptions",
+            "proved": False,
+            "fragment": fragment,
+            "count": len(queries),
+            "details": {"queries": queries},
+        }
+
     # Query 2: SAT(Domain & Preconditions & Assumptions & ~Target) -> not implied by assumptions alone
     q2 = run_query(
         "target_non_tautology",
@@ -692,8 +718,11 @@ def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None)
     text = text.replace("(.reserve ", "(reserve ")
     text = text.replace("(.commit ", "(commit ")
     text = text.replace("(.release ", "(release ")
-    text = re.sub(r"\)\.1\b", ").fst", text)
-    # Collapse source `(binders...) (h : Prop) : Conclusion` and `#print : ∀ (binders...), Prop → Conclusion`
+    text = text.replace("Option.none", "none")
+    text = text.replace("Option.some", "some")
+    text = text.replace(".fst", ".1")
+    text = re.sub(r"\bseen\.find\?\s*\(([^()]+(?:\([^()]*\)[^()]*)*)\)", r"List.find? (\1) seen", text)
+    # Strip hypothesis proof binders like `(h : ...)` or `(hseen : ...)` or `(hne : ...)` uniformly
     m = re.match(rf"^theorem {re.escape(short_name)}\s*(.*)$", text)
     if not m:
         return text
@@ -702,8 +731,6 @@ def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None)
         rest = rest[4:].strip()
     elif rest.startswith(":"):
         rest = rest[1:].strip()
-    # Replace final binder ` : ` (outside parentheses) or `, ` before conclusion with ` → `
-    # Normalize `(h : T) : Body` -> `(h : T) → Body` and `∀` binder/arrow punctuation uniformly
     depth = 0
     out_chars: list[str] = []
     i = 0
@@ -719,9 +746,8 @@ def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None)
             out_chars.append(ch)
         i += 1
     normalized = " ".join("".join(out_chars).split())
-    # Strip trailing proof hypothesis binder name `(h : ValidState s)` -> `ValidState s`
-    normalized = re.sub(r"\((h\w*) : ([^()]+)\)", r"\2", normalized)
-    return f"theorem {short_name} {normalized}"
+    normalized = re.sub(r"\((h[a-zA-Z0-9_]*) : ([^()]+(?:\([^()]*\)[^()]*)*)\)", r"\2", normalized)
+    return f"theorem {short_name} {' '.join(normalized.split())}"
 
 
 def verify_lean_proof_receipt(
@@ -735,6 +761,8 @@ def verify_lean_proof_receipt(
     transcript: str,
     allowed_axioms: set[str] | None = None,
     diagnostics: str = "",
+    transcript_closure_sha256: str | None = None,
+    _live_execution: bool = False,
 ) -> dict:
     """Verify Lean proof receipt against source closure, approved signatures, and allowed axioms."""
     root = root.resolve()
@@ -746,6 +774,15 @@ def verify_lean_proof_receipt(
         closure = hash_file_closure(root, [toolchain_file, *module_files])
     except (OSError, ValueError) as exc:
         return {"status": "inconclusive", "reason": str(exc), "model_only": True}
+
+    if transcript_closure_sha256 is not None and transcript_closure_sha256 != closure["closure_sha256"]:
+        return {
+            "status": "fail",
+            "reason": "stale_transcript_for_source",
+            "expected_closure_sha256": closure["closure_sha256"],
+            "transcript_closure_sha256": transcript_closure_sha256,
+            "model_only": True,
+        }
 
     actual_tc = (root / toolchain_file).read_text(encoding="utf-8").strip()
     if actual_tc != expected_toolchain.strip():
@@ -862,6 +899,9 @@ def verify_lean_proof_receipt(
         "files": closure["files"],
         "theorems_verified": verified,
         "diagnostics": diagnostics,
+        "certified_execution": bool(_live_execution),
+        "receipt_kind": "live_lean_execution" if _live_execution else "offline_parsed_transcript",
+        "transcript_closure_sha256": closure["closure_sha256"] if _live_execution else None,
         "model_only": True,
         "implementation_proved": False,
     }
@@ -896,6 +936,7 @@ def build_lean_proof_receipt(
             "model_only": True,
         }
     root = root.resolve()
+    pre_closure = hash_file_closure(root, [toolchain_file, *module_files])
     source = (root / primary_module).read_text(encoding="utf-8")
     queries = "\n".join(f"#print {thm}\n#print axioms {thm}" for thm in expected_theorems)
     stdin_payload = source + "\n" + queries + "\n"
@@ -919,6 +960,8 @@ def build_lean_proof_receipt(
         transcript=run["stdout"],
         allowed_axioms=allowed_axioms,
         diagnostics=run.get("stderr", ""),
+        transcript_closure_sha256=pre_closure["closure_sha256"],
+        _live_execution=True,
     )
 
 
@@ -1054,8 +1097,32 @@ def classify_spurious_trace(
     *,
     cause: str | None = None,
     real_defect_preserved: bool = False,
+    expected_invariant: str | None = None,
 ) -> dict:
-    """Classify counterexample replay outcome without silently accepting un-reproduced traces."""
+    """Classify counterexample replay outcome without accepting empty or mismatched traces."""
+    if not isinstance(counterexample, list) or not counterexample:
+        return {
+            "status": "inconclusive",
+            "spurious": True,
+            "reason": "empty_counterexample",
+            "cause": cause or "unclassified",
+            "refinement_allowed": False,
+            "counterexample": counterexample if isinstance(counterexample, list) else [],
+            "replay": replay_result,
+            "summary": "Empty model counterexample cannot reproduce a failure.",
+        }
+    replayed_inv = replay_result.get("invariant") or replay_result.get("violated_invariant")
+    if expected_invariant is not None and replayed_inv is not None and replayed_inv != expected_invariant:
+        return {
+            "status": "inconclusive",
+            "spurious": True,
+            "reason": "mismatched_invariant_replay",
+            "cause": cause or "unclassified",
+            "refinement_allowed": False,
+            "counterexample": counterexample,
+            "replay": replay_result,
+            "summary": f"Replay invariant {replayed_inv!r} does not match expected {expected_invariant!r}.",
+        }
     if replay_result.get("status") == "fail":
         return {
             "status": "reproduced",

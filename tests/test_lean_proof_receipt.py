@@ -29,10 +29,23 @@ EXPECTED_THEOREMS = {
         "theorem Budget.release_preserves (s : State) (amount : Nat) (h : ValidState s) : "
         "ValidState (step s (.release amount)).1"
     ),
-    "Budget.retry_idempotent": (
-        "theorem Budget.retry_idempotent (seen : List (String × Action × Bool)) (id : String) "
+    "Budget.retry_valid_preserves": (
+        "theorem Budget.retry_valid_preserves (seen : List (String × Action × Bool)) (opId : String) "
         "(s : State) (act : Action) (h : ValidState s) : "
-        "ValidState (stepWithRetry seen id s act).1"
+        "ValidState (stepWithRetry seen opId s act).1"
+    ),
+    "Budget.retry_idempotent": (
+        "theorem Budget.retry_idempotent (seen : List (String × Action × Bool)) (opId : String) "
+        "(s : State) (act : Action) (prevOk : Bool) "
+        "(hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, act, prevOk)) : "
+        "stepWithRetry seen opId s act = (s, prevOk, none, seen)"
+    ),
+    "Budget.retry_conflict_rejected": (
+        "theorem Budget.retry_conflict_rejected (seen : List (String × Action × Bool)) (opId : String) "
+        "(s : State) (prevAct act : Action) (prevOk : Bool) "
+        "(hseen : seen.find? (fun entry => entry.1 == opId) = some (opId, prevAct, prevOk)) "
+        "(hne : prevAct ≠ act) : "
+        'stepWithRetry seen opId s act = (s, false, some "Idempotency conflict", seen)'
     ),
     "Budget.fold_preserves": (
         "theorem Budget.fold_preserves (acts : List Action) (s : State) (h : ValidState s) : "
@@ -183,10 +196,21 @@ class LeanProofReceiptTests(unittest.TestCase):
             "theorem Budget.release_preserves : ∀ (s : Budget.State) (amount : Nat), "
             "Budget.ValidState s → Budget.ValidState (Budget.step s (Budget.Action.release amount)).fst := fun s amount h => h",
             "'Budget.release_preserves' depends on axioms: [propext, Quot.sound]",
-            "theorem Budget.retry_idempotent : ∀ (seen : List (String × Budget.Action × Bool)) (id : String) "
+            "theorem Budget.retry_valid_preserves : ∀ (seen : List (String × Budget.Action × Bool)) (opId : String) "
             "(s : Budget.State) (act : Budget.Action), Budget.ValidState s → "
-            "Budget.ValidState (Budget.stepWithRetry seen id s act).fst := fun seen id s act h => h",
+            "Budget.ValidState (Budget.stepWithRetry seen opId s act).fst := fun seen opId s act h => h",
+            "'Budget.retry_valid_preserves' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.retry_idempotent : ∀ (seen : List (String × Budget.Action × Bool)) (opId : String) "
+            "(s : Budget.State) (act : Budget.Action) (prevOk : Bool), "
+            "List.find? (fun entry => entry.fst == opId) seen = some (opId, act, prevOk) → "
+            "Budget.stepWithRetry seen opId s act = (s, prevOk, none, seen) := fun _ _ _ _ _ _ => rfl",
             "'Budget.retry_idempotent' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.retry_conflict_rejected : ∀ (seen : List (String × Budget.Action × Bool)) (opId : String) "
+            "(s : Budget.State) (prevAct act : Budget.Action) (prevOk : Bool), "
+            "List.find? (fun entry => entry.fst == opId) seen = some (opId, prevAct, prevOk) → "
+            "prevAct ≠ act → "
+            'Budget.stepWithRetry seen opId s act = (s, false, some "Idempotency conflict", seen) := fun _ _ _ _ _ _ _ _ => rfl',
+            "'Budget.retry_conflict_rejected' depends on axioms: [propext, Quot.sound]",
             "theorem Budget.fold_preserves : ∀ (acts : List Budget.Action) (s : Budget.State), "
             "Budget.ValidState s → Budget.ValidState (Budget.runActions s acts) := fun acts s h => h",
             "'Budget.fold_preserves' depends on axioms: [propext, Quot.sound]",
