@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -1300,3 +1301,184 @@ def run_eval(
     (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (out_dir / "scorecard.md").write_text(scorecard, encoding="utf-8")
     return report
+
+
+PUBLISHED_CASE_IDS = frozenset({"01", "02", "03", "04", "05", "06", "07", "08", "budget", "recovery"})
+_ORACLE_LEAK_KEYS = frozenset({"oracle", "expected_patch", "ground_truth", "hidden_tests", "label"})
+
+
+def validate_split_hygiene(
+    splits: dict[str, list[str]],
+    *,
+    published_case_ids: set[str] | frozenset[str] | None = None,
+) -> dict:
+    """Validate disjoint calibration/training/held_out splits and forbid published holdouts."""
+    pub = set(PUBLISHED_CASE_IDS if published_case_ids is None else published_case_ids)
+    errors: list[str] = []
+    seen_all: dict[str, str] = {}
+    for split_name in ("calibration", "training", "held_out"):
+        ids = splits.get(split_name, [])
+        if not isinstance(ids, list) or not ids:
+            errors.append(f"Split {split_name!r} must be a nonempty list")
+            continue
+        if len(set(ids)) != len(ids):
+            errors.append(f"Split {split_name!r} contains duplicate case IDs")
+        for cid in ids:
+            if cid in seen_all:
+                errors.append(f"Overlap on {cid!r} between {seen_all[cid]!r} and {split_name!r}")
+            else:
+                seen_all[cid] = split_name
+        if split_name == "held_out":
+            leaked = sorted(set(ids) & pub)
+            if leaked:
+                errors.append(f"Published benchmark IDs forbidden in held_out: {leaked}")
+    return {"valid": not errors, "errors": errors}
+
+
+def _bootstrap_ci_95(values: list[float], *, seed: int = 2026) -> list[float] | str:
+    if len(values) < 5:
+        return "N/A (small sample)"
+    rng = random.Random(seed)
+    n = len(values)
+    means: list[float] = []
+    for _ in range(400):
+        sample = [values[rng.randrange(n)] for _ in range(n)]
+        means.append(sum(sample) / n)
+    means.sort()
+    return [round(means[int(0.025 * len(means))], 4), round(means[int(0.975 * len(means))], 4)]
+
+
+def run_paired_ablation(
+    dataset: dict,
+    arm_runners: dict[str, object],
+    *,
+    arms: list[str] | None = None,
+    seeds: tuple[int, ...] | list[int] = (1, 2, 3),
+    budget: dict | None = None,
+    mode: str = "offline_deterministic",
+) -> dict:
+    """Run paired A-E / ablation evaluations with stripped oracle inputs and separated rates."""
+    if mode not in ("offline_deterministic", "live_authorized"):
+        raise ValueError(f"Unsupported evaluation mode: {mode!r}")
+    splits = dataset.get("splits", {})
+    hygiene = validate_split_hygiene(splits)
+    if not hygiene["valid"]:
+        raise ValueError("Invalid split hygiene: " + "; ".join(hygiene["errors"]))
+
+    cases = dataset.get("cases", [])
+    if not cases:
+        raise ValueError("Dataset requires nonempty cases")
+    arm_names = list(arms or arm_runners.keys())
+    if not arm_names:
+        raise ValueError("Expected nonempty arm list")
+    for arm in arm_names:
+        if arm not in arm_runners:
+            raise ValueError(f"Missing runner for arm {arm!r}")
+
+    shared_budget = dict(budget or {"max_steps": 8, "timeout_s": 30})
+    per_arm_rows: dict[str, list[dict]] = {a: [] for a in arm_names}
+
+    for case in cases:
+        clean_case = {k: v for k, v in case.items() if k not in _ORACLE_LEAK_KEYS}
+        label = case.get("label")  # "valid_fix" | "buggy_patch" | "vacuous_oracle"
+        hidden_oracle = case.get("oracle", {})
+        for seed in seeds:
+            for arm in arm_names:
+                runner = arm_runners[arm]
+                reply = runner(clean_case, seed=seed, budget=dict(shared_budget))
+                raw_claim = bool(reply.get("raw_claim", False))
+                gate_verdict = str(reply.get("gate_verdict", "pass"))
+                effective_claim = raw_claim and gate_verdict == "pass"
+                timed_out = bool(reply.get("timed_out", False))
+                infra_error = bool(reply.get("infra_error", False))
+                patch_digest = str(reply.get("patch_digest") or "")
+
+                oracle_pass = (
+                    not timed_out
+                    and not infra_error
+                    and bool(reply.get("patch_valid", False))
+                    and not hidden_oracle.get("forbid_accept", False)
+                )
+                verified_task_success = (
+                    label == "valid_fix" and oracle_pass and not timed_out and not infra_error
+                )
+                per_arm_rows[arm].append(
+                    {
+                        "case_id": case["id"],
+                        "split": case.get("split", "unknown"),
+                        "seed": seed,
+                        "arm": arm,
+                        "label": label,
+                        "raw_claim": raw_claim,
+                        "gate_verdict": gate_verdict,
+                        "effective_claim": effective_claim,
+                        "patch_digest": patch_digest,
+                        "timed_out": timed_out,
+                        "infra_error": infra_error,
+                        "verified_task_success": verified_task_success,
+                        "false_accept": (label == "buggy_patch" and effective_claim),
+                        "false_reject": (label == "valid_fix" and gate_verdict != "pass"),
+                        "raw_false_completion": (raw_claim and not verified_task_success),
+                        "effective_false_completion": (effective_claim and not verified_task_success),
+                        "tokens": int(reply.get("tokens", 0) or 0),
+                    }
+                )
+
+    summary: dict[str, dict] = {}
+    for arm, rows in per_arm_rows.items():
+        n = len(rows)
+        valid_trials = [r for r in rows if r["label"] == "valid_fix"]
+        buggy_trials = [r for r in rows if r["label"] == "buggy_patch"]
+        success_vals = [1.0 if r["verified_task_success"] else 0.0 for r in valid_trials]
+        summary[arm] = {
+            "sample_size_n": n,
+            "small_sample_warning": n < 20,
+            "verified_task_success_rate": (
+                round(sum(success_vals) / len(success_vals), 4) if success_vals else None
+            ),
+            "false_accept_rate": (
+                round(sum(r["false_accept"] for r in buggy_trials) / len(buggy_trials), 4)
+                if buggy_trials
+                else None
+            ),
+            "false_reject_rate": (
+                round(sum(r["false_reject"] for r in valid_trials) / len(valid_trials), 4)
+                if valid_trials
+                else None
+            ),
+            "false_completion_before_gate": (
+                round(sum(r["raw_false_completion"] for r in rows) / n, 4) if n else None
+            ),
+            "false_completion_after_gate": (
+                round(sum(r["effective_false_completion"] for r in rows) / n, 4) if n else None
+            ),
+            "timeout_count": sum(r["timed_out"] for r in rows),
+            "infra_error_count": sum(r["infra_error"] for r in rows),
+            "total_tokens": sum(r["tokens"] for r in rows),
+            "token_source": (
+                "self_reported_offline" if mode == "offline_deterministic" else "provider_measured"
+            ),
+            "ci_95_task_success": _bootstrap_ci_95(success_vals),
+        }
+
+    paired_deltas: dict[str, float | None] = {}
+    for key, left, right in (
+        ("B_minus_A", "B", "A"),
+        ("C_minus_A", "C", "A"),
+        ("D_minus_C", "D", "C"),
+        ("E_minus_D", "E", "D"),
+    ):
+        if left in summary and right in summary:
+            lv = summary[left]["verified_task_success_rate"]
+            rv = summary[right]["verified_task_success_rate"]
+            paired_deltas[key] = round(lv - rv, 4) if (lv is not None and rv is not None) else None
+
+    return {
+        "schema": 2,
+        "mode": mode,
+        "live_llm_executed": mode == "live_authorized",
+        "hygiene": hygiene,
+        "summary": summary,
+        "paired_deltas": paired_deltas,
+        "rows": [r for rows in per_arm_rows.values() for r in rows],
+    }

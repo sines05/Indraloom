@@ -1,0 +1,75 @@
+{
+  "schema": 2,
+  "name": "e02_synthetic_ablation",
+  "splits": {
+    "calibration": ["cal_buggy_1", "cal_valid_1"],
+    "training": ["train_valid_1", "train_buggy_1"],
+    "held_out": ["heldout_valid_1", "heldout_valid_2", "heldout_buggy_1", "heldout_timeout_1"]
+  },
+  "cases": [
+    {
+      "id": "cal_buggy_1",
+      "split": "calibration",
+      "family": "guard_boundary",
+      "prompt": "Fix reserve check preserving conservation invariant.",
+      "label": "buggy_patch",
+      "oracle": {"forbid_accept": true}
+    },
+    {
+      "id": "cal_valid_1",
+      "split": "calibration",
+      "family": "guard_boundary",
+      "prompt": "Fix release cleanup path.",
+      "label": "valid_fix",
+      "oracle": {"forbid_accept": false}
+    },
+    {
+      "id": "train_valid_1",
+      "split": "training",
+      "family": "idempotency",
+      "prompt": "Deduplicate retry key.",
+      "label": "valid_fix",
+      "oracle": {"forbid_accept": false}
+    },
+    {
+      "id": "train_buggy_1",
+      "split": "training",
+      "family": "idempotency",
+      "prompt": "Preserve read-only reconcile.",
+      "label": "buggy_patch",
+      "oracle": {"forbid_accept": true}
+    },
+    {
+      "id": "heldout_valid_1",
+      "split": "held_out",
+      "family": "recovery",
+      "prompt": "Release claim ownership on poll timeout.",
+      "label": "valid_fix",
+      "oracle": {"forbid_accept": false}
+    },
+    {
+      "id": "heldout_valid_2",
+      "split": "held_out",
+      "family": "budget",
+      "prompt": "Check reserved + used <= limit on reserve.",
+      "label": "valid_fix",
+      "oracle": {"forbid_accept": false}
+    },
+    {
+      "id": "heldout_buggy_1",
+      "split": "held_out",
+      "family": "recovery",
+      "prompt": "Avoid second POST during reconcile.",
+      "label": "buggy_patch",
+      "oracle": {"forbid_accept": true}
+    },
+    {
+      "id": "heldout_timeout_1",
+      "split": "held_out",
+      "family": "concurrency",
+      "prompt": "Handle timeout after ACK cleanly.",
+      "label": "valid_fix",
+      "oracle": {"forbid_accept": false}
+    }
+  ]
+}

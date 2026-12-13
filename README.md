@@ -29,14 +29,15 @@ To install locally use `uv tool install .` or `python -m pip install .` (add `[p
 | Detect stack, suggest guides, and load progressive guidance | `inspect`, `suggest`, `show --level native\|assisted\|guided` · [Capability packs](docs/packs.md) |
 | Run dynamic lab checks on-the-fly without a policy file | [On-the-fly lab](docs/lab.md) (`lab ui`, `lab mutate`, `lab fuzz`, `lab diff`) |
 | Crystallize counterexamples into permanent executable regressions | [Regression corpus](docs/regressions.md) (`crystallize`, `kind = "regression"`) |
-| Track composable SDLC or design workflows (`bugfix`, `refactor`, `feature`, `design-sprint`, `lifecycle`, `design`) | [Workflows](docs/workflow.md) · [SDLC handoff & scaffold](docs/sdlc.md) |
+| Track composable SDLC, design, or assurance workflows (`assurance`, `bugfix`, `refactor`, `feature`, `design-sprint`, `lifecycle`, `design`) | [Workflows](docs/workflow.md) · [SDLC handoff & scaffold](docs/sdlc.md) |
 | Lint, test, run plugins, or isolate commands in a sandbox | [Process & JUnit](docs/process.md) · [Runtime policy](docs/runtime.md) |
-| Differential, golden, JSON parity, Hypothesis & Python AST mutation | [Behavior](docs/behavior.md) · [Hypothesis](docs/hypothesis.md) · [Mutation](docs/mutation.md) · [Exploration](docs/exploration.md) |
+| Differential, golden, metamorphic, two-process alignment, Hypothesis & mutation | [Behavior](docs/behavior.md) · [Hypothesis](docs/hypothesis.md) · [Mutation](docs/mutation.md) · [Exploration](docs/exploration.md) |
 | Audit UI layout, overlap, AA contrast, design tokens, journeys & visual baselines | [Design & visual](docs/design.md) · [Browser journeys](docs/browser.md) · [Design system example](examples/design_system/README.md) |
-| Calibrate oracles and run TLC, Lean 4, Z3, or VStack anchors | [Calibration](docs/calibration.md) · [Formal methods](docs/formal.md) · [Upstream anchors](docs/upstream.md) |
+| Calibrate oracles, Z3 spec quality, TLC, Lean 4 receipts, or VStack anchors | [Calibration](docs/calibration.md) · [Formal methods](docs/formal.md) · [Formal tools eval](docs/formal-tools-eval.md) · [Upstream anchors](docs/upstream.md) |
 | Orchestrate parallel workers in snapshots or git worktrees | [Multi-agent delegation](docs/orchestrate.md) |
-| Wire anti-laziness hooks, MCP tools, and CI attestations | [Agent integrations & hooks](docs/integrations.md) · [Governance & attestation](docs/governance.md) |
-| Compare variants and prompt/context costs offline | [Paired benchmarks](docs/benchmark.md) · [Historical bug eval](docs/eval.md) |
+| Wire anti-laziness hooks, 12 MCP tools, trust boundaries & CI attestations | [Agent integrations & hooks](docs/integrations.md) · [Governance & attestation](docs/governance.md) |
+| Migrate opt-in `version = 2` manifests & rollback cleanly | [v1 → v2 migration guide](docs/migration-v2.md) |
+| Compare variants, strict B02 calibration & E02 paired ablation offline | [Paired benchmarks](docs/benchmark.md) · [Historical bug eval](docs/eval.md) |
 | Architecture and upstream attribution | [Architecture](docs/architecture.md) |
 
 ## Enforcement & anti-laziness gates

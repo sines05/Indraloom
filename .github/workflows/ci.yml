@@ -44,3 +44,9 @@ jobs:
           cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --version
           cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --json inspect
           cd /tmp && /tmp/indraloom-wheel-smoke/bin/indraloom --json doctor
+      - run: |
+          python -m venv /tmp/indraloom-sdist-smoke
+          /tmp/indraloom-sdist-smoke/bin/pip install dist/*.tar.gz
+          cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --version
+          cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --json inspect
+          cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --json doctor
