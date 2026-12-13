@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "domain": "budget",
+  "requirements": [
+    {
+      "id": "REQ-BUD-1",
+      "invariant_id": "INV-BUD-1",
+      "scope": "budget",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "budget-maintainers",
+      "authority": "spec/budget",
+      "variables": ["limit", "used", "reserved"],
+      "transitions": ["init", "reserve", "commit", "release"],
+      "text": "Used plus reserved budget never exceeds limit across init and any action fold.",
+      "constraint": "used + reserved <= limit",
+      "harm": "Over-committed budget allows negative available balance",
+      "witness_ids": ["init-valid", "step-preserves", "double-reserve-rejected"],
+      "acceptance_examples": [
+        {"initial": {"limit": 100, "used": 20, "reserved": 30}, "actions": [{"id": "a1", "op": "reserve", "amount": 40}, {"id": "a2", "op": "reserve", "amount": 20}], "expected_accepted": [true, false]}
+      ],
+      "assumptions": ["All balance inputs are validated non-negative integers"]
+    },
+    {
+      "id": "REQ-BUD-2",
+      "invariant_id": "INV-BUD-2",
+      "scope": "budget.reserve",
+      "category": "contract",
+      "severity": "critical",
+      "owner": "budget-maintainers",
+      "authority": "spec/budget",
+      "variables": ["limit", "used", "reserved", "n"],
+      "transitions": ["reserve"],
+      "text": "reserve(n) succeeds if and only if n > 0 and used + reserved + n <= limit.",
+      "constraint": "accepted <-> (n > 0 and used + reserved + n <= limit)",
+      "harm": "Boundary off-by-one or silent no-op violates capacity contract",
+      "witness_ids": ["boundary-exact-fit", "boundary-plus-one-reject"],
+      "acceptance_examples": [
+        {"initial": {"limit": 100, "used": 0, "reserved": 50}, "actions": [{"op": "reserve", "amount": 50}], "expected_accepted": [true]},
+        {"initial": {"limit": 100, "used": 0, "reserved": 50}, "actions": [{"op": "reserve", "amount": 51}], "expected_accepted": [false]}
+      ],
+      "assumptions": ["Single sequential execution unless transaction lock is proven"]
+    },
+    {
+      "id": "REQ-BUD-3",
+      "invariant_id": "INV-BUD-3",
+      "scope": "budget.settle",
+      "category": "conservation",
+      "severity": "critical",
+      "owner": "budget-maintainers",
+      "authority": "spec/budget",
+      "variables": ["used", "reserved", "n"],
+      "transitions": ["commit", "release"],
+      "text": "commit(n) transfers n from reserved to used; release(n) subtracts n from reserved without increasing used.",
+      "constraint": "0 < n <= reserved -> exact delta without over-commit or saturating sub",
+      "harm": "Committed amount silently exceeds reserved or leaks capacity",
+      "witness_ids": ["commit-conservation", "release-returns-capacity"],
+      "acceptance_examples": [
+        {"initial": {"limit": 100, "used": 10, "reserved": 40}, "actions": [{"op": "commit", "amount": 25}, {"op": "release", "amount": 15}], "expected_used": 35, "expected_reserved": 0}
+      ]
+    },
+    {
+      "id": "REQ-BUD-4",
+      "invariant_id": "INV-BUD-4",
+      "scope": "budget.retry",
+      "category": "idempotency",
+      "severity": "high",
+      "owner": "budget-maintainers",
+      "authority": "spec/budget",
+      "variables": ["seen", "used", "reserved"],
+      "transitions": ["reserve", "commit", "release"],
+      "text": "Replaying the same operation ID with identical payload returns the original outcome with zero extra balance change; conflicting payload is rejected.",
+      "constraint": "seen[id].payload == payload -> idempotent replay; mismatch -> conflict",
+      "harm": "Retry duplicates reserve/commit or overwrites conflict",
+      "witness_ids": ["idempotent-replay", "payload-conflict-rejected"],
+      "acceptance_examples": [
+        {"actions": [{"op": "reserve", "id": "k1", "amount": 10}, {"op": "reserve", "id": "k1", "amount": 10}], "expected_accepted": [true, true]}
+      ]
+    }
+  ]
+}

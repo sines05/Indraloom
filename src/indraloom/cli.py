@@ -185,6 +185,17 @@ def parser():
     er.add_argument("--out", type=Path)
     er.add_argument("--strict", action="store_true", help="enforce strict calibration and structured grading")
     er.add_argument("--require-calibration", type=Path, help="path to passing calibration.json")
+    as_cmd = commands.add_parser("assess", help="read-only monotone risk assessment and obligation routing")
+    as_cmd.add_argument("--task", default="")
+    as_cmd.add_argument("--base")
+    inv_cmd = commands.add_parser("invariants", help="read-only invariant discovery and inspection")
+    inv_sub = inv_cmd.add_subparsers(dest="inv_action", required=True)
+    inv_d = inv_sub.add_parser("discover", help="propose candidate invariants without writing files")
+    inv_d.add_argument("--requirements", type=Path)
+    inv_d.add_argument("--source", action="append", default=[])
+    inv_sub.add_parser("list", help="list stored approved invariants")
+    inv_s = inv_sub.add_parser("show", help="show one stored invariant by ID")
+    inv_s.add_argument("id")
     commands.add_parser("mcp", help="serve discovery and planning via stdio")
     return p
 
@@ -456,6 +467,41 @@ def dispatch(a):
                 calibration_path=cal_path,
             )
         return {**rep, "directory": str(out_dir)}
+    if cmd == "assess":
+        from .assurance.assess import assess_risk
+
+        return assess_risk(root, base=a.base, task=a.task)
+    if cmd == "invariants":
+        from .assurance.discover import discover_invariants, load_intent_sources
+        from .assurance.store import AssuranceStore
+
+        store = AssuranceStore(root)
+        if a.inv_action == "discover":
+            req_p = (
+                (a.requirements if a.requirements.is_absolute() else (root / a.requirements))
+                if a.requirements
+                else None
+            )
+            intent = load_intent_sources(root, requirements_path=req_p)
+            return discover_invariants(root, intent, files=a.source or None)
+        if a.inv_action == "list":
+            recs = store.load_approved_records("invariants")
+            return {
+                "count": len(recs),
+                "invariants": [
+                    {
+                        "id": r["id"],
+                        "revision": r["revision"],
+                        "state": r["body"].get("state"),
+                        "scope": r["body"].get("scope"),
+                    }
+                    for r in recs
+                ],
+            }
+        recs = [r for r in store.load_approved_records("invariants") if r["id"] == a.id]
+        if not recs:
+            raise ValueError(f"Unknown invariant ID: {a.id}")
+        return max(recs, key=lambda r: r["revision"])
     if cmd == "mcp":
         from .mcp import serve
 

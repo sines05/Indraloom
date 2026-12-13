@@ -82,6 +82,33 @@ def attest(root: Path, report_path: str, key_env: str | None = None, out: Path |
     return record
 
 
+def sign_record_payload(payload: dict, key_env: str) -> dict:
+    """Compute an HMAC-SHA256 signature envelope for an assurance payload."""
+    if not isinstance(key_env, str) or not key_env.strip():
+        raise ValueError("Expected nonblank key environment variable name")
+    secret = os.environ.get(key_env, "")
+    if not secret:
+        raise ValueError(f"Signing secret missing in environment variable {key_env!r}")
+    sig = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
+    return {"alg": "hmac-sha256", "key_env": key_env, "value": sig}
+
+
+def verify_record_signature(payload: dict, signature: object, *, key_env: str | None = None) -> bool:
+    """Verify an HMAC-SHA256 signature envelope over a canonical assurance payload."""
+    if not isinstance(signature, dict) or signature.get("alg") != "hmac-sha256":
+        raise ValueError("Missing or unsupported HMAC signature")
+    env_name = key_env or signature.get("key_env", "")
+    if not isinstance(env_name, str) or not env_name.strip():
+        raise ValueError("Verification key_env missing")
+    secret = os.environ.get(env_name, "")
+    if not secret:
+        raise ValueError(f"Verification secret missing in environment variable {env_name!r}")
+    expected = hmac.new(secret.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, str(signature.get("value", ""))):
+        raise ValueError("Assurance HMAC signature mismatch")
+    return True
+
+
 def verify_attestation(
     root: Path,
     attestation_path: Path,

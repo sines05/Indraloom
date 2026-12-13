@@ -161,6 +161,13 @@ def plan(root: Path, base: str | None = None, *, changed_override: list[str] | N
             if n in reasons
         ],
     }
+    if "assurance" in config:
+        p["assurance"] = {
+            "mode": config["assurance"]["mode"],
+            "manifest": config["assurance"]["manifest"],
+            "manifest_digest": config["assurance"]["manifest_digest"],
+            "obligations": config["assurance"]["obligations"],
+        }
     return {**p, "digest": digest(p)}
 
 
@@ -205,11 +212,30 @@ def decide(p: dict, evidence: list[dict], subject: str) -> dict:
         elif r["status"] != "pass":
             issues.append(f"{name}: {r['summary']}")
     issues.extend(f"Missing evidence: {n}" for n in sorted(set(expected) - seen))
-    return {
+    decision = {
         "status": "fail" if failed else "inconclusive" if issues else "pass",
         "failed": failed,
         "issues": issues,
     }
+    if "assurance" in p:
+        from .assurance.obligations import evaluate_obligations
+
+        ev_map = {
+            r["id"]: r
+            for r in evidence
+            if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"] in expected
+        }
+        ass_res = evaluate_obligations(
+            p["assurance"], ev_map, plan_digest=p["digest"], scope=p.get("scope", "full")
+        )
+        decision["assurance"] = ass_res
+        if p["assurance"].get("mode") == "enforce":
+            for oid in ass_res["failed_obligations"]:
+                if oid not in failed:
+                    failed.append(oid)
+            issues.extend(ass_res["unmet_messages"])
+            decision["status"] = "fail" if failed else "inconclusive" if issues else "pass"
+    return decision
 
 
 def _execute(c, root, out, p):

@@ -151,9 +151,13 @@ def load(root: Path) -> dict:
     if not path.is_file():
         raise ValueError("Missing indraloom.toml. Run indraloom init or select a project with --root.")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    unexpected = set(data) - {"version", "checks", "contracts", "workflows"}
-    if unexpected or type(data.get("version")) is not int or data["version"] != 1:
-        raise ValueError(f"Expected version = 1. Unknown top-level keys: {sorted(unexpected)}")
+    ver = data.get("version")
+    if type(ver) is not int or ver not in (1, 2):
+        raise ValueError(f"Expected version = 1 or 2, got {ver!r}")
+    allowed_top = {"version", "checks", "contracts", "workflows"} | ({"assurance"} if ver == 2 else set())
+    unexpected = set(data) - allowed_top
+    if unexpected:
+        raise ValueError(f"Unknown top-level keys for version = {ver}: {sorted(unexpected)}")
     groups = {}
     for key in ("checks", "contracts"):
         rows = data.get(key, [])
@@ -183,4 +187,33 @@ def load(root: Path) -> dict:
         missing = set(strings(c.get("require"), name + ".require")) - checks.keys()
         if missing:
             raise ValueError(f"{name}: missing checks {sorted(missing)}")
+
+    if ver == 2 and "assurance" in data:
+        ass_raw = data["assurance"]
+        if not isinstance(ass_raw, dict):
+            raise ValueError("[assurance] must be a TOML table")
+        extra_ass = set(ass_raw) - {"manifest", "mode", "approvals_dir"}
+        if extra_ass:
+            raise ValueError(f"Unknown [assurance] fields: {sorted(extra_ass)}")
+        manifest_rel = ass_raw.get("manifest")
+        if not isinstance(manifest_rel, str) or not manifest_rel.strip():
+            raise ValueError("[assurance] requires manifest path")
+        mode = ass_raw.get("mode", "observe")
+        if mode not in ("observe", "enforce"):
+            raise ValueError(f"[assurance].mode must be 'observe' or 'enforce', got {mode!r}")
+
+        from .assurance.obligations import load_assurance_manifest
+
+        manifest_data = load_assurance_manifest(root, manifest_rel)
+        for ob in manifest_data["obligations"]:
+            missing_only = (set(ob["checks"]) | set(ob["negative_controls"])) - checks.keys()
+            if missing_only:
+                raise ValueError(f"{ob['id']}: missing configured checks {sorted(missing_only)}")
+        groups["assurance"] = {
+            "mode": mode,
+            "manifest": manifest_data["manifest_path"],
+            "manifest_digest": manifest_data["manifest_digest"],
+            "obligations": manifest_data["obligations"],
+            "approvals_dir": ass_raw.get("approvals_dir"),
+        }
     return groups

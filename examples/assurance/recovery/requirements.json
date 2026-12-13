@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "domain": "recovery",
+  "requirements": [
+    {
+      "id": "REQ-R1",
+      "invariant_id": "INV-R1",
+      "scope": "recovery.reclaim",
+      "category": "safety+liveness",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["owner", "receipt", "status"],
+      "transitions": ["claim", "poll", "release_execution", "reclaim"],
+      "text": "When worker A times out normally during poll and persists/releases ownership, receipt stays intact and another connection worker B can reclaim.",
+      "constraint": "poll_timeout -> release_owner and receipt_preserved and status == 'pending'",
+      "harm": "Job stays permanently orphaned/locked or loses external submission receipt",
+      "witness_ids": ["receipt-preserved", "owner-released", "worker-b-reclaimed"],
+      "acceptance_examples": [
+        {"worker_a": "claim+timeout", "worker_b": "reclaim", "expected_status": "pending", "expected_owner": "worker-b"}
+      ]
+    },
+    {
+      "id": "REQ-R2",
+      "invariant_id": "INV-R2",
+      "scope": "recovery.reconcile",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["submit_attempts", "remote_accepted", "receipt"],
+      "transitions": ["reconcile"],
+      "text": "Reconcile never submits new work (delta_submit_attempts == 0), even after lost ACK/response or missing receipt.",
+      "constraint": "delta_submit_attempts == 0 during reconcile",
+      "harm": "Duplicate external submission or unintended side effects",
+      "witness_ids": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active"],
+      "acceptance_examples": [
+        {"setup": "submit_lost_ack", "action": "reconcile", "expected_delta_submit_attempts": 0}
+      ],
+      "assumptions": ["All submission paths to fake remote are routed through the tracked client"]
+    },
+    {
+      "id": "REQ-R3",
+      "invariant_id": "INV-R3",
+      "scope": "recovery.concurrency",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["owner", "lease_version"],
+      "transitions": ["claim", "save", "release"],
+      "text": "At most one worker holds active lease ownership; stale owner writes and unconditional releases fail.",
+      "constraint": "at_most_one_owner and fenced_by_lease",
+      "harm": "Dual execution or clobbered completion results",
+      "witness_ids": ["single-winner", "stale-write-rejected"]
+    }
+  ]
+}

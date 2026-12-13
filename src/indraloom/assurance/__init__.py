@@ -1,6 +1,8 @@
-"""Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains)."""
+"""Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains, lifecycle, obligations)."""
 
 from .analyze import AnalysisLimits, Analyzer, PythonASTAnalyzer, analyze_project, run_external_analyzer
+from .assess import POLICY_RULES_VERSION, assess_risk
+from .discover import discover_invariants, load_intent_sources
 from .domains import AbsVal, Interval, interpret_function
 from .flow import (
     CFG,
@@ -14,6 +16,21 @@ from .flow import (
     find_sccs,
     slice_side_effects,
 )
+from .lifecycle import (
+    ASSURANCE_STATES,
+    CONTENT_STATES,
+    approve_invariant,
+    diff_semantic_surface,
+    expire_invariant,
+    load_external_approval,
+    reject_candidate,
+    review_candidate,
+    set_assurance_state,
+    submit_candidate,
+    supersede_invariant,
+    verify_approval,
+)
+from .obligations import MANIFEST_SCHEMA, evaluate_obligations, load_assurance_manifest
 from .records import (
     DAG_EDGE_TYPES,
     EDGE_TYPES,
@@ -30,6 +47,7 @@ from .records import (
 from .store import AssuranceStore, build_reverse_index, compute_freshness, safe_load_record
 
 __all__ = [
+    "ASSURANCE_STATES",
     "AbsVal",
     "AnalysisLimits",
     "Analyzer",
@@ -37,13 +55,18 @@ __all__ = [
     "CFG",
     "CFGBlock",
     "CFGEdge",
+    "CONTENT_STATES",
     "DAG_EDGE_TYPES",
     "EDGE_TYPES",
     "Interval",
+    "MANIFEST_SCHEMA",
+    "POLICY_RULES_VERSION",
     "PythonASTAnalyzer",
     "RECORD_TYPES",
     "SCHEMA_VERSION",
     "analyze_project",
+    "approve_invariant",
+    "assess_risk",
     "build_cfg",
     "build_reverse_index",
     "canonicalize_record",
@@ -51,16 +74,29 @@ __all__ = [
     "compute_dominators",
     "compute_freshness",
     "compute_postdominators",
+    "diff_semantic_surface",
+    "discover_invariants",
     "dumps_strict",
+    "evaluate_obligations",
+    "expire_invariant",
     "explain_paths",
     "find_sccs",
     "interpret_function",
+    "load_assurance_manifest",
+    "load_external_approval",
+    "load_intent_sources",
     "loads_strict",
     "normalize_rel_path",
     "record_digest",
+    "reject_candidate",
+    "review_candidate",
     "run_external_analyzer",
     "safe_load_record",
+    "set_assurance_state",
     "slice_side_effects",
+    "submit_candidate",
+    "supersede_invariant",
     "validate_graph",
     "validate_record",
+    "verify_approval",
 ]

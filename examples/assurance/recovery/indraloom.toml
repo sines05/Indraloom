@@ -1,0 +1,25 @@
+version = 2
+
+[assurance]
+manifest = "assurance/manifest.json"
+mode = "enforce"
+
+[[checks]]
+id = "r1-reclaim"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r1"]
+
+[[checks]]
+id = "r2-no-post"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r2"]
+
+[[checks]]
+id = "neg-r1-no-release"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "neg-r1"]
+
+[[checks]]
+id = "neg-r2-retry-post"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "neg-r2"]

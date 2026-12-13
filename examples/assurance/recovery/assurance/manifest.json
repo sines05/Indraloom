@@ -1,0 +1,32 @@
+{
+  "schema": "indraloom.assurance.manifest/v2",
+  "requirements_file": "requirements.json",
+  "requirements": ["REQ-R1", "REQ-R2"],
+  "invariants": ["INV-R1", "INV-R2"],
+  "obligations": [
+    {
+      "id": "O-R1-1",
+      "requirement_id": "REQ-R1",
+      "invariant_id": "INV-R1",
+      "method": "fault+sqlite",
+      "scope": "full",
+      "checks": ["r1-reclaim"],
+      "witnesses": ["receipt-preserved", "owner-released", "worker-b-reclaimed"],
+      "negative_controls": ["neg-r1-no-release"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-R2-1",
+      "requirement_id": "REQ-R2",
+      "invariant_id": "INV-R2",
+      "method": "fault+observer",
+      "scope": "full",
+      "checks": ["r2-no-post"],
+      "witnesses": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active"],
+      "negative_controls": ["neg-r2-retry-post"],
+      "min_count": 1,
+      "critical": true
+    }
+  ]
+}
