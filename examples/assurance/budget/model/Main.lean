@@ -42,8 +42,7 @@ def stepLines (s : State) (seen : List (String × Action × Bool)) : List String
       | _ =>
         renderObs "malformed" false (some "MALFORMED_ACTION_LINE") s :: stepLines s seen rest
 
-def runProtocol (raw : String) : String :=
-  let lines := raw.splitOn "\n"
+def runLines (lines : List String) : String :=
   match lines with
   | header :: actions =>
     let init : State := match header.trim.splitOn " " with
@@ -55,7 +54,15 @@ def runProtocol (raw : String) : String :=
     let zero : State := { limit := 0, used := 0, reserved := 0 }
     s!"\{\"schema\":1,\"initial\":{renderState zero},\"observations\":[]}"
 
+partial def readAllLines (stdin : IO.FS.Stream) : IO (List String) := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    return []
+  else
+    let rest ← readAllLines stdin
+    return line :: rest
+
 def main : IO Unit := do
   let stdin ← IO.getStdin
-  let raw ← stdin.readToEnd
-  IO.println (runProtocol raw)
+  let lines ← readAllLines stdin
+  IO.println (runLines lines)

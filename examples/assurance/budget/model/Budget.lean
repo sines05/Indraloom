@@ -17,7 +17,7 @@ structure State where
 def ValidState (s : State) : Prop :=
   s.used + s.reserved ≤ s.limit
 
-def initState (limit used reserved : Nat) (h : used + reserved ≤ limit) : State :=
+def initState (limit used reserved : Nat) (_h : used + reserved ≤ limit) : State :=
   { limit := limit, used := used, reserved := reserved }
 
 def step (s : State) (act : Action) : State × Bool :=
@@ -55,18 +55,18 @@ theorem init_valid (limit used reserved : Nat) (h : used + reserved ≤ limit) :
 
 theorem reserve_preserves (s : State) (amount : Nat) (h : ValidState s) :
     ValidState (step s (.reserve amount)).1 := by
-  simp only [step, ValidState] at *
-  split <;> omega
+  by_cases hg : amount > 0 ∧ s.used + s.reserved + amount ≤ s.limit <;>
+    simp [step, ValidState, hg] at h ⊢ <;> omega
 
 theorem commit_preserves (s : State) (amount : Nat) (h : ValidState s) :
     ValidState (step s (.commit amount)).1 := by
-  simp only [step, ValidState] at *
-  split <;> omega
+  by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+    simp [step, ValidState, hg] at h ⊢ <;> omega
 
 theorem release_preserves (s : State) (amount : Nat) (h : ValidState s) :
     ValidState (step s (.release amount)).1 := by
-  simp only [step, ValidState] at *
-  split <;> omega
+  by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+    simp [step, ValidState, hg] at h ⊢ <;> omega
 
 theorem step_preserves (s : State) (act : Action) (h : ValidState s) :
     ValidState (step s act).1 := by

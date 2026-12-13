@@ -683,6 +683,47 @@ def _normalize_lean_sig(sig: str, short_name: str) -> str:
     )
 
 
+def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None) -> str:
+    """Normalize source vs `#print` type notation while preserving all binders, premises, and conclusions."""
+    text = _normalize_lean_sig(sig, short_name)
+    if namespace:
+        text = re.sub(rf"\b{re.escape(namespace)}\.", "", text)
+    text = re.sub(r"\bAction\.", "", text)
+    text = text.replace("(.reserve ", "(reserve ")
+    text = text.replace("(.commit ", "(commit ")
+    text = text.replace("(.release ", "(release ")
+    text = re.sub(r"\)\.1\b", ").fst", text)
+    # Collapse source `(binders...) (h : Prop) : Conclusion` and `#print : ∀ (binders...), Prop → Conclusion`
+    m = re.match(rf"^theorem {re.escape(short_name)}\s*(.*)$", text)
+    if not m:
+        return text
+    rest = m.group(1).strip()
+    if rest.startswith(": ∀ "):
+        rest = rest[4:].strip()
+    elif rest.startswith(":"):
+        rest = rest[1:].strip()
+    # Replace final binder ` : ` (outside parentheses) or `, ` before conclusion with ` → `
+    # Normalize `(h : T) : Body` -> `(h : T) → Body` and `∀` binder/arrow punctuation uniformly
+    depth = 0
+    out_chars: list[str] = []
+    i = 0
+    while i < len(rest):
+        ch = rest[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        if depth == 0 and ch in (":", ",", "→"):
+            out_chars.append(" ")
+        else:
+            out_chars.append(ch)
+        i += 1
+    normalized = " ".join("".join(out_chars).split())
+    # Strip trailing proof hypothesis binder name `(h : ValidState s)` -> `ValidState s`
+    normalized = re.sub(r"\((h\w*) : ([^()]+)\)", r"\2", normalized)
+    return f"theorem {short_name} {normalized}"
+
+
 def verify_lean_proof_receipt(
     root: Path,
     *,
@@ -774,7 +815,10 @@ def verify_lean_proof_receipt(
             }
         tr_decl = _normalize_lean_sig(f"theorem {thm_name}{tr_match.group(1)}", short_name)
         exp_norm = _normalize_lean_sig(expected_sig, short_name)
-        if tr_decl != exp_norm or src_decl != exp_norm:
+        ns = thm_name.rsplit(".", 1)[0] if "." in thm_name else None
+        tr_canon = _canonicalize_lean_printed(tr_decl, short_name, ns)
+        exp_canon = _canonicalize_lean_printed(exp_norm, short_name, ns)
+        if src_decl != exp_norm or (tr_decl != exp_norm and tr_canon != exp_canon):
             return {
                 "status": "fail",
                 "reason": "theorem_declaration_mismatch",

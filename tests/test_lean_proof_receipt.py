@@ -169,6 +169,42 @@ class LeanProofReceiptTests(unittest.TestCase):
         self.assertEqual(res["reason"], "lean_toolchain_unavailable")
         self.assertTrue(res["model_only"])
 
+    def test_accepts_lean4_print_quantifier_and_projection_notation_and_rejects_narrowing(self):
+        lean4_print_lines = [
+            "theorem Budget.init_valid : ∀ (limit used reserved : Nat) (h : used + reserved ≤ limit), "
+            "Budget.ValidState (Budget.initState limit used reserved h) := fun limit used reserved h => h",
+            "'Budget.init_valid' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.reserve_preserves : ∀ (s : Budget.State) (amount : Nat), "
+            "Budget.ValidState s → Budget.ValidState (Budget.step s (Budget.Action.reserve amount)).fst := fun s amount h => h",
+            "'Budget.reserve_preserves' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.commit_preserves : ∀ (s : Budget.State) (amount : Nat), "
+            "Budget.ValidState s → Budget.ValidState (Budget.step s (Budget.Action.commit amount)).fst := fun s amount h => h",
+            "'Budget.commit_preserves' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.release_preserves : ∀ (s : Budget.State) (amount : Nat), "
+            "Budget.ValidState s → Budget.ValidState (Budget.step s (Budget.Action.release amount)).fst := fun s amount h => h",
+            "'Budget.release_preserves' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.retry_idempotent : ∀ (seen : List (String × Budget.Action × Bool)) (id : String) "
+            "(s : Budget.State) (act : Budget.Action), Budget.ValidState s → "
+            "Budget.ValidState (Budget.stepWithRetry seen id s act).fst := fun seen id s act h => h",
+            "'Budget.retry_idempotent' depends on axioms: [propext, Quot.sound]",
+            "theorem Budget.fold_preserves : ∀ (acts : List Budget.Action) (s : Budget.State), "
+            "Budget.ValidState s → Budget.ValidState (Budget.runActions s acts) := fun acts s h => h",
+            "'Budget.fold_preserves' depends on axioms: [propext, Quot.sound]",
+        ]
+        res_ok = self._verify(ROOT, transcript="\n".join(lean4_print_lines) + "\n")
+        self.assertEqual(res_ok["status"], "pass", res_ok)
+
+        # Narrowed hypothesis inside #print transcript must still be rejected
+        narrowed_lines = list(lean4_print_lines)
+        narrowed_lines[2] = (
+            "theorem Budget.reserve_preserves : ∀ (s : Budget.State) (amount : Nat), "
+            "Budget.ValidState s → s.reserved = 0 → "
+            "Budget.ValidState (Budget.step s (Budget.Action.reserve amount)).fst := by trivial"
+        )
+        res_narrow = self._verify(ROOT, transcript="\n".join(narrowed_lines) + "\n")
+        self.assertEqual(res_narrow["status"], "fail")
+        self.assertEqual(res_narrow["reason"], "theorem_declaration_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

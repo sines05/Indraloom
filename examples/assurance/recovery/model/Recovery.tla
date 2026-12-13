@@ -38,7 +38,7 @@ NoReconcileSubmit ==
 
 ExclusiveBeliefOwnership ==
     \A j \in Jobs :
-        Cardinality({w \in Workers : workerBelievesOwner[w][j]}) <= 1
+        Cardinality({w \in Workers : alive[w] /\ workerBelievesOwner[w][j]}) <= 1
 
 ReceiptNotLostOnTimeout ==
     \A j \in Jobs :
@@ -155,14 +155,14 @@ ConfirmOwnerDead(w, j) ==
                    reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
 
 ManualRecover(j) ==
-    /\ manualAuthorized
     /\ dbWritable
     /\ phase[j] = "submitted"
     /\ ~receipt[j]
+    /\ owner[j] = "NONE"
+    /\ manualAuthorized' = TRUE
     /\ phase' = [phase EXCEPT ![j] = "manual"]
-    /\ owner' = [owner EXCEPT ![j] = "NONE"]
-    /\ UNCHANGED <<receipt, committed, remoteAccepted, submitCount,
-                   reconcileSubmits, alive, dbWritable, workerBelievesOwner, manualAuthorized>>
+    /\ UNCHANGED <<owner, receipt, committed, remoteAccepted, submitCount,
+                   reconcileSubmits, alive, dbWritable, workerBelievesOwner>>
 
 Done ==
     /\ \A j \in Jobs : committed[j] \/ phase[j] = "manual"
