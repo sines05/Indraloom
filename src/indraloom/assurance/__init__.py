@@ -9,6 +9,7 @@ from .alignment import (
     project_observation,
     run_alignment,
     run_alignment_case,
+    run_proof_pinned_alignment,
 )
 from .assess import POLICY_RULES_VERSION, assess_risk
 from .discover import discover_invariants, load_intent_sources
@@ -160,6 +161,7 @@ __all__ = [
     "run_metamorphic",
     "run_metamorphic_plugin",
     "run_metamorphic_suite",
+    "run_proof_pinned_alignment",
     "safe_load_record",
     "sanitize_attributes",
     "set_assurance_state",

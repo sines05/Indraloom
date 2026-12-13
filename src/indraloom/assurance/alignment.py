@@ -639,3 +639,114 @@ def alignment_check(check: dict, root: Path, out: Path) -> dict:
         seed=int(check.get("seed", 0)),
         timeout=float(check.get("timeout", 30.0)),
     )
+
+
+def run_proof_pinned_alignment(
+    root: Path,
+    out: Path,
+    *,
+    proof_receipt: dict | None,
+    expected_toolchain: str,
+    model_files: list[str],
+    reference_argv: list[str],
+    reference_binary_rel: str,
+    expected_binary_sha256: str,
+    candidate_argv: list[str],
+    cases: list[dict],
+    oracle_digest_fn: Callable[[], str],
+    expected_oracle_digest: str,
+    projection: dict | None = None,
+    normalizer: str | Callable[[dict], dict] | None = "identity",
+    error_taxonomy: dict[str, str] | None = None,
+    effect_mode: str = "ordered",
+    seed: int = 0,
+    timeout: float = 30.0,
+) -> dict:
+    """Enforce Lean proof receipt, toolchain, closure, binary, and oracle pins before running alignment."""
+    from ..formal import hash_file_closure
+
+    root = root.resolve()
+
+    def blocked(status: str, reason: str, summary: str) -> dict:
+        return {
+            "status": status,
+            "reason": reason,
+            "summary": summary,
+            "model_proof_scope": "lean_model_only",
+            "implementation_proved": False,
+            "alignment_evidence_scope": "bounded_differential_execution",
+            "count": 0,
+            "details": {},
+        }
+
+    if not isinstance(proof_receipt, dict) or proof_receipt.get("status") != "pass":
+        return blocked(
+            "inconclusive",
+            "missing_or_invalid_proof_receipt",
+            "Mandatory proof-pinned alignment requires a passing Lean proof receipt",
+        )
+    if proof_receipt.get("toolchain") != expected_toolchain.strip():
+        return blocked(
+            "inconclusive",
+            "lean_toolchain_mismatch",
+            f"Toolchain mismatch: expected {expected_toolchain!r}, got {proof_receipt.get('toolchain')!r}",
+        )
+
+    try:
+        current_closure = hash_file_closure(root, model_files)
+    except (OSError, ValueError) as exc:
+        return blocked("inconclusive", "invalid_model_closure", str(exc))
+
+    if current_closure["closure_sha256"] != proof_receipt.get("source_closure_sha256"):
+        return blocked(
+            "inconclusive",
+            "stale_model_or_binary",
+            "Model file closure changed since proof receipt was issued",
+        )
+
+    bin_path = (root / reference_binary_rel).resolve()
+    if not bin_path.is_relative_to(root) or bin_path.is_symlink() or not bin_path.is_file():
+        return blocked(
+            "inconclusive",
+            "missing_reference_binary",
+            f"Missing or unsafe reference executable: {reference_binary_rel!r}",
+        )
+    actual_binary_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    if actual_binary_sha != expected_binary_sha256:
+        return blocked(
+            "inconclusive",
+            "reference_binary_hash_mismatch",
+            "Reference executable hash does not match pinned build artifact",
+        )
+
+    actual_oracle = oracle_digest_fn()
+    if actual_oracle != expected_oracle_digest:
+        return blocked(
+            "fail",
+            "oracle_digest_mismatch",
+            "Oracle or projection policy digest changed from pinned approval",
+        )
+
+    res = run_alignment(
+        root,
+        out,
+        reference=reference_argv,
+        candidate=candidate_argv,
+        cases=cases,
+        projection=projection,
+        normalizer=normalizer,
+        error_taxonomy=error_taxonomy,
+        effect_mode=effect_mode,
+        seed=seed,
+        timeout=timeout,
+    )
+    return {
+        **res,
+        "model_proof_scope": "lean_model_only",
+        "implementation_proved": False,
+        "alignment_evidence_scope": "bounded_differential_execution",
+        "pinned_toolchain": expected_toolchain.strip(),
+        "pinned_closure_sha256": current_closure["closure_sha256"],
+        "pinned_binary_sha256": actual_binary_sha,
+        "pinned_oracle_digest": actual_oracle,
+    }

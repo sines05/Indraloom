@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "model": "examples/assurance/recovery/model/Recovery.tla",
+  "configs": [
+    "examples/assurance/recovery/model/Recovery.cfg",
+    "examples/assurance/recovery/model/RecoveryTwoJobs.cfg"
+  ],
+  "source": "examples/assurance/recovery/recovery.py",
+  "actions": {
+    "Claim": {
+      "driver_op": "claim",
+      "observation_fields": ["owner"]
+    },
+    "SubmitInitial": {
+      "driver_op": "submit_initial",
+      "observation_fields": ["submit_attempts", "receipt", "owner"]
+    },
+    "LoseResponse": {
+      "driver_op": "submit_initial_lost_ack",
+      "observation_fields": ["submit_attempts", "receipt", "owner"]
+    },
+    "ReconcilePollComplete": {
+      "driver_op": "reconcile",
+      "observation_fields": ["status", "result", "submit_attempts", "poll_calls"]
+    },
+    "ReconcileTimeoutRelease": {
+      "driver_op": "reconcile_timeout",
+      "observation_fields": ["status", "owner", "receipt", "submit_attempts"]
+    }
+  }
+}

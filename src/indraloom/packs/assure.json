@@ -109,5 +109,33 @@
       "tutorial",
       "write"
     ]
+  },
+  {
+    "id": "formal.lean-proof-receipt",
+    "title": "Pin and verify a Lean proof receipt",
+    "summary": "Check Lean toolchain version, file closure hash, exact theorem signatures, and axiom closure without unreviewed shortcuts.",
+    "inputs": [
+      "lean-toolchain and module closure",
+      "Approved theorem declaration map"
+    ],
+    "outputs": [
+      "Signed or digest-pinned proof receipt"
+    ],
+    "steps": [
+      "Declare exact Lean theorem names and types separately from the proof body.",
+      "Compile the approved module under the pinned toolchain and record #print axioms output.",
+      "Reject sorry, custom axioms, mismatched theorem types, or narrowed hypotheses."
+    ],
+    "checks": [
+      "Does the closure hash match all imported Lean sources and lean-toolchain?",
+      "Are all depended-on axioms within the approved standard set?"
+    ],
+    "tags": [
+      "lean",
+      "formal",
+      "proof",
+      "receipt",
+      "axioms"
+    ]
   }
 ]

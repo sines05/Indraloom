@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+import re
 
 from .vendor.vstack.anchors import HEADER, SITE, attribute_writes, normalized, under_root
 
@@ -84,5 +85,52 @@ def upstream(check: dict, root: Path, out: Path) -> dict:
     status = "fail" if errors else "pass" if writes else "inconclusive"
     summary = f"{len(covered)}/{len(writes)} write sites anchored; {len(errors)} errors"
     return dict(
-        status=status, count=len(writes), summary=summary, details=dict(covered=len(covered), errors=errors)
+        status=status,
+        count=len(writes),
+        summary=summary,
+        details=dict(covered=len(covered), errors=errors),
     )
+
+
+def verify_model_anchors(
+    root: Path,
+    *,
+    anchors: str,
+    paths: list[str],
+    fields: list[str],
+    model_tla: str,
+) -> dict:
+    """Verify vstack source anchors and confirm modeled operators are defined in the TLA+ model."""
+    root = root.resolve()
+    base = upstream({"anchors": anchors, "paths": paths, "fields": fields}, root, root / ".indraloom" / "tmp")
+    if base["status"] != "pass":
+        return base
+
+    try:
+        tla_path = _file(root, model_tla)
+        tla_text = tla_path.read_text(encoding="utf-8")
+        rows = _file(root, anchors).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError) as exc:
+        return dict(status="inconclusive", count=base["count"], summary=str(exc), details=base["details"])
+
+    missing_ops: list[str] = []
+    modeled_ops: list[str] = []
+    for text in rows[1:]:
+        if not text.strip() or text.lstrip().startswith("#"):
+            continue
+        cols = [c.strip() for c in text.split("\t")]
+        if len(cols) == len(HEADER) and cols[3] == "modeled":
+            op = cols[4]
+            modeled_ops.append(op)
+            if not re.search(rf"(?m)^\s*{re.escape(op)}(?:\s*\([^)]*\))?\s*==", tla_text):
+                missing_ops.append(op)
+
+    details = dict(base["details"], modeled_operators=modeled_ops, missing_model_operators=missing_ops)
+    if missing_ops:
+        return dict(
+            status="fail",
+            count=base["count"],
+            summary=f"Anchors reference undefined TLA+ operators: {', '.join(missing_ops)}",
+            details=details,
+        )
+    return dict(status="pass", count=base["count"], summary=base["summary"], details=details)

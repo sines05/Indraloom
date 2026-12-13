@@ -1,5 +1,6 @@
 """Strict evidence readers for trusted formal tools and project inputs."""
 
+import hashlib
 import json
 import os
 import re
@@ -641,4 +642,393 @@ def evaluate_spec_quality(
         ),
         "count": len(queries),
         "details": {"queries": queries, "name": name},
+    }
+
+
+def hash_file_closure(root: Path, rel_paths: list[str]) -> dict:
+    """Compute SHA-256 digests and aggregate closure digest over project-relative files."""
+    root = root.resolve()
+    if not rel_paths:
+        raise ValueError("rel_paths must be nonempty")
+    files: dict[str, str] = {}
+    for rel in rel_paths:
+        p = Path(rel)
+        if not isinstance(rel, str) or not rel.strip() or p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Expected project-relative path: {rel!r}")
+        for parent in p.parents:
+            if parent.parts and (root / parent).is_symlink():
+                raise ValueError(f"Symlink in path not allowed: {rel!r}")
+        resolved = (root / p).resolve(strict=True)
+        if resolved.is_symlink() or not resolved.is_relative_to(root) or not resolved.is_file():
+            raise ValueError(f"Missing or unsafe file in closure: {rel!r}")
+        files[p.as_posix()] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    pairs = [[k, files[k]] for k in sorted(files)]
+    closure_sha256 = hashlib.sha256(
+        json.dumps(pairs, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return {"files": files, "closure_sha256": closure_sha256}
+
+
+def _strip_lean_comments(text: str) -> str:
+    text = re.sub(r"/-.*?-/", " ", text, flags=re.S)
+    return re.sub(r"--[^\n]*", "", text)
+
+
+def _normalize_lean_sig(sig: str, short_name: str) -> str:
+    collapsed = " ".join(sig.split())
+    return re.sub(
+        rf"^theorem\s+(?:[A-Za-z_][\w]*\.)*{re.escape(short_name)}\b",
+        f"theorem {short_name}",
+        collapsed,
+    )
+
+
+def verify_lean_proof_receipt(
+    root: Path,
+    *,
+    toolchain_file: str,
+    expected_toolchain: str,
+    module_files: list[str],
+    primary_module: str,
+    expected_theorems: dict[str, str],
+    transcript: str,
+    allowed_axioms: set[str] | None = None,
+    diagnostics: str = "",
+) -> dict:
+    """Verify Lean proof receipt against source closure, approved signatures, and allowed axioms."""
+    root = root.resolve()
+    allowed = set(_STANDARD_AXIOMS if allowed_axioms is None else allowed_axioms)
+    if not isinstance(expected_theorems, dict) or not expected_theorems:
+        return {"status": "fail", "reason": "empty_expected_theorems", "model_only": True}
+
+    try:
+        closure = hash_file_closure(root, [toolchain_file, *module_files])
+    except (OSError, ValueError) as exc:
+        return {"status": "inconclusive", "reason": str(exc), "model_only": True}
+
+    actual_tc = (root / toolchain_file).read_text(encoding="utf-8").strip()
+    if actual_tc != expected_toolchain.strip():
+        return {
+            "status": "fail",
+            "reason": "lean_toolchain_mismatch",
+            "expected_toolchain": expected_toolchain.strip(),
+            "actual_toolchain": actual_tc,
+            "model_only": True,
+        }
+
+    stripped_sources: dict[str, str] = {}
+    for mod_rel in module_files:
+        raw_text = (root / mod_rel).read_text(encoding="utf-8")
+        cleaned = _strip_lean_comments(raw_text)
+        stripped_sources[mod_rel] = cleaned
+        if re.search(r"\b(?:sorry|admit)\b", cleaned) or re.search(r"(?m)^\s*axiom\b", cleaned):
+            return {
+                "status": "fail",
+                "reason": "forbidden_sorry_or_axiom_in_source",
+                "file": mod_rel,
+                "model_only": True,
+            }
+
+    if primary_module not in stripped_sources:
+        return {
+            "status": "inconclusive",
+            "reason": f"primary_module {primary_module!r} not in module_files",
+            "model_only": True,
+        }
+
+    norm_transcript = transcript.replace("\r\n", "\n")
+    if re.search(r"(?im)\b(?:error:|sorryAx\b|uses 'sorry')", norm_transcript):
+        return {
+            "status": "fail",
+            "reason": "lean_transcript_error_or_sorry",
+            "diagnostics": diagnostics,
+            "model_only": True,
+        }
+
+    primary_cleaned = stripped_sources[primary_module]
+    verified: dict[str, dict] = {}
+    for thm_name, expected_sig in expected_theorems.items():
+        short_name = thm_name.rsplit(".", 1)[-1]
+        src_match = re.search(
+            rf"(?ms)^\s*theorem\s+{re.escape(short_name)}\b(.*?):=",
+            primary_cleaned,
+        )
+        if not src_match:
+            return {
+                "status": "fail",
+                "reason": "missing_theorem_in_source",
+                "theorem": thm_name,
+                "model_only": True,
+            }
+        src_decl = _normalize_lean_sig(f"theorem {short_name}{src_match.group(1)}", short_name)
+        tr_match = re.search(
+            rf"(?ms)^theorem\s+{re.escape(thm_name)}\b(.*?):=",
+            norm_transcript,
+        )
+        if not tr_match:
+            return {
+                "status": "fail",
+                "reason": "missing_theorem_in_transcript",
+                "theorem": thm_name,
+                "model_only": True,
+            }
+        tr_decl = _normalize_lean_sig(f"theorem {thm_name}{tr_match.group(1)}", short_name)
+        exp_norm = _normalize_lean_sig(expected_sig, short_name)
+        if tr_decl != exp_norm or src_decl != exp_norm:
+            return {
+                "status": "fail",
+                "reason": "theorem_declaration_mismatch",
+                "theorem": thm_name,
+                "expected": exp_norm,
+                "transcript_decl": tr_decl,
+                "source_decl": src_decl,
+                "model_only": True,
+            }
+
+        audit_matches = re.findall(
+            rf"^'{re.escape(thm_name)}' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])$",
+            norm_transcript,
+            re.M,
+        )
+        if len(audit_matches) != 1:
+            return {
+                "status": "fail",
+                "reason": "missing_or_ambiguous_axiom_audit",
+                "theorem": thm_name,
+                "model_only": True,
+            }
+        dep_axioms = [a.strip() for a in audit_matches[0].split(",")] if audit_matches[0] else []
+        extra = set(dep_axioms) - allowed
+        if extra:
+            return {
+                "status": "fail",
+                "reason": "unapproved_axioms",
+                "theorem": thm_name,
+                "unapproved_axioms": sorted(extra),
+                "model_only": True,
+            }
+        verified[thm_name] = {"declaration": exp_norm, "axioms": dep_axioms}
+
+    return {
+        "status": "pass",
+        "reason": "lean_proof_receipt_verified",
+        "toolchain": actual_tc,
+        "primary_module": primary_module,
+        "source_closure_sha256": closure["closure_sha256"],
+        "files": closure["files"],
+        "theorems_verified": verified,
+        "diagnostics": diagnostics,
+        "model_only": True,
+        "implementation_proved": False,
+    }
+
+
+def build_lean_proof_receipt(
+    root: Path,
+    *,
+    toolchain_file: str,
+    expected_toolchain: str,
+    module_files: list[str],
+    primary_module: str,
+    expected_theorems: dict[str, str],
+    allowed_axioms: set[str] | None = None,
+    executable: str | None = None,
+    timeout: float = 60.0,
+) -> dict:
+    """Run live Lean toolchain if installed and build a verified proof receipt; fail closed otherwise."""
+    lean_bin = None
+    if executable:
+        cand = Path(executable)
+        if cand.is_file() or shutil.which(executable):
+            lean_bin = executable
+    else:
+        env_lean = os.environ.get("INDRALOOM_LEAN", "").strip()
+        lean_bin = env_lean if (env_lean and Path(env_lean).is_file()) else shutil.which("lean")
+    if not lean_bin:
+        return {
+            "status": "inconclusive",
+            "reason": "lean_toolchain_unavailable",
+            "summary": "Live lean executable not installed; refusing to mock proof receipt.",
+            "model_only": True,
+        }
+    root = root.resolve()
+    source = (root / primary_module).read_text(encoding="utf-8")
+    queries = "\n".join(f"#print {thm}\n#print axioms {thm}" for thm in expected_theorems)
+    stdin_payload = source + "\n" + queries + "\n"
+    out_dir = root / ".indraloom" / "formal_lean_build"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run = execute([lean_bin, "--stdin"], root, out_dir, timeout=timeout, stdin=stdin_payload)
+    if run["timed_out"] or run["error"] or run["truncated"] or run["code"] != 0:
+        return {
+            "status": "fail" if run["code"] not in (None, 0) else "inconclusive",
+            "reason": run["error"] or "lean_execution_failed",
+            "diagnostics": run.get("stderr", ""),
+            "model_only": True,
+        }
+    return verify_lean_proof_receipt(
+        root,
+        toolchain_file=toolchain_file,
+        expected_toolchain=expected_toolchain,
+        module_files=module_files,
+        primary_module=primary_module,
+        expected_theorems=expected_theorems,
+        transcript=run["stdout"],
+        allowed_axioms=allowed_axioms,
+        diagnostics=run.get("stderr", ""),
+    )
+
+
+_TLC_COVERAGE_LINE = re.compile(
+    r"^\s*<([A-Za-z_]\w*)(?:\([^)]*\))?\s+line\s+\d+[^>]*>:\s*([0-9]+)(?::([0-9]+))?",
+    re.M,
+)
+_TLC_SIMPLE_COVERAGE = re.compile(r"^\s*([A-Za-z_]\w*)\s*:\s*([0-9]+)\s+states?\b", re.M)
+_TLC_INV_VIOLATION = re.compile(r"(?im)^Error:\s*Invariant\s+([A-Za-z_]\w*)\s+is violated\.?")
+_TLC_STATE_HDR = re.compile(r"^State\s+(\d+):\s*(?:<([^>]+)>)?", re.M)
+
+
+def evaluate_tlc_report(
+    stdout: str,
+    *,
+    required_actions: list[str] | None = None,
+    require_exhaustive: bool = True,
+) -> dict:
+    """Evaluate TLC output with coverage, deadlock-checking, and counterexample extraction."""
+    text = stdout.replace("\r\n", "\n")
+    if re.search(r"(?i)deadlock checking disabled|CHECK_DEADLOCK\s+FALSE", text):
+        return {
+            "status": "inconclusive",
+            "reason": "deadlock_checking_disabled",
+            "summary": "TLC run disabled deadlock checking; cannot certify protocol.",
+            "mode": "unknown",
+        }
+
+    inv_match = _TLC_INV_VIOLATION.search(text)
+    if inv_match or re.search(r"(?im)^\s*(?:error:|fatal:|.*\bis violated\b)", text):
+        violated = inv_match.group(1) if inv_match else "unknown"
+        states: list[dict] = []
+        headers = list(_TLC_STATE_HDR.finditer(text))
+        for i, match in enumerate(headers):
+            start = match.end()
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+            body = text[start:end].strip()
+            states.append(
+                {
+                    "state_num": int(match.group(1)),
+                    "action": (match.group(2) or "Initial predicate").strip(),
+                    "body": body,
+                }
+            )
+        return {
+            "status": "fail",
+            "reason": "invariant_violated",
+            "violated_invariant": violated,
+            "counterexample_states": states,
+            "summary": f"TLC invariant {violated} violated ({len(states)} counterexample states)",
+        }
+
+    if require_exhaustive and re.search(r"(?i)\b(?:simulation|cancelled|interrupted|aborted)\b", text):
+        return {
+            "status": "inconclusive",
+            "reason": "non_exhaustive_tlc_mode",
+            "summary": "TLC simulation or interrupted run is not exhaustive.",
+            "mode": "simulation",
+        }
+
+    stats = list(_STATS.finditer(text))
+    start = re.search(r"(?im)^Running breadth-first search model-checking\b", text)
+    done = re.search(r"(?m)^Model checking completed\. No error has been found\.$", text)
+    finished = re.search(r"(?m)^Finished in .+", text)
+    if not (
+        start
+        and done
+        and finished
+        and len(stats) == 1
+        and start.start() < done.start() < stats[0].start() < finished.start()
+    ):
+        return {
+            "status": "inconclusive",
+            "reason": "incomplete_tlc_summary",
+            "summary": "Missing complete exhaustive BFS TLC summary.",
+            "mode": "incomplete",
+        }
+
+    generated, distinct = map(int, stats[0].groups())
+    if not 0 < distinct <= generated:
+        return {
+            "status": "inconclusive",
+            "reason": "empty_or_inconsistent_state_counts",
+            "summary": "Empty or inconsistent TLC state counts.",
+            "mode": "incomplete",
+        }
+
+    coverage: dict[str, int] = {}
+    for m in _TLC_COVERAGE_LINE.finditer(text):
+        act = m.group(1)
+        count_val = int(m.group(3) if m.group(3) is not None else m.group(2))
+        coverage[act] = coverage.get(act, 0) + count_val
+    for m in _TLC_SIMPLE_COVERAGE.finditer(text):
+        act = m.group(1)
+        if act not in coverage:
+            coverage[act] = int(m.group(2))
+
+    missing_or_zero: list[str] = []
+    for req_act in required_actions or []:
+        if coverage.get(req_act, 0) <= 0:
+            missing_or_zero.append(req_act)
+    if missing_or_zero:
+        return {
+            "status": "inconclusive",
+            "reason": "unreachable_action_or_missing_coverage",
+            "summary": f"Required actions unreached or unmeasured: {missing_or_zero}",
+            "mode": "exhaustive_bfs",
+            "generated": generated,
+            "distinct": distinct,
+            "action_coverage": coverage,
+            "missing_actions": missing_or_zero,
+        }
+
+    return {
+        "status": "pass",
+        "reason": "exhaustive_bfs_passed",
+        "summary": f"TLC exhaustive BFS completed: {distinct} distinct states ({generated} generated)",
+        "mode": "exhaustive_bfs",
+        "generated": generated,
+        "distinct": distinct,
+        "action_coverage": coverage,
+    }
+
+
+_SPURIOUS_CAUSES = frozenset(
+    {"abstraction_too_coarse", "driver_bug", "missing_nondeterministic_choice", "wrong_assumption"}
+)
+
+
+def classify_spurious_trace(
+    counterexample: list[dict],
+    replay_result: dict,
+    *,
+    cause: str | None = None,
+    real_defect_preserved: bool = False,
+) -> dict:
+    """Classify counterexample replay outcome without silently accepting un-reproduced traces."""
+    if replay_result.get("status") == "fail":
+        return {
+            "status": "reproduced",
+            "spurious": False,
+            "cause": None,
+            "refinement_allowed": False,
+            "counterexample": counterexample,
+            "replay": replay_result,
+        }
+    if cause is not None and cause not in _SPURIOUS_CAUSES:
+        raise ValueError(f"Unsupported spurious trace cause: {cause!r}")
+    return {
+        "status": "inconclusive",
+        "spurious": True,
+        "cause": cause or "unclassified",
+        "refinement_allowed": bool(cause == "abstraction_too_coarse" and real_defect_preserved),
+        "counterexample": counterexample,
+        "replay": replay_result,
+        "summary": "Model counterexample did not reproduce on target; classify before refining.",
     }
