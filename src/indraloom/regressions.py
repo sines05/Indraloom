@@ -14,7 +14,7 @@ from .journey import journey
 from .process import execute
 
 
-_SUPPORTED_KINDS = ("property", "stateful", "fault", "hypothesis", "journey")
+_SUPPORTED_KINDS = ("property", "stateful", "fault", "hypothesis", "journey", "alignment")
 
 
 def _regressions_dir(root: Path) -> Path:
@@ -259,6 +259,25 @@ def regression(check: dict, root: Path, out: Path) -> dict:
             elif kind == "hypothesis":
                 drv = _safe_rel(root, case["driver"], ".py")
                 res = _replay_hypothesis(drv, case["request"], root, case_out, timeout)
+            elif kind == "alignment":
+                from .assurance.alignment import run_alignment_case
+
+                req = case["request"]
+                drv = _safe_rel(root, case["driver"], ".py")
+                cand_argv = req.get("candidate") or [sys.executable, str(drv)]
+                res = run_alignment_case(
+                    req["reference"],
+                    cand_argv,
+                    req["case"],
+                    root,
+                    case_out,
+                    projection=req.get("projection"),
+                    normalizer=req.get("normalizer", "identity"),
+                    error_taxonomy=req.get("error_taxonomy"),
+                    effect_mode=req.get("effect_mode", "ordered"),
+                    seed=int(req.get("seed", 0)),
+                    timeout=timeout,
+                )
             else:
                 res = journey(
                     {"id": cid, "kind": "journey", "timeout": timeout, **case["request"]}, root, case_out

@@ -16,7 +16,9 @@ KINDS = {
     "calibration": ("calibration", "calibration"),
     "command": ("tools", "tool"),
     "junit": ("tools", "tool"),
-    **dict.fromkeys(("differential", "golden", "metamorphic", "mutation"), ("behavior", "behavior")),
+    **dict.fromkeys(
+        ("alignment", "differential", "golden", "metamorphic", "mutation"), ("behavior", "behavior")
+    ),
     **dict.fromkeys(("property", "stateful", "fault"), ("exploration", "explore")),
     **dict.fromkeys(("tlc", "lean", "z3"), ("formal", "formal")),
     "visual": ("design", "design"),
@@ -36,6 +38,7 @@ FIELDS = {
     "calibration": "argv positive negative fingerprint include",
     "command": "argv env stdin require sandbox",
     "junit": "argv env stdin expected_ids sandbox",
+    "alignment": "reference candidate cases projection normalizer error_taxonomy effect_mode seed",
     "differential": "reference candidate cases",
     "golden": "argv cases",
     "metamorphic": "argv cases",

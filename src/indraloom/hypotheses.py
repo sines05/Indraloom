@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import runpy
 import sys
 from tempfile import TemporaryDirectory
@@ -119,3 +120,126 @@ if __name__ == "__main__":
             sys.exit("Install indraloom[property] to run Hypothesis checks")
         raise
     target.write_text(json.dumps(answer), encoding="utf-8")
+
+
+def _divergence_class(res: dict) -> tuple[str | None, str]:
+    div = res.get("first_divergence") or {}
+    path = re.sub(r"\[\d+\]", "[*]", str(div.get("path", "")))
+    return res.get("reason"), path
+
+
+def shrink_sequence_case(
+    case: dict,
+    evaluator,
+    *,
+    precondition_fn=None,
+    max_steps: int = 200,
+) -> dict:
+    """Delta-debug a failing action sequence while preserving failure class and preconditions."""
+    initial = evaluator(case)
+    if initial.get("status") != "fail":
+        return {
+            "status": "inconclusive",
+            "reproducible": False,
+            "reason": "initial_case_did_not_fail",
+            "original": case,
+            "minimized": case,
+            "shrink_steps": 0,
+            "details": initial,
+        }
+
+    target_class = _divergence_class(initial)
+    best_case = deepcopy(case)
+    best_res = initial
+    steps = 0
+
+    def try_candidate(cand_case: dict) -> dict | None:
+        nonlocal steps
+        if steps >= max_steps:
+            return None
+        if precondition_fn is not None and not precondition_fn(cand_case):
+            return None
+        steps += 1
+        res = evaluator(cand_case)
+        if res.get("status") == "fail" and _divergence_class(res) == target_class:
+            return res
+        return None
+
+    actions = list(best_case.get("actions", []))
+    # First ddmin chunk removal while keeping >= 1 action when actions non-empty
+    n = 2
+    while len(actions) > 1 and steps < max_steps:
+        chunk_size = max(1, len(actions) // n)
+        reduced = False
+        for start in range(0, len(actions), chunk_size):
+            cand_actions = actions[:start] + actions[start + chunk_size :]
+            if not cand_actions:
+                continue
+            cand_case = {**best_case, "actions": cand_actions}
+            res = try_candidate(cand_case)
+            if res is not None:
+                actions = cand_actions
+                best_case = cand_case
+                best_res = res
+                reduced = True
+                n = max(2, n - 1)
+                break
+        if not reduced:
+            if n >= len(actions):
+                break
+            n = min(len(actions), n * 2)
+
+    # Second pass: try individual action removals
+    idx = 0
+    while idx < len(actions) and len(actions) > 1 and steps < max_steps:
+        cand_actions = actions[:idx] + actions[idx + 1 :]
+        cand_case = {**best_case, "actions": cand_actions}
+        res = try_candidate(cand_case)
+        if res is not None:
+            actions = cand_actions
+            best_case = cand_case
+            best_res = res
+        else:
+            idx += 1
+
+    # Third pass: shrink numeric amount fields if present
+    for pos, act in enumerate(best_case.get("actions", [])):
+        amt = act.get("amount")
+        if type(amt) is not int or amt <= 1:
+            continue
+        low, high = 1, amt
+        while low < high and steps < max_steps:
+            mid = (low + high) // 2
+            cand_case = deepcopy(best_case)
+            cand_case["actions"][pos]["amount"] = mid
+            res = try_candidate(cand_case)
+            if res is not None:
+                best_case = cand_case
+                best_res = res
+                high = mid
+            else:
+                low = mid + 1
+
+    # Reproducibility check on final shrunk counterexample
+    replay_res = evaluator(best_case)
+    if replay_res.get("status") != "fail":
+        return {
+            "status": "inconclusive",
+            "reproducible": False,
+            "reason": "non_reproducible_counterexample",
+            "original": case,
+            "minimized": best_case,
+            "divergence_class": list(target_class),
+            "first_divergence": best_res.get("first_divergence"),
+            "shrink_steps": steps,
+        }
+
+    return {
+        "status": "minimized",
+        "reproducible": True,
+        "original": case,
+        "minimized": best_case,
+        "divergence_class": list(target_class),
+        "first_divergence": replay_res.get("first_divergence"),
+        "shrink_steps": steps,
+    }

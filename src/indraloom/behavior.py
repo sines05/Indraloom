@@ -164,6 +164,10 @@ def _judge(check, case, runs):
 
 def behavior(check: dict, root: Path, out: Path) -> dict:
     """Validate all inputs before executing any command. Count cases, not processes."""
+    if check.get("kind") == "alignment":
+        from .assurance.alignment import alignment_check
+
+        return alignment_check(check, root, out)
     try:
         cases = _cases(check)
     except ValueError as exc:

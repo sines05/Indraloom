@@ -1,6 +1,15 @@
 """Indraloom 2.0 opt-in assurance modules (records, store, analysis, flow, domains, lifecycle, trace, mining, effects)."""
 
 from .analyze import AnalysisLimits, Analyzer, PythonASTAnalyzer, analyze_project, run_external_analyzer
+from .alignment import (
+    ProjectionError,
+    alignment_check,
+    compare_effects,
+    project_initial_state,
+    project_observation,
+    run_alignment,
+    run_alignment_case,
+)
 from .assess import POLICY_RULES_VERSION, assess_risk
 from .discover import discover_invariants, load_intent_sources
 from .domains import AbsVal, Interval, interpret_function
@@ -47,6 +56,7 @@ from .records import (
     validate_graph,
     validate_record,
 )
+from .refinement import check_refinement, import_itf_trace, validate_versioned_mapping
 from .relations import (
     MetamorphicRelation,
     make_recovery_sut,
@@ -91,6 +101,7 @@ __all__ = [
     "MANIFEST_SCHEMA",
     "MetamorphicRelation",
     "POLICY_RULES_VERSION",
+    "ProjectionError",
     "PythonASTAnalyzer",
     "RECORD_TYPES",
     "SCHEMA_VERSION",
@@ -98,13 +109,16 @@ __all__ = [
     "TracedFakeTransport",
     "TracedSQLiteConnection",
     "VirtualClock",
+    "alignment_check",
     "analyze_project",
     "approve_invariant",
     "assess_risk",
     "build_cfg",
     "build_reverse_index",
     "canonicalize_record",
+    "check_refinement",
     "classify_external_operations",
+    "compare_effects",
     "compute_def_use",
     "compute_dominators",
     "compute_freshness",
@@ -118,6 +132,7 @@ __all__ = [
     "explain_paths",
     "find_sccs",
     "import_historical_bugs",
+    "import_itf_trace",
     "import_otel_spans",
     "interpret_function",
     "load_assurance_manifest",
@@ -130,12 +145,16 @@ __all__ = [
     "mine_invariants",
     "normalize_recovery_observation",
     "normalize_rel_path",
+    "project_initial_state",
+    "project_observation",
     "reconcile_effects",
     "record_digest",
     "recovery_idempotence_relation",
     "redact_text",
     "reject_candidate",
     "review_candidate",
+    "run_alignment",
+    "run_alignment_case",
     "run_cegis_loop",
     "run_external_analyzer",
     "run_metamorphic",
@@ -152,5 +171,6 @@ __all__ = [
     "validate_graph",
     "validate_record",
     "validate_trace",
+    "validate_versioned_mapping",
     "verify_approval",
 ]
