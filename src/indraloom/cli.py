@@ -188,7 +188,9 @@ def parser():
     as_cmd = commands.add_parser("assess", help="read-only monotone risk assessment and obligation routing")
     as_cmd.add_argument("--task", default="")
     as_cmd.add_argument("--base")
-    inv_cmd = commands.add_parser("invariants", help="read-only invariant discovery and inspection")
+    inv_cmd = commands.add_parser(
+        "invariants", help="invariant discovery, proposal, review, formalization, and verification"
+    )
     inv_sub = inv_cmd.add_subparsers(dest="inv_action", required=True)
     inv_d = inv_sub.add_parser("discover", help="propose candidate invariants without writing files")
     inv_d.add_argument("--requirements", type=Path)
@@ -196,6 +198,42 @@ def parser():
     inv_sub.add_parser("list", help="list stored approved invariants")
     inv_s = inv_sub.add_parser("show", help="show one stored invariant by ID")
     inv_s.add_argument("id")
+    inv_p = inv_sub.add_parser("propose", help="propose a candidate invariant record (preview by default)")
+    inv_p.add_argument("--id", required=True)
+    inv_p.add_argument("--category", default="safety")
+    inv_p.add_argument("--severity", default="critical")
+    inv_p.add_argument("--scope", required=True)
+    inv_p.add_argument("--predicate", required=True)
+    inv_p.add_argument("--derived-from", required=True)
+    inv_p.add_argument("--owner", required=True)
+    inv_p.add_argument("--harm", default="Unspecified invariant violation harm")
+    inv_p.add_argument("--var", action="append", default=["state"])
+    inv_p.add_argument("--transition", action="append", default=["step"])
+    inv_p.add_argument("--assumption", action="append", default=[])
+    inv_p.add_argument("--exclude", action="append", default=[])
+    inv_p.add_argument("--author", default="coding-agent")
+    inv_p.add_argument("--write", action="store_true")
+    inv_r = inv_sub.add_parser("review", help="review a proposed candidate invariant (blocks self-approval)")
+    inv_r.add_argument("--candidate", type=Path, required=True)
+    inv_r.add_argument("--reviewer", required=True)
+    inv_r.add_argument("--decision", choices=("approve", "reject"), required=True)
+    inv_r.add_argument("--rationale", required=True)
+    inv_r.add_argument("--write", action="store_true")
+    inv_c = inv_sub.add_parser(
+        "challenge", help="run SMT/AST specification quality challenge on structured spec JSON"
+    )
+    inv_c.add_argument("--spec", type=Path, required=True)
+    inv_f = inv_sub.add_parser(
+        "formalize", help="generate deterministic formalization packet/skeleton (no LLM)"
+    )
+    inv_f.add_argument("--id", required=True)
+    inv_f.add_argument("--backend", choices=("lean", "tlc"), required=True)
+    inv_f.add_argument("--out", type=Path)
+    inv_f.add_argument("--write", action="store_true")
+    inv_v = inv_sub.add_parser("verify", help="verify invariants via independent core.run gate")
+    inv_v.add_argument("--base")
+    inv_v.add_argument("-j", "--jobs", type=int, default=1)
+    inv_v.add_argument("--policy-pin")
     commands.add_parser("mcp", help="serve discovery and planning via stdio")
     return p
 
@@ -473,6 +511,8 @@ def dispatch(a):
         return assess_risk(root, base=a.base, task=a.task)
     if cmd == "invariants":
         from .assurance.discover import discover_invariants, load_intent_sources
+        from .assurance.lifecycle import reject_candidate, review_candidate, submit_candidate
+        from .assurance.records import SCHEMA_VERSION, loads_strict, record_digest
         from .assurance.store import AssuranceStore
 
         store = AssuranceStore(root)
@@ -498,10 +538,129 @@ def dispatch(a):
                     for r in recs
                 ],
             }
-        recs = [r for r in store.load_approved_records("invariants") if r["id"] == a.id]
-        if not recs:
-            raise ValueError(f"Unknown invariant ID: {a.id}")
-        return max(recs, key=lambda r: r["revision"])
+        if a.inv_action == "show":
+            recs = [r for r in store.load_approved_records("invariants") if r["id"] == a.id]
+            if not recs:
+                raise ValueError(f"Unknown invariant ID: {a.id}")
+            return max(recs, key=lambda r: r["revision"])
+        if a.inv_action == "propose":
+            cand = {
+                "schema": SCHEMA_VERSION,
+                "type": "invariant",
+                "id": a.id,
+                "revision": 1,
+                "subject": a.scope,
+                "producer": {"name": a.author, "version": "2.0"},
+                "source_refs": [],
+                "body": {
+                    "category": a.category,
+                    "severity": a.severity,
+                    "variables": list(a.var),
+                    "transitions": list(a.transition),
+                    "predicate_ref": a.predicate,
+                    "assumptions": list(a.assumption),
+                    "scope": a.scope,
+                    "excludes": list(a.exclude),
+                    "harm": a.harm,
+                    "owner": a.owner,
+                    "state": "proposed",
+                },
+                "links": [
+                    {
+                        "edge": "derived_from",
+                        "target_id": a.derived_from,
+                        "target_revision": 1,
+                        "target_digest": None,
+                    }
+                ],
+            }
+            rec = submit_candidate(cand)
+            rec["digest"] = record_digest(rec)
+            out_path = root / ".indraloom" / "lab" / "candidates" / f"{rec['id']}.json"
+            if a.write:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+            return {
+                "status": "written" if a.write else "preview",
+                "path": out_path.relative_to(root).as_posix(),
+                "record": rec,
+            }
+        if a.inv_action == "review":
+            cand_path = a.candidate if a.candidate.is_absolute() else (root / a.candidate)
+            resolved_cand = cand_path.resolve(strict=True)
+            if not resolved_cand.is_relative_to(root):
+                raise ValueError("Candidate path must stay inside project root")
+            cand = loads_strict(resolved_cand.read_bytes())
+            author = cand.get("producer", {}).get("name", "")
+            if author and a.reviewer.strip() == str(author).strip():
+                raise ValueError("Independent review forbids reviewer == author self-approval")
+            if a.decision == "approve":
+                reviewed = review_candidate(cand, reviewer=a.reviewer, note=a.rationale)
+            else:
+                reviewed = reject_candidate(cand, reviewer=a.reviewer, reason=a.rationale)
+            reviewed["digest"] = record_digest(reviewed)
+            out_path = (
+                root / ".indraloom" / "lab" / "reviews" / f"{reviewed['id']}-r{reviewed['revision']}.json"
+            )
+            if a.write:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(reviewed, indent=2) + "\n", encoding="utf-8")
+            return {
+                "status": "written" if a.write else "preview",
+                "decision": a.decision,
+                "path": out_path.relative_to(root).as_posix(),
+                "record": reviewed,
+            }
+        if a.inv_action == "challenge":
+            from .formal import evaluate_spec_quality
+
+            spec_path = a.spec if a.spec.is_absolute() else (root / a.spec)
+            resolved_spec = spec_path.resolve(strict=True)
+            if not resolved_spec.is_relative_to(root):
+                raise ValueError("Spec path must stay inside project root")
+            spec = loads_strict(resolved_spec.read_bytes())
+            with tempfile.TemporaryDirectory(prefix="indraloom-chal-") as tmp_dir:
+                return evaluate_spec_quality(spec, root, Path(tmp_dir))
+        if a.inv_action == "formalize":
+            safe_id = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in a.id)
+            if a.backend == "lean":
+                skeleton = (
+                    f"-- Deterministic Lean 4 scaffold for invariant {a.id} (requires human/agent proof)\n"
+                    f"theorem {safe_id}_safety : True := by\n"
+                    "  trivial\n\n"
+                    f"#print {safe_id}_safety\n"
+                    f"#print axioms {safe_id}_safety\n"
+                )
+                ext = ".lean"
+            else:
+                skeleton = (
+                    f"---- MODULE {safe_id} ----\n"
+                    "EXTENDS Naturals\n"
+                    "VARIABLES state\n"
+                    "Init == state = 0\n"
+                    "Next == state' = state\n"
+                    "Spec == Init /\\ [][Next]_<<state>>\n"
+                    "====\n"
+                )
+                ext = ".tla"
+            default_rel = Path(".indraloom/lab/formalize") / f"{safe_id}{ext}"
+            out_rel = a.out if a.out is not None else default_rel
+            out_path = (root / out_rel).resolve()
+            if not out_path.is_relative_to(root):
+                raise ValueError("Formalize --out path must remain inside project root")
+            if a.write:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(skeleton, encoding="utf-8")
+            return {
+                "status": "written" if a.write else "preview",
+                "backend": a.backend,
+                "id": a.id,
+                "path": out_path.relative_to(root).as_posix(),
+                "skeleton": skeleton,
+                "llm_called": False,
+            }
+        if a.inv_action == "verify":
+            return run(root, a.base, a.jobs, policy_pin=a.policy_pin)
     if cmd == "mcp":
         from .mcp import serve
 
@@ -524,13 +683,20 @@ def main(argv=None):
         if result is None:
             return 0
         status = "pass"
-        if args.command in ("run", "verify"):
+        if args.command in ("run", "verify") or (
+            args.command == "invariants" and args.inv_action == "verify"
+        ):
             status = result["decision"]["status"]
+        elif args.command == "invariants" and args.inv_action == "challenge":
+            status = result["status"]
         elif args.command in ("bench", "replay", "hook", "doctor", "setup", "eval"):
             status = result["status"]
         elif args.command == "lab":
             status = result["result"]["status"]
-        if not args.json and args.command in ("run", "verify"):
+        if not args.json and (
+            args.command in ("run", "verify")
+            or (args.command == "invariants" and args.inv_action == "verify")
+        ):
             for e in result["evidence"]:
                 print(
                     f"{e['status'].upper():12} {e['id']} ({e['kind']}, n={e['count']}): {e['summary'][:240]}"
@@ -549,3 +715,7 @@ def main(argv=None):
         return 2
     except KeyboardInterrupt:
         return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

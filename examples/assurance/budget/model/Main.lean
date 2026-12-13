@@ -1,4 +1,8 @@
-/- Cedar-style executable entrypoint sharing the exact verified `Budget.stepWithRetry` definitions. -/
+/- Cedar-style executable entrypoint sharing the verified `Budget.stepWithRetry` definitions.
+   Reads line-oriented protocol from stdin:
+     Line 1: "<limit> <used> <reserved>"
+     Following lines: "<reserve|commit|release> <id> <amount>"
+   Emits schema=1 JSON alignment observations on stdout. -/
 import Budget
 
 open Budget
@@ -6,16 +10,52 @@ open Budget
 def renderState (s : State) : String :=
   s!"\{\"limit\":{s.limit},\"used\":{s.used},\"reserved\":{s.reserved}}"
 
-def runFromLines (lines : List String) : String :=
+def parseAction? (op : String) (amt : Nat) : Option Action :=
+  match op with
+  | "reserve" => some (.reserve amt)
+  | "commit" => some (.commit amt)
+  | "release" => some (.release amt)
+  | _ => none
+
+def renderObs (id : String) (accepted : Bool) (err : Option String) (s : State) : String :=
+  let accStr := if accepted then "true" else "false"
+  let errJson := match err with
+    | some msg => s!"\"{msg}\""
+    | none => "null"
+  s!"\{\"id\":\"{id}\",\"accepted\":{accStr},\"error\":{errJson},\"state\":{renderState s},\"effects\":[]}"
+
+def stepLines (s : State) (seen : List (String × Action × Bool)) : List String → List String
+  | [] => []
+  | raw :: rest =>
+    let line := raw.trim
+    if line.isEmpty then
+      stepLines s seen rest
+    else
+      match line.splitOn " " with
+      | [op, id, amtStr] =>
+        match amtStr.toNat?, parseAction? op (amtStr.toNat?.getD 0) with
+        | some _, some act =>
+          let (s', accepted, seen') := stepWithRetry seen id s act
+          renderObs id accepted none s' :: stepLines s' seen' rest
+        | _, _ =>
+          renderObs id false (some "UNSUPPORTED_OR_INVALID_ACTION") s :: stepLines s seen rest
+      | _ =>
+        renderObs "malformed" false (some "MALFORMED_ACTION_LINE") s :: stepLines s seen rest
+
+def runProtocol (raw : String) : String :=
+  let lines := raw.splitOn "\n"
   match lines with
-  | limitLine :: _ =>
-    let limit := limitLine.trim.toNat!
-    let init : State := { limit := limit, used := 0, reserved := 0 }
-    renderState init
-  | [] => renderState { limit := 0, used := 0, reserved := 0 }
+  | header :: actions =>
+    let init : State := match header.trim.splitOn " " with
+      | [l, u, r] => { limit := l.toNat?.getD 0, used := u.toNat?.getD 0, reserved := r.toNat?.getD 0 }
+      | _ => { limit := 0, used := 0, reserved := 0 }
+    let obsList := String.intercalate "," (stepLines init [] actions)
+    s!"\{\"schema\":1,\"initial\":{renderState init},\"observations\":[{obsList}]}"
+  | [] =>
+    let zero : State := { limit := 0, used := 0, reserved := 0 }
+    s!"\{\"schema\":1,\"initial\":{renderState zero},\"observations\":[]}"
 
 def main : IO Unit := do
   let stdin ← IO.getStdin
   let raw ← stdin.readToEnd
-  let out := runFromLines (raw.splitOn "\n")
-  IO.println out
+  IO.println (runProtocol raw)

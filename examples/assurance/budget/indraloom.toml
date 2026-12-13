@@ -1,0 +1,57 @@
+version = 2
+
+[assurance]
+manifest = "assurance/manifest.json"
+mode = "enforce"
+
+[[checks]]
+id = "bud-1"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "bud-1"]
+
+[[checks]]
+id = "bud-2"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "bud-2"]
+
+[[checks]]
+id = "bud-3"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "bud-3"]
+
+[[checks]]
+id = "bud-4"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "bud-4"]
+
+[[checks]]
+id = "neg-bud-1"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "neg-bud-1"]
+
+[[checks]]
+id = "budget-alignment"
+kind = "alignment"
+reference = ["python3", "reference_driver.py"]
+candidate = ["python3", "candidate_driver.py"]
+seed = 7
+
+[[checks.cases]]
+case_id = "budget-conservation-and-settle"
+seed = 7
+initial = { limit = 100, used = 10, reserved = 0 }
+actions = [
+  { id = "a1", op = "reserve", amount = 60 },
+  { id = "a2", op = "commit", amount = 25 },
+  { id = "a3", op = "release", amount = 15 },
+  { id = "a4", op = "reserve", amount = 60 }
+]
+
+[[checks.cases]]
+case_id = "double-reserve"
+seed = 7
+initial = { limit = 100, used = 20, reserved = 30 }
+actions = [
+  { id = "r1", op = "reserve", amount = 40 },
+  { id = "r2", op = "reserve", amount = 20 }
+]

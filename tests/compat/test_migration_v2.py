@@ -95,6 +95,12 @@ class MigrationAndReleaseReadinessTests(unittest.TestCase):
         self.assertNotIn("assurance", r_back["decision"])
 
     def test_consumer_vertical_slices_recovery_and_ports_replay_cleanly(self):
+        bud_copy = self.work / "budget"
+        shutil.copytree(ROOT / "examples/assurance/budget", bud_copy)
+        bud_res = run(bud_copy)
+        self.assertEqual(bud_res["decision"]["status"], "pass", bud_res)
+        self.assertEqual(bud_res["decision"]["assurance"]["failed_obligations"], [])
+
         rec_copy = self.work / "recovery"
         shutil.copytree(ROOT / "examples/assurance/recovery", rec_copy)
         rec_res = run(rec_copy)

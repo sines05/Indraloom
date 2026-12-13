@@ -1,0 +1,56 @@
+{
+  "schema": "indraloom.assurance.manifest/v2",
+  "requirements_file": "requirements.json",
+  "requirements": ["REQ-BUD-1", "REQ-BUD-2", "REQ-BUD-3", "REQ-BUD-4"],
+  "invariants": ["INV-BUD-1", "INV-BUD-2", "INV-BUD-3", "INV-BUD-4"],
+  "obligations": [
+    {
+      "id": "O-BUD-1",
+      "requirement_id": "REQ-BUD-1",
+      "invariant_id": "INV-BUD-1",
+      "method": "alignment+property",
+      "scope": "full",
+      "checks": ["bud-1", "budget-alignment"],
+      "witnesses": ["init-valid", "step-preserves", "double-reserve-rejected"],
+      "negative_controls": ["neg-bud-1"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-BUD-2",
+      "requirement_id": "REQ-BUD-2",
+      "invariant_id": "INV-BUD-2",
+      "method": "boundary",
+      "scope": "full",
+      "checks": ["bud-2"],
+      "witnesses": ["boundary-exact-fit", "boundary-plus-one-reject"],
+      "negative_controls": ["neg-bud-1"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-BUD-3",
+      "requirement_id": "REQ-BUD-3",
+      "invariant_id": "INV-BUD-3",
+      "method": "conservation",
+      "scope": "full",
+      "checks": ["bud-3"],
+      "witnesses": ["commit-conservation", "release-returns-capacity"],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-BUD-4",
+      "requirement_id": "REQ-BUD-4",
+      "invariant_id": "INV-BUD-4",
+      "method": "idempotency",
+      "scope": "full",
+      "checks": ["bud-4"],
+      "witnesses": ["idempotent-replay", "payload-conflict-rejected"],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": false
+    }
+  ]
+}
