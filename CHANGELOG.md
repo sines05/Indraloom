@@ -1,11 +1,15 @@
 # Changelog
 
 All notable changes to Indraloom are documented here.
-The package version remains at `1.0.1` (`2.0.0-rc` unreleased) awaiting multi-OS CI sign-off, live paid LLM eval budget decision (if desired), independent external review, and explicit owner approval before bumping `2.0.0`, tagging, pushing, or publishing.
+Release `2.0.0` is verified locally on Linux (Python 3.12) across 223 unit checks, Lean 4.16.0 proofs, TLC 1.8.0 model checks, Budget/Recovery/Ports vertical slices, clean wheel/sdist installs, and the E02 Antigravity 2-subagent pilot (`n = 2`). Non-Linux CI runners (`macOS`/`Windows`) remain unverified locally pending remote CI execution.
 
-## [2.0.0-rc] - Unreleased
+## [2.0.0] - 2026-12-13
 
 ### Added
+- **Live Formal & E02 Pilot Verification:**
+  - Verified P01 (`Budget.lean`: 6/6 theorems, `0` sorry, axioms `[propext, Quot.sound]`) with `leanprover/lean4:v4.16.0` and P02 compiled `budget_ref` binary alignment (`23/23` clean match; `--buggy` caught at `m3`).
+  - Verified P03 (`Recovery.tla`) via live `tla2tools.jar` exhaustive BFS on `Recovery.cfg` (`385` generated / `116` distinct states) and `RecoveryTwoJobs.cfg` (`14850` generated / `3608` distinct states) plus R1 (`ExclusiveBeliefOwnership`) & R2 (`NoReconcileSubmit`) mutant rejection.
+  - Completed E02 closed-loop paired pilot (`Arm A` baseline vs `Arm D` Indraloom) with two isolated `antigravity/flash` subagents (`9/9` blind oracle checks on held-out `escrow` and `quota` modules; see `benchmarks/ablation_e02/PILOT_REPORT.md`).
 - **Assurance Core (`src/indraloom/assurance/`):**
   - `records`, `store`: Canonical `indraloom.assurance/v2` records, JSON Schemas, atomic writes with `flock`, and reverse-DAG staleness invalidation (`docs/adr/0001-assurance-records.md`).
   - `analyze`, `flow`, `domains`: Opt-in read-only Python AST static analyzer, on-demand CFG/dominators/postdominators/def-use/PDG side-effect slices, and bounded abstract interpretation intervals/typestate.

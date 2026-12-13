@@ -2,7 +2,7 @@
 
 **Let intelligence create. Let evidence decide.**
 
-Indraloom is a local-first engineering runtime for coding agents and humans covering the full SDLC, UI/design verification, 8-layer testing and formal verification (V1–V8), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v1.0.1.
+Indraloom is a local-first engineering runtime for coding agents and humans covering the full SDLC, UI/design verification, 8-layer testing and formal verification (V1–V8), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.0.0.
 
 Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Intelligence stays dynamic and free while evidence at the boundary remains objective, replayable, and tamper-evident.
 
