@@ -18,10 +18,11 @@ _SUPPORTED_KINDS = ("property", "stateful", "fault", "hypothesis", "journey", "a
 
 
 def _regressions_dir(root: Path) -> Path:
-    path = root / ".indraloom" / "regressions"
-    if path.resolve() != path:
-        raise ValueError("Refusing symlink in regressions directory")
-    return path
+    from .storage import resolve_write_target
+
+    return resolve_write_target(
+        root, category="regressions", rel_path="case.json", write_class="internal"
+    ).parent
 
 
 def _safe_rel(root: Path, rel: str, suffix: str | None = None) -> Path:
@@ -73,7 +74,9 @@ def _extract_from_run(
 
 
 def _extract_from_lab(root: Path, lab_id: str) -> tuple[str, str, str, dict, str]:
-    lab_dir = root / ".indraloom" / "lab"
+    from .storage import runtime_subdir
+
+    lab_dir = runtime_subdir(root, "lab")
     if lab_dir.resolve() != lab_dir or not lab_dir.is_dir():
         raise ValueError("No lab runs available")
     if lab_id == "latest":
@@ -123,8 +126,11 @@ def crystallize(
     manual: dict | None = None,
     note: str = "",
     overwrite: bool = False,
+    task_id: str | None = None,
 ) -> dict:
-    """Persist a failing counterexample or scenario under .indraloom/regressions/."""
+    """Persist a failing counterexample or scenario under .indraloom/regressions/ or external storage."""
+    from .storage import ExternalArtifactStore, resolve_write_target
+
     root = root.resolve()
     if manual is not None:
         kind = manual.get("kind")
@@ -146,12 +152,15 @@ def crystallize(
     else:
         _safe_rel(root, driver, ".py")
 
-    reg_dir = _regressions_dir(root)
-    reg_dir.mkdir(parents=True, exist_ok=True)
     slug = identifier(name) if name else _slugify(f"{source_check}-{created_from}")
-    target = reg_dir / f"{slug}.json"
+    target = resolve_write_target(
+        root, category="regressions", rel_path=f"{slug}.json", write_class="internal"
+    )
+    reg_dir = target.parent
+    reg_dir.mkdir(parents=True, exist_ok=True)
     if target.exists() and not overwrite:
-        raise ValueError(f"Regression already exists: {target.relative_to(root).as_posix()}")
+        disp = target.relative_to(root).as_posix() if target.is_relative_to(root) else str(target)
+        raise ValueError(f"Regression already exists: {disp}")
 
     record = {
         "version": 1,
@@ -165,10 +174,19 @@ def crystallize(
     if note.strip():
         record["note"] = note.strip()
 
+    record_text = json.dumps(record, indent=2, allow_nan=False) + "\n"
     tmp = reg_dir / f"{slug}.tmp"
-    tmp.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.write_text(record_text, encoding="utf-8")
     tmp.replace(target)
-    return {"id": slug, "path": target.relative_to(root).as_posix(), "kind": kind}
+    if target.is_relative_to(root):
+        return {"id": slug, "path": target.relative_to(root).as_posix(), "kind": kind}
+    stored = ExternalArtifactStore(root).put(
+        task_id=task_id or f"regression-{slug}",
+        kind="regression",
+        name=f"{slug}.json",
+        data=record_text,
+    )
+    return {"id": slug, "path": stored["ref"], "external_path": str(target), "kind": kind}
 
 
 def _replay_hypothesis(driver: Path, case: dict, root: Path, out: Path, timeout: float) -> dict:
@@ -184,11 +202,14 @@ def _replay_hypothesis(driver: Path, case: dict, root: Path, out: Path, timeout:
         "    raise TypeError('property(data) must return bool')\n"
         "print(json.dumps({'ok': res}))\n"
     )
+    from .storage import current_isolated_env
+
     run = execute(
         [sys.executable, "-I", "-c", script],
         root,
         out,
         timeout=timeout,
+        env=current_isolated_env(),
         stdin=json.dumps([str(driver), case], allow_nan=False),
     )
     if run["timed_out"] or run["error"] or run["code"] != 0:
@@ -219,15 +240,20 @@ def regression(check: dict, root: Path, out: Path) -> dict:
     try:
         if not isinstance(corpus_rel, str) or not corpus_rel.strip() or ".." in Path(corpus_rel).parts:
             raise ValueError("Expected project-relative corpus path")
-        corpus_path = (root / corpus_rel).resolve()
-        if not corpus_path.is_relative_to(root):
-            raise ValueError("Corpus path escapes project root")
+        if corpus_rel == ".indraloom/regressions":
+            corpus_path = _regressions_dir(root).resolve()
+            if not corpus_path.exists() and (root / corpus_rel).exists():
+                corpus_path = (root / corpus_rel).resolve()
+        else:
+            corpus_path = (root / corpus_rel).resolve()
+            if not corpus_path.is_relative_to(root):
+                raise ValueError("Corpus path escapes project root")
         if not corpus_path.exists():
             return dict(status="inconclusive", count=0, summary="No regression corpus found", details={})
         if corpus_path.is_file():
             files = [corpus_path]
         elif corpus_path.is_dir():
-            if corpus_path != (root / corpus_rel):
+            if corpus_rel != ".indraloom/regressions" and corpus_path != (root / corpus_rel):
                 raise ValueError("Refusing symlink in corpus directory")
             files = sorted(p for p in corpus_path.glob("*.json") if p.is_file() and not p.is_symlink())
         else:

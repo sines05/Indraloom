@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Adaptive SDLC Route v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "workflows",
+    "stages",
+    "risk",
+    "deliverable",
+    "verification_applicability",
+    "required_stages",
+    "optional_stages",
+    "skipped_stages",
+    "parallel_groups",
+    "review_policy",
+    "required_evidence",
+    "replan_conditions",
+    "reasons",
+    "context_digest",
+    "route_digest"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.route/v1" },
+    "workflows": { "type": "array", "items": { "type": "string" } },
+    "stages": { "type": "array", "items": { "type": "object" } },
+    "risk": { "enum": ["read_only", "low", "medium", "high", "critical"] },
+    "deliverable": { "enum": ["answer_only", "research_note", "patch_ready", "release_ready"] },
+    "verification_applicability": { "enum": ["required", "not_applicable"] },
+    "required_stages": { "type": "array", "items": { "type": "string" } },
+    "optional_stages": { "type": "array", "items": { "type": "string" } },
+    "skipped_stages": { "type": "array", "items": { "type": "object" } },
+    "parallel_groups": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+    "review_policy": { "type": "object" },
+    "required_evidence": { "type": "array", "items": { "type": "string" } },
+    "replan_conditions": { "type": "array", "items": { "type": "string" } },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "context_digest": { "type": "string" },
+    "route_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

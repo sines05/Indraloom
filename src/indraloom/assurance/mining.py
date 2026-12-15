@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from itertools import combinations
 import json
+import math
 from pathlib import Path
 import re
 
@@ -11,103 +12,210 @@ from ..config import identifier
 from ..eval_bench import load_dataset
 from ..regressions import crystallize
 from .records import loads_strict
+from .relations import type_preserving_equal, type_preserving_key
 
 
 def _is_num(v: object) -> bool:
-    return type(v) in (int, float)
+    return type(v) in (int, float) and (type(v) is int or math.isfinite(v))
+
+
+def _raw_state(sample: dict) -> dict | None:
+    if isinstance(sample.get("after"), dict):
+        return sample["after"]
+    if isinstance(sample.get("state"), dict):
+        return sample["state"]
+    return None
 
 
 def _state_vars(sample: dict) -> dict[str, int | float]:
-    src = sample.get("after") or sample.get("state") or {}
+    src = _raw_state(sample) or {}
     return {k: v for k, v in src.items() if isinstance(k, str) and _is_num(v)}
+
+
+def _missing_required_fields(pred: dict, sample: dict) -> list[str]:
+    tpl = pred["template"]
+    src = _raw_state(sample)
+    raw_before = sample.get("before")
+    raw_after = sample.get("after")
+
+    if tpl in ("constant", "bounds"):
+        if src is None:
+            return ["after/state"]
+        var = pred["var"]
+        return [] if (var in src and src[var] is not None) else [var]
+    if tpl == "pairwise":
+        if src is None:
+            return ["after/state"]
+        return [k for k in (pred["left"], pred["right"]) if k not in src or src[k] is None]
+    if tpl == "linear_conservation":
+        if src is None:
+            return ["after/state"]
+        req = [pred["left"], pred["right"]]
+        if pred.get("rhs_var") is not None:
+            req.append(pred["rhs_var"])
+        return [k for k in req if k not in src or src[k] is None]
+    if tpl == "order":
+        var = pred["var"]
+        missing: list[str] = []
+        if not isinstance(raw_before, dict) or var not in raw_before or raw_before[var] is None:
+            missing.append(f"before.{var}")
+        if not isinstance(raw_after, dict) or var not in raw_after or raw_after[var] is None:
+            missing.append(f"after.{var}")
+        return missing
+    if tpl == "no_op":
+        var = pred["var"]
+        delta = sample.get("delta")
+        if isinstance(delta, dict) and var in delta and delta[var] is not None:
+            return []
+        missing = []
+        if not isinstance(raw_before, dict) or var not in raw_before or raw_before[var] is None:
+            missing.append(f"before.{var}")
+        if not isinstance(raw_after, dict) or var not in raw_after or raw_after[var] is None:
+            missing.append(f"after.{var}")
+        return missing
+    if tpl == "pre_post":
+        missing = []
+        if "accepted" not in sample or type(sample.get("accepted")) is not bool:
+            missing.append("accepted")
+        if not isinstance(raw_before, dict):
+            missing.append("before")
+        if not isinstance(raw_after, dict):
+            missing.append("after")
+        return missing
+    if tpl == "uniqueness":
+        return [] if isinstance(sample.get("active_owners"), list) else ["active_owners"]
+    return []
 
 
 def _eval_predicate(pred: dict, sample: dict) -> bool:
     tpl = pred["template"]
+    raw_src = _raw_state(sample) or {}
     vals = _state_vars(sample)
     raw_before = sample.get("before")
     raw_after = sample.get("after")
-    before = {k: v for k, v in (raw_before or {}).items() if _is_num(v)}
-    after = {k: v for k, v in (raw_after or {}).items() if _is_num(v)}
+    before = (
+        {k: v for k, v in (raw_before or {}).items() if _is_num(v)} if isinstance(raw_before, dict) else {}
+    )
+    after = {k: v for k, v in (raw_after or {}).items() if _is_num(v)} if isinstance(raw_after, dict) else {}
 
     if tpl == "constant":
         var = pred["var"]
-        return var in vals and vals[var] == pred["value"]
+        return var in raw_src and type_preserving_equal(raw_src[var], pred["value"])
     if tpl == "bounds":
         var = pred["var"]
         return var in vals and pred["min"] <= vals[var] <= pred["max"]
     if tpl == "pairwise":
         a, b, op = pred["left"], pred["right"], pred["op"]
-        if a not in vals or b not in vals:
+        if a not in raw_src or b not in raw_src:
             return True
+        if op == "==":
+            return type_preserving_equal(raw_src[a], raw_src[b])
+        if a not in vals or b not in vals:
+            return False
         if op == "<=":
             return vals[a] <= vals[b]
         if op == "<":
             return vals[a] < vals[b]
-        return vals[a] == vals[b]
+        return type_preserving_equal(vals[a], vals[b])
     if tpl == "linear_conservation":
         a, b, c = pred["left"], pred["right"], pred.get("rhs_var")
-        if a not in vals or b not in vals:
+        if a not in raw_src or b not in raw_src or (c is not None and c not in raw_src):
             return True
+        if a not in vals or b not in vals:
+            return False
         if c is not None:
             if c not in vals:
-                return True
+                return False
             if pred["op"] == "<=":
                 return vals[a] + vals[b] <= vals[c]
-            return vals[a] + vals[b] == vals[c]
-        return vals[a] + vals[b] == pred["rhs_const"]
+            return type_preserving_equal(vals[a] + vals[b], vals[c])
+        return type_preserving_equal(vals[a] + vals[b], pred["rhs_const"])
     if tpl == "order":
         var, d = pred["var"], pred["dir"]
-        if var not in before or var not in after:
+        if not isinstance(raw_before, dict) or not isinstance(raw_after, dict):
             return True
+        if var not in raw_before or var not in raw_after:
+            return True
+        if var not in before or var not in after:
+            return False
         return after[var] >= before[var] if d == "non_decreasing" else after[var] <= before[var]
     if tpl == "pre_post":
         if sample.get("accepted") is False and isinstance(raw_before, dict) and isinstance(raw_after, dict):
-            return raw_before == raw_after
+            return type_preserving_equal(raw_before, raw_after)
         return True
     if tpl == "no_op":
         delta = sample.get("delta") or {}
         var = pred["var"]
-        if var in delta and _is_num(delta[var]):
+        if isinstance(delta, dict) and var in delta:
+            if not _is_num(delta[var]):
+                return False
             return delta[var] == 0
-        if var in before and var in after:
-            return after[var] == before[var]
+        if (
+            isinstance(raw_before, dict)
+            and isinstance(raw_after, dict)
+            and var in raw_before
+            and var in raw_after
+        ):
+            return type_preserving_equal(raw_after[var], raw_before[var])
         return True
     if tpl == "uniqueness":
         owners = sample.get("active_owners")
         if isinstance(owners, list):
-            return len(set(owners)) <= 1
+            return len({type_preserving_key(o) for o in owners}) <= 1
         return True
     return True
 
 
 def _is_applicable(pred: dict, sample: dict) -> bool:
+    if _missing_required_fields(pred, sample):
+        return False
     tpl = pred["template"]
-    vals = _state_vars(sample)
-    raw_before = sample.get("before")
-    raw_after = sample.get("after")
-    before = {k: v for k, v in (raw_before or {}).items() if _is_num(v)}
-    after = {k: v for k, v in (raw_after or {}).items() if _is_num(v)}
-    if tpl in ("constant", "bounds"):
-        return pred["var"] in vals
-    if tpl == "pairwise":
-        return pred["left"] in vals and pred["right"] in vals
-    if tpl == "linear_conservation":
-        c = pred.get("rhs_var")
-        return pred["left"] in vals and pred["right"] in vals and (c is None or c in vals)
-    if tpl == "order":
-        return pred["var"] in before and pred["var"] in after
     if tpl == "pre_post":
-        return (
-            sample.get("accepted") is False and isinstance(raw_before, dict) and isinstance(raw_after, dict)
-        )
-    if tpl == "no_op":
-        delta = sample.get("delta") or {}
-        var = pred["var"]
-        return (var in delta and _is_num(delta[var])) or (var in before and var in after)
-    if tpl == "uniqueness":
-        return isinstance(sample.get("active_owners"), list)
+        return sample.get("accepted") is False
     return True
+
+
+def evaluate_invariant(pred: dict, samples: list[dict]) -> dict:
+    """Evaluate a mined invariant against observation samples without skipping type mismatches or missing fields."""
+    checked = 0
+    missing_fields = 0
+    skipped_precondition = 0
+    counterexample = None
+    for hs in samples:
+        if _missing_required_fields(pred, hs):
+            missing_fields += 1
+            continue
+        if not _is_applicable(pred, hs):
+            skipped_precondition += 1
+            continue
+        checked += 1
+        if not _eval_predicate(pred, hs):
+            counterexample = hs
+            break
+    if counterexample is not None:
+        return {
+            "status": "fail",
+            "reason": "invariant_refuted",
+            "checked": checked,
+            "missing_fields": missing_fields,
+            "skipped_precondition": skipped_precondition,
+            "counterexample": counterexample,
+        }
+    if missing_fields > 0 or checked == 0:
+        return {
+            "status": "inconclusive",
+            "reason": "missing_observation_fields" if missing_fields > 0 else "no_applicable_samples",
+            "checked": checked,
+            "missing_fields": missing_fields,
+            "skipped_precondition": skipped_precondition,
+        }
+    return {
+        "status": "pass",
+        "reason": "invariant_held",
+        "checked": checked,
+        "missing_fields": 0,
+        "skipped_precondition": skipped_precondition,
+    }
 
 
 def mine_invariants(
@@ -134,9 +242,9 @@ def mine_invariants(
         series = [_state_vars(s)[var] for s in discovery_samples if var in _state_vars(s)]
         if len(series) < min_samples:
             continue
-        uniq = set(series)
-        if len(uniq) == 1:
-            cval = next(iter(uniq))
+        uniq_keys = {type_preserving_key(v) for v in series}
+        if len(uniq_keys) == 1:
+            cval = series[0]
             raw_conjectures.append(
                 {
                     "template": "constant",
@@ -168,7 +276,7 @@ def mine_invariants(
             and _is_num(s["after"].get(var))
         ]
         if len(step_pairs) >= min_samples:
-            if all(a == b for b, a in step_pairs):
+            if all(type_preserving_equal(a, b) for b, a in step_pairs):
                 raw_conjectures.append(
                     {
                         "template": "no_op",
@@ -205,7 +313,7 @@ def mine_invariants(
         ]
         if len(pairs) < min_samples:
             continue
-        if all(x == y for x, y in pairs):
+        if all(type_preserving_equal(x, y) for x, y in pairs):
             raw_conjectures.append(
                 {"template": "pairwise", "left": a, "right": b, "op": "==", "predicate": f"{a} == {b}"}
             )
@@ -227,9 +335,9 @@ def mine_invariants(
         ]
         if len(sums) < min_samples:
             continue
-        sum_vals = {sv for sv, _ in sums}
-        if len(sum_vals) == 1:
-            rhs = next(iter(sum_vals))
+        sum_keys = {type_preserving_key(sv) for sv, _ in sums}
+        if len(sum_keys) == 1:
+            rhs = sums[0][0]
             raw_conjectures.append(
                 {
                     "template": "linear_conservation",
@@ -246,7 +354,7 @@ def mine_invariants(
             triples = [(sv, _state_vars(s)[c]) for sv, s in sums if c in _state_vars(s)]
             if len(triples) < min_samples:
                 continue
-            if all(sv == cv for sv, cv in triples):
+            if all(type_preserving_equal(sv, cv) for sv, cv in triples):
                 raw_conjectures.append(
                     {
                         "template": "linear_conservation",
@@ -273,48 +381,69 @@ def mine_invariants(
     rej_samples = [
         s for s in discovery_samples if s.get("accepted") is False and s.get("before") and s.get("after")
     ]
-    if rej_samples and all(s["before"] == s["after"] for s in rej_samples):
+    if rej_samples and all(type_preserving_equal(s["before"], s["after"]) for s in rej_samples):
         raw_conjectures.append({"template": "pre_post", "predicate": "accepted == False -> after == before"})
 
     # 5. uniqueness (single active owner)
     owner_samples = [s for s in discovery_samples if isinstance(s.get("active_owners"), list)]
-    if owner_samples and all(len(set(s["active_owners"])) <= 1 for s in owner_samples):
+    if owner_samples and all(
+        len({type_preserving_key(o) for o in s["active_owners"]}) <= 1 for s in owner_samples
+    ):
         raw_conjectures.append({"template": "uniqueness", "predicate": "len(active_owners) <= 1"})
 
     candidates: list[dict] = []
     refuted: list[dict] = []
+    inconclusive_entries: list[dict] = []
     eval_set = holdout_samples if holdout_samples is not None else []
     for conj in raw_conjectures:
         counterexample = None
         checked_count = 0
+        missing_count = 0
         for hs in eval_set:
+            if _missing_required_fields(conj, hs):
+                missing_count += 1
+                continue
             if not _is_applicable(conj, hs):
                 continue
             checked_count += 1
             if not _eval_predicate(conj, hs):
                 counterexample = hs
                 break
+        if counterexample is not None:
+            status_entry = "refuted"
+        elif eval_set and missing_count > 0:
+            status_entry = "inconclusive"
+        else:
+            status_entry = "candidate"
         entry = {
             **conj,
-            "status": "refuted" if counterexample is not None else "candidate",
+            "status": status_entry,
             "auto_promoted": False,
             "support_count": len(discovery_samples),
             "holdout_checked": checked_count,
+            "holdout_missing_fields": missing_count,
             "trace_ids": trace_ids,
         }
         if counterexample is not None:
             entry["counterexample"] = counterexample
             refuted.append(entry)
+        elif status_entry == "inconclusive":
+            entry["reason"] = "missing_observation_fields"
+            inconclusive_entries.append(entry)
         else:
             candidates.append(entry)
 
-    return {
-        "status": "pass",
+    out: dict = {
+        "status": "inconclusive" if inconclusive_entries else "pass",
         "discovery_count": len(discovery_samples),
         "holdout_count": len(eval_set),
         "candidates": candidates,
         "refuted": refuted,
+        "inconclusive": inconclusive_entries,
     }
+    if inconclusive_entries:
+        out["reason"] = "missing_observation_fields"
+    return out
 
 
 def crystallize_refutation(

@@ -3,12 +3,117 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 
 from ..governance import sign_record_payload, verify_record_signature
 from .records import SCHEMA_VERSION, dumps_strict, loads_strict, record_digest, validate_record
+
+
+def _find_repo_root_for_dir(directory: Path) -> Path | None:
+    cur = directory.resolve()
+    for cand in (cur, *cur.parents):
+        if (cand / ".git").exists() or (cand / "indraloom.toml").is_file():
+            return cand
+    return None
+
+
+@contextmanager
+def _lifecycle_dir_lock(directory: Path, *, root: Path | None = None):
+    from ..storage import _canon_digest, external_roots, is_external_runtime, resolve_write_target
+
+    directory.mkdir(parents=True, exist_ok=True)
+    eff_root = root.resolve() if root is not None else _find_repo_root_for_dir(directory)
+    if eff_root is not None and is_external_runtime(eff_root):
+        lock_path = resolve_write_target(
+            eff_root,
+            category="state",
+            rel_path=f"locks/lifecycle-{_canon_digest('indraloom.lifecycle_lock', str(directory.resolve()))[:16]}.lock",
+            write_class="internal",
+        )
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    elif os.environ.get("INDRALOOM_STORAGE_MODE", "").strip().lower() in ("external", "local-files"):
+        ext_state = external_roots()["state"]
+        dir_res = directory.resolve()
+        if ext_state.exists() and dir_res.is_relative_to(ext_state.resolve()):
+            lock_path = directory / ".lifecycle.lock"
+        else:
+            lock_path = (
+                ext_state
+                / "locks"
+                / f"lifecycle-{_canon_digest('indraloom.lifecycle_lock', str(dir_res))[:16]}.lock"
+            )
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        lock_path = directory / ".lifecycle.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing symlink lock file: {lock_path}")
+    with lock_path.open("a+b") as lock_file:
+        try:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        try:
+            yield
+        finally:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except ImportError:
+                pass
+
+
+def _write_exclusive(path: Path, text: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink output: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def max_existing_revision(directory: Path, inv_id: str) -> int:
+    """Return the highest stored revision integer for `inv_id` inside `directory`."""
+    if not directory.is_dir():
+        return 0
+    best = 0
+    prefix = f"{inv_id}--r"
+    for entry in directory.iterdir():
+        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".json":
+            continue
+        if entry.name.startswith(prefix):
+            tail = entry.name[len(prefix) :].split(".", 1)[0]
+            if tail.isdigit():
+                best = max(best, int(tail))
+        try:
+            rec = loads_strict(entry.read_bytes())
+        except Exception:
+            continue
+        if isinstance(rec, dict):
+            if rec.get("type") == "invariant" and rec.get("id") == inv_id:
+                rev = rec.get("revision")
+                if type(rev) is int and rev > best:
+                    best = rev
+            elif rec.get("type") == "review" and isinstance(rec.get("links"), list):
+                for lnk in rec["links"]:
+                    if isinstance(lnk, dict) and lnk.get("target_id") == inv_id:
+                        trev = lnk.get("target_revision")
+                        if type(trev) is int and trev > best:
+                            best = trev
+    return best
+
 
 CONTENT_STATES = ("proposed", "reviewed", "approved", "superseded", "retired", "rejected")
 ASSURANCE_STATES = (
@@ -142,8 +247,11 @@ def approve_invariant(
     expiry: str,
     approvals_dir: Path | None = None,
     key_env: str | None = None,
+    allocate_revision: bool = True,
+    publish_invariant: bool = False,
+    root: Path | None = None,
 ) -> tuple[dict, dict]:
-    """Approve a reviewed invariant and emit an external review approval record."""
+    """Approve a reviewed invariant and atomically emit an append-only external review approval record."""
     if not isinstance(approver, str) or not approver.strip():
         raise ValueError("Approval requires nonblank approver")
     if not isinstance(authority, str) or not authority.strip():
@@ -166,69 +274,90 @@ def approve_invariant(
             "Refusing approval: invariant assumption tautologically assumes conclusion predicate"
         )
 
-    approved = _transition(norm, "approved")
-    approved["body"]["approver"] = approver
-    inv_digest = record_digest(approved)
-    approved["digest"] = inv_digest
+    def _build_pair(allocated_rev: int | None = None) -> tuple[dict, dict]:
+        approved = _transition(norm, "approved")
+        if allocated_rev is not None and allocated_rev > approved["revision"]:
+            approved["revision"] = allocated_rev
+        approved["body"]["approver"] = approver
+        inv_digest = record_digest(approved)
+        approved["digest"] = inv_digest
 
-    approval_body = {
-        "subject_digest": inv_digest,
-        "decision": "approved",
-        "reason": reason,
-        "approver": approver,
-        "authority": authority,
-        "issue": f"approve:{approved['id']}@{approved['revision']}",
-        "expiry": expiry,
-        "semantic_digest": record_digest(
-            {
-                **approved,
-                "body": {
-                    k: approved["body"].get(k)
-                    for k in (
-                        "category",
-                        "severity",
-                        "variables",
-                        "transitions",
-                        "predicate_ref",
-                        "assumptions",
-                        "scope",
-                        "excludes",
-                        "harm",
-                        "owner",
-                    )
-                },
-            }
-        ),
-    }
-    approval = {
-        "schema": SCHEMA_VERSION,
-        "type": "review",
-        "id": f"REV-{approved['id']}-r{approved['revision']}",
-        "revision": 1,
-        "subject": approved["subject"],
-        "producer": {"name": f"reviewer:{approver}", "version": "2.0.0"},
-        "source_refs": list(approved["source_refs"]),
-        "body": approval_body,
-        "links": [
-            {
-                "edge": "governed_by",
-                "target_id": approved["id"],
-                "target_revision": approved["revision"],
-                "target_digest": inv_digest,
-            }
-        ],
-    }
-    if key_env is not None:
-        approval["signature"] = sign_record_payload(approval_body, key_env)
-    approval["digest"] = record_digest(approval)
+        approval_body = {
+            "subject_digest": inv_digest,
+            "decision": "approved",
+            "reason": reason,
+            "approver": approver,
+            "authority": authority,
+            "issue": f"approve:{approved['id']}@{approved['revision']}",
+            "expiry": expiry,
+            "semantic_digest": record_digest(
+                {
+                    **approved,
+                    "body": {
+                        k: approved["body"].get(k)
+                        for k in (
+                            "category",
+                            "severity",
+                            "variables",
+                            "transitions",
+                            "predicate_ref",
+                            "assumptions",
+                            "scope",
+                            "excludes",
+                            "harm",
+                            "owner",
+                        )
+                    },
+                }
+            ),
+        }
+        approval = {
+            "schema": SCHEMA_VERSION,
+            "type": "review",
+            "id": f"REV-{approved['id']}-r{approved['revision']}",
+            "revision": 1,
+            "subject": approved["subject"],
+            "producer": {"name": f"reviewer:{approver}", "version": "2.0.0"},
+            "source_refs": list(approved["source_refs"]),
+            "body": approval_body,
+            "links": [
+                {
+                    "edge": "governed_by",
+                    "target_id": approved["id"],
+                    "target_revision": approved["revision"],
+                    "target_digest": inv_digest,
+                }
+            ],
+        }
+        if key_env is not None:
+            approval["signature"] = sign_record_payload(approval_body, key_env)
+        approval["digest"] = record_digest(approval)
+        return approved, approval
 
-    if approvals_dir is not None:
-        approvals_dir.mkdir(parents=True, exist_ok=True)
-        out_path = approvals_dir / f"{approved['id']}--r{approved['revision']}.approval.json"
-        if out_path.is_symlink():
-            raise ValueError(f"Refusing symlink approval output: {out_path}")
-        out_path.write_text(dumps_strict(approval, indent=2), encoding="utf-8")
+    if approvals_dir is None:
+        return _build_pair()
 
+    with _lifecycle_dir_lock(approvals_dir, root=root):
+        existing_max = max_existing_revision(approvals_dir, norm["id"])
+        target_rev = (
+            max(norm["revision"] + 1, existing_max + 1) if allocate_revision else norm["revision"] + 1
+        )
+        approved, approval = _build_pair(target_rev)
+        app_path = approvals_dir / f"{approved['id']}--r{approved['revision']}.approval.json"
+        inv_path = approvals_dir / f"{approved['id']}--r{approved['revision']}.invariant.json"
+        if app_path.exists() or (publish_invariant and inv_path.exists()):
+            raise ValueError(
+                f"Revision already exists for {approved['id']}@r{approved['revision']}; overwrite forbidden"
+            )
+        if publish_invariant:
+            _write_exclusive(inv_path, dumps_strict(approved, indent=2))
+            try:
+                _write_exclusive(app_path, dumps_strict(approval, indent=2))
+            except BaseException:
+                inv_path.unlink(missing_ok=True)
+                raise
+        else:
+            _write_exclusive(app_path, dumps_strict(approval, indent=2))
     return approved, approval
 
 
@@ -265,12 +394,16 @@ def verify_approval(
     *,
     now_utc: str | None = None,
     key_env: str | None = None,
+    trust_policy: dict | None = None,
 ) -> dict:
-    """Verify an external approval matches the invariant digest, has not expired, and is not self-approved."""
+    """Verify external approval digest, revision binding, authority/signature trust policy, and expiry."""
     inv_norm = validate_record(invariant)
     app_norm = validate_record(approval)
     if app_norm["type"] != "review":
         raise ValueError("Approval record must have type='review'")
+    inv_state = inv_norm.get("body", {}).get("state")
+    if inv_state in ("superseded", "retired", "rejected"):
+        raise ValueError(f"Invariant revision is not active (state={inv_state!r})")
     body = app_norm["body"]
     if body.get("decision") != "approved":
         raise ValueError("Approval decision is not 'approved'")
@@ -288,6 +421,25 @@ def verify_approval(
     if body.get("subject_digest") != expected_dig:
         raise ValueError("Approval subject_digest does not match invariant digest")
 
+    # Verify strict link to exact (id, revision, target_digest)
+    gov_links = [
+        lnk
+        for lnk in app_norm.get("links", [])
+        if lnk.get("edge") == "governed_by" and lnk.get("target_id") == inv_norm["id"]
+    ]
+    if not gov_links:
+        raise ValueError("Approval missing governed_by link to invariant")
+    matching_rev_link = next(
+        (lnk for lnk in gov_links if lnk.get("target_revision") == inv_norm["revision"]), None
+    )
+    if matching_rev_link is None:
+        raise ValueError(f"Approval target_revision mismatch for {inv_norm['id']}@r{inv_norm['revision']}")
+    if (
+        matching_rev_link.get("target_digest") is not None
+        and matching_rev_link.get("target_digest") != expected_dig
+    ):
+        raise ValueError("Approval target_digest mismatch")
+
     expiry_raw = body.get("expiry")
     if not isinstance(expiry_raw, str) or not expiry_raw.strip():
         raise ValueError("Approval missing expiry timestamp")
@@ -300,10 +452,55 @@ def verify_approval(
     if now_dt >= exp_dt:
         raise ValueError("Approval expired")
 
-    if key_env is not None or "signature" in app_norm:
-        verify_record_signature(body, app_norm.get("signature"), key_env=key_env)
+    tp = trust_policy or {}
+    revoked_ids = set(tp.get("revoked_ids") or [])
+    revoked_digests = set(tp.get("revoked_digests") or [])
+    if inv_norm["id"] in revoked_ids or app_norm["id"] in revoked_ids:
+        raise ValueError(f"Approval or invariant revoked by policy: {inv_norm['id']}")
+    if (
+        expected_dig in revoked_digests
+        or record_digest(app_norm) in revoked_digests
+        or body.get("subject_digest") in revoked_digests
+    ):
+        raise ValueError("Approval digest revoked by trust policy")
 
-    return {"status": "valid", "invariant_id": inv_norm["id"], "digest": expected_dig, "approver": approver}
+    allowed_auths = tp.get("allowed_authorities") or []
+    if allowed_auths and body.get("authority") not in allowed_auths:
+        raise ValueError(f"Untrusted approval authority: {body.get('authority')!r}")
+    allowed_apps = tp.get("allowed_approvers") or []
+    if allowed_apps and approver_clean not in allowed_apps:
+        raise ValueError(f"Unauthorized approver identity: {approver_clean!r}")
+
+    require_sig = bool(tp.get("require_signature", False))
+    sig = app_norm.get("signature")
+    if require_sig and not isinstance(sig, dict):
+        raise ValueError("Trusted approval requires cryptographic signature under trust_policy")
+
+    trusted_key_envs = tp.get("trusted_key_envs") or []
+    effective_key_env = key_env
+    if isinstance(sig, dict):
+        sig_env = sig.get("key_env")
+        if trusted_key_envs and sig_env not in trusted_key_envs:
+            raise ValueError(f"Untrusted signing key_env: {sig_env!r}")
+        if effective_key_env is None and isinstance(sig_env, str) and sig_env.strip():
+            effective_key_env = sig_env
+        verify_record_signature(body, sig, key_env=effective_key_env)
+        trust_level = "trusted_signed"
+    elif effective_key_env is not None:
+        verify_record_signature(body, sig, key_env=effective_key_env)
+        trust_level = "trusted_signed"
+    else:
+        trust_level = "local_unauthenticated"
+
+    return {
+        "status": "valid",
+        "invariant_id": inv_norm["id"],
+        "revision": inv_norm["revision"],
+        "digest": expected_dig,
+        "approver": approver,
+        "authority": body.get("authority"),
+        "trust_level": trust_level,
+    }
 
 
 def load_external_approval(path: Path) -> dict:

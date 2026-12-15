@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,7 +75,9 @@ class RegressionTests(unittest.TestCase):
         self.assertTrue((self.root / ".indraloom/regressions/state-bug.json").is_file())
 
     def test_example_project_and_early_config_validation(self):
-        demo = Path(__file__).resolve().parents[1] / "examples" / "regressions"
+        demo_src = Path(__file__).resolve().parents[1] / "examples" / "regressions"
+        demo = self.root / "regressions_demo"
+        shutil.copytree(demo_src, demo)
         self.assertEqual(run(demo)["decision"]["status"], "pass")
         (self.root / "indraloom.toml").write_text(
             'version = 1\n[[checks]]\nid = "j"\nkind = "journey"\npath = "index.html"\nsteps = []\n',

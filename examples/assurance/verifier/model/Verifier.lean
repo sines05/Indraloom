@@ -1,6 +1,14 @@
 /- Formal specification of Indraloom's core verification decision (`decide`) and
-   v2 assurance obligation evaluator (`evaluate_obligations`), with 12 constructive
-   theorems proving fail-closed behavior and monotonicity under Lean 4.16.0. -/
+   v2 assurance obligation evaluator (`evaluate_obligations`), with 14 constructive
+   theorems proving fail-closed behavior and monotonicity under Lean 4.16.0.
+
+   Trusted Preprocessing Base (Python `core.py` / `obligations.py` / `Main.lean`):
+   - Lean verifies decision closure, subject/digest matching, stale plan rejection,
+     duplicate/empty/malformed evidence, method-kind alignment, contradictory/unbound
+     obligations, and obligation monotonicity over the decoded model.
+   - Python / JSON decoder boundaries precompute cryptographic hashes (`digestValid`),
+     approval timestamps/revocation (`expired`), HMAC signatures, and live tool
+     certification (`certifiedExecution`, `leanReceiptOk`, `tlcExhaustive`). -/
 
 namespace Verifier
 
@@ -190,6 +198,17 @@ def checkSatisfiesMethod (tok : String) (ev : Evidence) : Bool :=
   else if tok == "calibration" then ev.kind == "calibration" || ev.kind == "plugin"
   else if tok == "visual" then ev.kind == "visual" || ev.kind == "plugin"
   else if tok == "schedule" then ev.kind == "fault" || ev.kind == "stateful" || ev.kind == "plugin"
+  else if tok == "review" then ev.kind == "plugin" || ev.kind == "calibration"
+  else if tok == "approval" then ev.kind == "plugin"
+  else if tok == "mutation_matrix" then
+    ev.kind == "python_mutation" || ev.kind == "mutation" || ev.kind == "calibration" || ev.kind == "plugin"
+  else if tok == "full_verify" then
+    ev.kind == "command" || ev.kind == "junit" || ev.kind == "plugin" || ev.kind == "property" ||
+    ev.kind == "hypothesis" || ev.kind == "stateful" || ev.kind == "fault" || ev.kind == "alignment" ||
+    ev.kind == "calibration" || ev.kind == "python_mutation" || ev.kind == "mutation" || ev.kind == "regression"
+  else if tok == "examples" || tok == "example" || tok == "unit" || tok == "command" then
+    ev.kind == "command" || ev.kind == "junit" || ev.kind == "plugin" || ev.kind == "golden" ||
+    ev.kind == "regression" || ev.kind == "hypothesis" || ev.kind == "property"
   else if isBehavioralToken tok then behavioralKinds.contains ev.kind
   else false
 
@@ -716,5 +735,69 @@ theorem obligations_monotone_non_pass (p : Plan) (pol : AssurancePolicy) (extra 
     exact combineVerdicts_right_non_pass _ _ hcons
   · simp only [decide, henf, ite_true, heqCore]
     exact combineVerdicts_left_non_pass _ _ hcore
+
+theorem contradictory_unbound_never_pass (p : Plan) (pol : AssurancePolicy) (ob : Obligation)
+    (evList : List Evidence)
+    (hass : p.assurance = some pol) (henf : pol.enforced = true)
+    (hob : ob ∈ pol.obligations) (hcon : ob.id ∈ pol.unboundRequiredObligations) :
+    decide p evList ≠ Verdict.pass := by
+  have hunbound : pol.unboundRequiredObligations ≠ [] := by
+    intro hempty
+    rw [hempty] at hcon
+    contradiction
+  have _ := hob
+  exact unbound_required_obligation_never_pass p pol evList hass henf hunbound
+
+theorem malformed_evidence_never_pass (p : Plan) (evList : List Evidence) (ev : Evidence)
+    (hmem : ev ∈ evList)
+    (hbad : ev.summaryNonEmpty = false ∨ ev.detailsValid = false ∨ ev.countValid = false) :
+    decide p evList ≠ Verdict.pass := by
+  have hsingle : ∀ seen, (evalSingleEvidence p ev seen).1 ≠ .pass := by
+    intro seen
+    unfold evalSingleEvidence
+    split
+    · simp
+    · split
+      · simp
+      · next spec _ =>
+        have hcond :
+            (ev.planDigest != p.planDigest || ev.kind != spec.kind ||
+              !ev.summaryNonEmpty || !ev.detailsValid || !ev.countValid ||
+              (ev.status == .pass && ev.count < spec.minCount)) = true := by
+          rcases hbad with h | h | h <;> simp [h]
+        simp [hcond]
+  have hfold : ∀ (xs : List Evidence) (acc : Verdict) (seen : List String),
+      ev ∈ xs →
+      (xs.foldl
+        (fun (st : Verdict × List String) e =>
+          let (vStep, seen') := evalSingleEvidence p e st.2
+          (combineVerdicts st.1 vStep, seen'))
+        (acc, seen)).1 ≠ .pass := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro _ _ hm
+      contradiction
+    | cons x tl ih =>
+      intro acc seen hm
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hm with rfl | htl
+      · exact evalEvidenceList_acc_non_pass p tl _ _ (combineVerdicts_right_non_pass acc _ (hsingle seen))
+      · exact ih _ _ htl
+  have hev : (evalEvidenceList p evList).1 ≠ .pass := hfold evList .pass [] hmem
+  have hcore : evalCore p evList ≠ .pass := by
+    unfold evalCore
+    exact combineVerdicts_right_non_pass _ _
+      (combineVerdicts_right_non_pass _ _
+        (combineVerdicts_right_non_pass _ _ (combineVerdicts_left_non_pass _ _ hev)))
+  unfold decide
+  cases hpol : p.assurance with
+  | none => exact hcore
+  | some pol =>
+    by_cases henf : pol.enforced
+    · simp only [henf, ite_true]
+      exact combineVerdicts_left_non_pass _ _ hcore
+    · simp only [henf, ite_false]
+      exact hcore
 
 end Verifier

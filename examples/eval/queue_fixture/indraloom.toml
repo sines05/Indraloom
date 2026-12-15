@@ -1,0 +1,10 @@
+version = 2
+
+[assurance]
+manifest = "assurance/manifest.json"
+mode = "enforce"
+
+[[checks]]
+id = "unit"
+kind = "command"
+argv = ["python3", "-c", "from queue_engine import ReservationQueue; q = ReservationQueue(1); assert q.enqueue('r1', 'u1') == 'created'"]

@@ -104,7 +104,8 @@ class A01BootstrapTests(unittest.TestCase):
         self.assertFalse(res_ob["result"]["isError"], res_ob)
         ob_data = json.loads(res_ob["result"]["content"][0]["text"])
         self.assertEqual(ob_data["source"], "manifest")
-        self.assertEqual([o["id"] for o in ob_data["obligations"]], ["O-R2-1"])
+        self.assertEqual(ob_data["manifest_obligation_ids"], ["O-R2-1"])
+        self.assertIn("O-R2-1", [o["id"] for o in ob_data["obligations"]])
         self.assertFalse(sentinel.exists(), "Read-only MCP tool executed project command!")
 
 

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Rule Provenance Table v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "task_id",
+    "recorded_at",
+    "rules",
+    "table_digest"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.rule_provenance/v1" },
+    "task_id": { "type": "string", "minLength": 1 },
+    "recorded_at": { "type": "string", "minLength": 1 },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule", "source", "authority", "status", "high_impact"],
+        "properties": {
+          "rule": { "type": "string", "minLength": 1 },
+          "source": { "type": "string", "minLength": 1 },
+          "authority": { "type": "string", "minLength": 1 },
+          "status": {
+            "enum": ["confirmed", "derived", "proposal", "assumption", "demo_assumption", "unknown", "conflict"]
+          },
+          "high_impact": { "type": "boolean" },
+          "question_ref": { "type": ["string", "null"] },
+          "decision_ref": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "table_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

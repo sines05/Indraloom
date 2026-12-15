@@ -1,0 +1,21 @@
+{
+  "schema": "indraloom.assurance.manifest/v2",
+  "requirements": [
+    {
+      "id": "REQ-QUEUE-CAP",
+      "text": "Reservations never exceed configured capacity and respect idempotency and expiry.",
+      "invariants": ["INV-QUEUE-CAP", "INV-QUEUE-EXPIRY"],
+      "transitions": ["enqueue", "cancel", "expire", "replay", "reject_full"]
+    }
+  ],
+  "invariants": ["INV-QUEUE-CAP", "INV-QUEUE-EXPIRY"],
+  "obligations": [
+    {
+      "id": "OBL-LOGIC-CORE",
+      "invariant_id": "INV-QUEUE-CAP",
+      "severity": "critical",
+      "checks": ["unit"],
+      "negative_controls": []
+    }
+  ]
+}

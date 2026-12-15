@@ -89,6 +89,73 @@ BUILTINS = {
             {"id": "verify", "capability": "verification.evidence", "needs": ["author"], "verified": True},
         ]
     },
+    "research": {
+        "steps": [
+            {"id": "gather", "capability": "research.sources"},
+            {"id": "synthesize", "capability": "discovery.problem", "needs": ["gather"]},
+            {"id": "check_sources", "capability": "review.diff", "needs": ["synthesize"]},
+        ]
+    },
+    "trivial-docs": {
+        "steps": [
+            {"id": "inspect", "capability": "docs.guide"},
+            {"id": "change", "capability": "implementation.change", "needs": ["inspect"]},
+            {"id": "validate", "capability": "review.diff", "needs": ["change"]},
+        ]
+    },
+    "migration": {
+        "steps": [
+            {"id": "schema_spec", "capability": "requirements.acceptance"},
+            {
+                "id": "rollback_plan",
+                "capability": "architecture.decision",
+                "needs": ["schema_spec"],
+                "approval": True,
+            },
+            {"id": "migrate", "capability": "implementation.change", "needs": ["rollback_plan"]},
+            {"id": "drill_rollback", "capability": "testing.strategy", "needs": ["migrate"]},
+            {
+                "id": "verify",
+                "capability": "verification.evidence",
+                "needs": ["drill_rollback"],
+                "verified": True,
+            },
+            {"id": "review", "capability": "review.diff", "needs": ["verify"]},
+        ]
+    },
+    "release": {
+        "steps": [
+            {"id": "readiness", "capability": "verification.evidence", "verified": True},
+            {"id": "rollback_check", "capability": "architecture.decision", "needs": ["readiness"]},
+            {
+                "id": "operator_approval",
+                "capability": "delivery.release",
+                "needs": ["rollback_check"],
+                "approval": True,
+            },
+            {"id": "post_verify", "capability": "review.diff", "needs": ["operator_approval"]},
+        ]
+    },
+    "incident": {
+        "steps": [
+            {"id": "triage", "capability": "operations.incident"},
+            {"id": "mitigate", "capability": "debugging.systematic", "needs": ["triage"]},
+            {
+                "id": "operator_decision",
+                "capability": "governance.policy",
+                "needs": ["mitigate"],
+                "approval": True,
+            },
+            {
+                "id": "verify",
+                "capability": "verification.evidence",
+                "needs": ["operator_decision"],
+                "verified": True,
+            },
+            {"id": "postmortem", "capability": "learning.retrospective", "needs": ["verify"]},
+            {"id": "regression", "capability": "learning.regression", "needs": ["postmortem"]},
+        ]
+    },
 }
 
 
@@ -96,9 +163,24 @@ def _identifier(value: str) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", value))
 
 
-def _load(root: Path, name: str) -> dict:
+def _read_workflow_config(root: Path) -> dict:
+    from .storage import external_config_file, is_external_runtime, merge_configs_monotone
+
     path = root / "indraloom.toml"
-    config = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    repo_data = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    ext_path = external_config_file(root)
+    ext_data = None
+    if ext_path.is_file() and (is_external_runtime(root) or repo_data is None):
+        if ext_path.is_symlink():
+            raise ValueError(f"Refusing symlink external config: {ext_path}")
+        ext_data = tomllib.loads(ext_path.read_text(encoding="utf-8"))
+    if repo_data is None and ext_data is None:
+        return {}
+    return merge_configs_monotone(repo_data, ext_data)
+
+
+def _load(root: Path, name: str) -> dict:
+    config = _read_workflow_config(root)
     workflows = config.get("workflows", {})
     if not isinstance(workflows, dict):
         raise ValueError("workflows must be a table")
@@ -171,7 +253,12 @@ def _save(path: Path, data: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _digest(root: Path, artifact: str) -> str:
+def _digest(root: Path, artifact: str, *, task_id: str | None = None) -> str:
+    from .storage import ExternalArtifactStore, is_store_ref
+
+    if is_store_ref(artifact):
+        _, meta = ExternalArtifactStore(root).resolve(artifact, expected_task_id=task_id)
+        return str(meta["sha256"])
     if not isinstance(artifact, str) or not artifact or Path(artifact).anchor or ".." in Path(artifact).parts:
         raise ValueError("Expected a project-relative artifact file")
     path = (root / artifact).resolve(strict=True)
@@ -181,7 +268,7 @@ def _digest(root: Path, artifact: str) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _restore(root: Path, path: Path, steps: dict) -> tuple[dict, list]:
+def _restore(root: Path, path: Path, steps: dict, *, task_id: str | None = None) -> tuple[dict, list]:
     state = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(state, dict) or state.get("steps") != steps:
         raise ValueError("Workflow definition changed or state invalid; reset to start over")
@@ -199,8 +286,8 @@ def _restore(root: Path, path: Path, steps: dict) -> tuple[dict, list]:
         if all(dep in valid for dep in item["needs"]):
             try:
                 if item["verified"]:
-                    require_pass(root, record["artifact"])
-                if _digest(root, record.get("artifact")) == record.get("sha256"):
+                    require_pass(root, record["artifact"], task_id=task_id)
+                if _digest(root, record.get("artifact"), task_id=task_id) == record.get("sha256"):
                     valid[key] = record
                     continue
             except (ValueError, OSError, RuntimeError, KeyError, TypeError):
@@ -211,22 +298,28 @@ def _restore(root: Path, path: Path, steps: dict) -> tuple[dict, list]:
 
 
 def workflow(
-    root: Path, action: str, name: str, step: str = "", artifact: str = "", approve: bool = False
+    root: Path,
+    action: str,
+    name: str,
+    step: str = "",
+    artifact: str = "",
+    approve: bool = False,
+    *,
+    task_id: str | None = None,
 ) -> dict:
     """Apply a single transition and report current work in topological order."""
-    return _run(root, action, name, step, artifact, approve, preview=False)
+    return _run(root, action, name, step, artifact, approve, preview=False, task_id=task_id)
 
 
-def workflow_preview(root: Path, name: str) -> dict:
+def workflow_preview(root: Path, name: str, *, task_id: str | None = None) -> dict:
     """Read a snapshot without taking a lock or persisting invalidations."""
-    return _run(root, "status", name, "", "", False, preview=True)
+    return _run(root, "status", name, "", "", False, preview=True, task_id=task_id)
 
 
 def list_workflows(root: Path) -> list[dict]:
     """List built-in and custom workflow definitions without mutating state."""
     root = root.resolve()
-    path = root / "indraloom.toml"
-    config = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    config = _read_workflow_config(root)
     custom = config.get("workflows", {})
     if not isinstance(custom, dict):
         raise ValueError("workflows must be a table")
@@ -244,16 +337,30 @@ def list_workflows(root: Path) -> list[dict]:
     return rows
 
 
-def _run(root, action, name, step, artifact, approve, *, preview):
+def _run(root, action, name, step, artifact, approve, *, preview, task_id: str | None = None):
+    from .storage import resolve_write_target, runtime_subdir
+
     if action not in ("start", "status", "complete", "next", "reset") or not _identifier(name):
         raise ValueError("Invalid workflow action or name")
     if not isinstance(approve, bool) or (action != "complete" and (step or artifact or approve)):
         raise ValueError("Step, artifact and boolean approval apply only to complete")
     root = root.resolve()
-    path = root / ".indraloom/state/workflows" / f"{name}.json"
+    read_only = bool(preview or action in ("status", "next"))
+    if task_id is not None:
+        if not _identifier(task_id):
+            raise ValueError(f"Invalid task_id: {task_id!r}")
+        rel_state = f"task_workflows/{task_id}__{name}.json"
+    else:
+        rel_state = f"workflows/{name}.json"
+    if read_only:
+        state_dir = runtime_subdir(root, "state", create=False)
+        path = state_dir / rel_state
+    else:
+        path = resolve_write_target(root, category="state", rel_path=rel_state, write_class="internal")
+        runtime_subdir(root, "state", create=True)
     try:
-        with nullcontext() if preview else _locked(path.parent):
-            if preview and path.parent.resolve() != path.parent:
+        with nullcontext() if read_only else _locked(path.parent):
+            if read_only and path.parent.exists() and path.parent.resolve() != path.parent:
                 raise ValueError("Invalid workflow state directory")
             steps = _load(root, name)
             if path.is_symlink():
@@ -261,8 +368,8 @@ def _run(root, action, name, step, artifact, approve, *, preview):
             if action == "reset":
                 path.unlink(missing_ok=True)
             started = path.exists()
-            done, stale = _restore(root, path, steps) if started else ({}, [])
-            if not preview and (stale or (action == "start" and not started)):
+            done, stale = _restore(root, path, steps, task_id=task_id) if started else ({}, [])
+            if not read_only and (stale or (action == "start" and not started)):
                 _save(path, {"steps": steps, "completed": done})
             started = started or action == "start"
 
@@ -276,9 +383,9 @@ def _run(root, action, name, step, artifact, approve, *, preview):
                     raise ValueError(f"Unknown or unavailable workflow step: {step}")
                 if approve != steps[step]["approval"]:
                     raise ValueError(f"{step}: approval {'required' if not approve else 'not requested'}")
-                sha = _digest(root, artifact)
+                sha = _digest(root, artifact, task_id=task_id)
                 if steps[step]["verified"]:
-                    require_pass(root, artifact)
+                    require_pass(root, artifact, task_id=task_id)
                 done[step] = dict(artifact=artifact, sha256=sha, approved=approve)
                 _save(path, {"steps": steps, "completed": done})
             available = [key for key in steps if ready(key)]

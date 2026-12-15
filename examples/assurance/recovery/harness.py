@@ -41,7 +41,9 @@ def run_two_worker_claim_race(db_path: Path, job_id: str) -> dict:
         r1 = p1.stdout.readline().strip()
         r2 = p2.stdout.readline().strip()
         if r1 != "READY" or r2 != "READY":
-            raise RuntimeError(f"Workers failed to reach barrier: {r1!r}, {r2!r}")
+            e1 = p1.stderr.read() if p1.stderr else ""
+            e2 = p2.stderr.read() if p2.stderr else ""
+            raise RuntimeError(f"Workers failed to reach barrier: {r1!r} ({e1!r}), {r2!r} ({e2!r})")
         p1.stdin.write("GO\n")
         p1.stdin.flush()
         p2.stdin.write("GO\n")
@@ -112,8 +114,20 @@ def run_subprocess_kill_after_claim(db_path: Path, job_id: str) -> dict:
 
 
 def _race_worker(db_path: Path, job_id: str, worker_id: str) -> None:
+    import sqlite3
+    import time
+
     _, _, RecoveryStore, _, _ = _load_recovery()
-    store = RecoveryStore(db_path)
+    store = None
+    for attempt in range(5):
+        try:
+            store = RecoveryStore(db_path)
+            break
+        except sqlite3.OperationalError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    assert store is not None
     print("READY", flush=True)
     go = sys.stdin.readline().strip()
     if go != "GO":

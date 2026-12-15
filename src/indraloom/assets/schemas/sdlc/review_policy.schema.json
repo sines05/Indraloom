@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Review Policy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "required",
+    "independent_required",
+    "min_reviewers",
+    "human_approval_required",
+    "require_diff_binding",
+    "require_findings_disposition",
+    "require_no_change_rationale",
+    "reasons"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.review_policy/v1" },
+    "required": { "type": "boolean" },
+    "independent_required": { "type": "boolean" },
+    "min_reviewers": { "type": "integer", "minimum": 0 },
+    "human_approval_required": { "type": "boolean" },
+    "require_diff_binding": { "type": "boolean" },
+    "require_findings_disposition": { "type": "boolean" },
+    "require_no_change_rationale": { "type": "boolean" },
+    "reasons": { "type": "array", "items": { "type": "string" } }
+  }
+}

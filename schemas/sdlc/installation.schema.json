@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Host Installation Record v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "install_id",
+    "version",
+    "host",
+    "scope",
+    "repo_id",
+    "worktree_id",
+    "root_path",
+    "host_capability",
+    "managed_files",
+    "managed_blocks",
+    "exclude_entries",
+    "plan_digest",
+    "installed_at",
+    "status"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.installation/v1" },
+    "install_id": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "host": { "type": "string", "minLength": 1 },
+    "scope": { "enum": ["external", "local-files", "shared"] },
+    "repo_id": { "type": "string", "minLength": 1 },
+    "worktree_id": { "type": "string", "minLength": 1 },
+    "root_path": { "type": "string", "minLength": 1 },
+    "host_capability": { "type": "string", "minLength": 1 },
+    "managed_files": { "type": "array", "items": { "type": "object" } },
+    "managed_blocks": { "type": "array", "items": { "type": "object" } },
+    "exclude_entries": { "type": "array", "items": { "type": "string" } },
+    "plan_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "installed_at": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["active", "uninstalled", "drifted", "manual_required"] }
+  }
+}

@@ -24,7 +24,7 @@
       "scope": "full",
       "checks": ["bud-2"],
       "witnesses": ["boundary-exact-fit", "boundary-plus-one-reject"],
-      "negative_controls": ["neg-bud-1"],
+      "negative_controls": ["neg-bud-1", "neg-bud-always-reject"],
       "min_count": 1,
       "critical": true
     },
@@ -51,6 +51,25 @@
       "negative_controls": [],
       "min_count": 1,
       "critical": false
+    },
+    {
+      "id": "O-BUD-FORMAL",
+      "requirement_id": "REQ-BUD-1",
+      "invariant_id": "INV-BUD-1",
+      "method": "lean+examples+property+mutation+calibration+mutation_matrix+full_verify+review",
+      "scope": "full",
+      "checks": ["bud-1", "budget-lean", "budget-lean-iff", "budget-mutation", "budget-calibration", "budget-review"],
+      "negative_controls": ["neg-bud-1"],
+      "covers": [
+        "OBL-LEAN-PROOF",
+        "OBL-LOGIC-CORE",
+        "OBL-VERIFIER-CHALLENGE",
+        "OBL-ESCALATE-FULL-REVIEW",
+        "OBL-RESOLVE-UNRESOLVED"
+      ],
+      "witnesses": ["no-external-side-effects"],
+      "min_count": 1,
+      "critical": true
     }
   ]
 }

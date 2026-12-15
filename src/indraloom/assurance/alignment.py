@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from typing import Any
 
 from ..process import execute
@@ -699,13 +700,21 @@ def run_proof_pinned_alignment(
     reference_adapter_rel: str | None = None,
     expected_adapter_sha256: str | None = None,
     require_certified_receipt: bool = False,
+    build_statement: dict | None = None,
+    trust_root: dict | None = None,
+    require_provenance: bool = False,
+    expected_projection_digest: str | None = None,
+    expected_taxonomy_digest: str | None = None,
+    expected_generator_digest: str | None = None,
+    expected_context_digest: str | None = None,
 ) -> dict:
-    """Enforce Lean proof receipt, toolchain, closure, binary/adapter binding, and oracle pins."""
+    """Enforce Lean proof receipt, toolchain, closure, M3 build provenance, binary/adapter binding, and oracle pins."""
     from ..formal import hash_file_closure
+    from .provenance import canonical_digest, digest_proof_receipt, verify_build
 
     root = root.resolve()
 
-    def blocked(status: str, reason: str, summary: str) -> dict:
+    def blocked(status: str, reason: str, summary: str, details: dict | None = None) -> dict:
         return {
             "status": status,
             "reason": reason,
@@ -714,7 +723,8 @@ def run_proof_pinned_alignment(
             "implementation_proved": False,
             "alignment_evidence_scope": "bounded_differential_execution",
             "count": 0,
-            "details": {},
+            "cases_compared": 0,
+            "details": details or {},
         }
 
     if not isinstance(proof_receipt, dict) or proof_receipt.get("status") != "pass":
@@ -838,22 +848,146 @@ def run_proof_pinned_alignment(
             "Oracle or projection policy digest changed from pinned approval",
         )
 
-    res = run_alignment(
-        root,
-        out,
-        reference=reference_argv,
-        candidate=candidate_argv,
-        cases=cases,
-        projection=projection,
-        normalizer=normalizer,
-        error_taxonomy=error_taxonomy,
-        effect_mode=effect_mode,
-        seed=seed,
-        timeout=timeout,
-        reference_env=ref_env,
-    )
+    provenance_verified = False
+    provenance_digest: str | None = None
+    provenance_trust_model: str | None = None
+    exec_ref_argv = reference_argv
+    exec_ref_env = ref_env
+
+    if build_statement is not None or require_provenance:
+        if build_statement is None:
+            return blocked(
+                "inconclusive",
+                "missing_build_provenance",
+                "Build provenance statement is required before executing reference artifact",
+            )
+        if trust_root is None:
+            return blocked(
+                "inconclusive",
+                "missing_trust_root",
+                "trust_root is required to verify build provenance",
+            )
+        exp_files = dict(current_closure["files"])
+        stmt_files = (
+            build_statement.get("materials", {}).get("files", {})
+            if isinstance(build_statement, dict) and isinstance(build_statement.get("materials"), dict)
+            else {}
+        )
+        if reference_adapter_rel is not None:
+            adapter_rel_posix = Path(reference_adapter_rel).as_posix()
+            if adapter_rel_posix in stmt_files:
+                exp_files[adapter_rel_posix] = actual_adapter_sha
+
+        exp_expectations: dict[str, Any] = {
+            "files": exp_files,
+            "proof_receipt_digest": digest_proof_receipt(proof_receipt),
+        }
+        if isinstance(build_statement, dict) and build_statement.get("oracle_digest") is not None:
+            exp_expectations["oracle_digest"] = actual_oracle
+        if expected_projection_digest is not None:
+            exp_expectations["projection_digest"] = expected_projection_digest
+        elif (
+            isinstance(build_statement, dict)
+            and build_statement.get("projection_digest") is not None
+            and projection is not None
+        ):
+            exp_expectations["projection_digest"] = canonical_digest(projection)
+        if expected_taxonomy_digest is not None:
+            exp_expectations["taxonomy_digest"] = expected_taxonomy_digest
+        elif (
+            isinstance(build_statement, dict)
+            and build_statement.get("taxonomy_digest") is not None
+            and error_taxonomy is not None
+        ):
+            exp_expectations["taxonomy_digest"] = canonical_digest(error_taxonomy)
+        if expected_generator_digest is not None:
+            exp_expectations["generator_digest"] = expected_generator_digest
+        if expected_context_digest is not None:
+            exp_expectations["context_digest"] = expected_context_digest
+        if reference_adapter_rel is not None and isinstance(build_statement, dict):
+            if build_statement.get("adapter_digest") is not None:
+                exp_expectations["adapter_digest"] = actual_adapter_sha
+
+        with tempfile.TemporaryDirectory(prefix="indraloom-align-stage-") as stage_tmp:
+            v_res = verify_build(
+                build_statement,
+                exp_expectations,
+                bin_path,
+                trust_root,
+                staging_dir=Path(stage_tmp),
+            )
+            if not v_res.get("valid"):
+                return blocked(
+                    v_res.get("status", "fail"),
+                    "build_provenance_mismatch",
+                    f"Build provenance verification failed ({v_res.get('reason')}): {v_res.get('summary')}",
+                    details={
+                        "provenance_reason": v_res.get("reason"),
+                        "provenance_summary": v_res.get("summary"),
+                    },
+                )
+            inv = v_res["invocation"]
+            staged_bin_path = inv["staged_product_path"]
+            if reference_adapter_rel is not None:
+                staged_adapter = Path(inv["staging_dir"]) / Path(adapter_path.name)
+                shutil.copy2(adapter_path, staged_adapter)
+                os.chmod(staged_adapter, 0o555)
+                if hashlib.sha256(staged_adapter.read_bytes()).hexdigest() != actual_adapter_sha:
+                    return blocked(
+                        "fail",
+                        "build_provenance_mismatch",
+                        "Staged reference adapter integrity check failed",
+                        details={"provenance_reason": "adapter_staging_integrity_error"},
+                    )
+                interp = (
+                    Path(reference_argv[0])
+                    if ("/" in reference_argv[0] or os.sep in reference_argv[0])
+                    else Path(shutil.which(reference_argv[0]) or sys.executable)
+                )
+                exec_ref_argv = [str(interp.resolve()), str(staged_adapter)]
+                exec_ref_env = {
+                    "INDRALOOM_BUDGET_REF_BIN": staged_bin_path,
+                    "INDRALOOM_PINNED_REF_BIN": staged_bin_path,
+                }
+            else:
+                exec_ref_argv = inv["argv"]
+                exec_ref_env = inv.get("env") or None
+
+            res = run_alignment(
+                root,
+                out,
+                reference=exec_ref_argv,
+                candidate=candidate_argv,
+                cases=cases,
+                projection=projection,
+                normalizer=normalizer,
+                error_taxonomy=error_taxonomy,
+                effect_mode=effect_mode,
+                seed=seed,
+                timeout=timeout,
+                reference_env=exec_ref_env,
+            )
+            provenance_verified = True
+            provenance_digest = v_res.get("statement_digest")
+            provenance_trust_model = v_res.get("trust_model")
+    else:
+        res = run_alignment(
+            root,
+            out,
+            reference=exec_ref_argv,
+            candidate=candidate_argv,
+            cases=cases,
+            projection=projection,
+            normalizer=normalizer,
+            error_taxonomy=error_taxonomy,
+            effect_mode=effect_mode,
+            seed=seed,
+            timeout=timeout,
+            reference_env=exec_ref_env,
+        )
     return {
         **res,
+        "cases_compared": res["accounting"]["compared"],
         "model_proof_scope": "lean_model_only",
         "implementation_proved": False,
         "alignment_evidence_scope": "bounded_differential_execution",
@@ -861,4 +995,7 @@ def run_proof_pinned_alignment(
         "pinned_closure_sha256": current_closure["closure_sha256"],
         "pinned_binary_sha256": actual_binary_sha,
         "pinned_oracle_digest": actual_oracle,
+        "build_provenance_verified": provenance_verified,
+        "provenance_statement_digest": provenance_digest,
+        "provenance_trust_model": provenance_trust_model,
     }

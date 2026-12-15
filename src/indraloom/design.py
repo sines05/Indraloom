@@ -143,7 +143,11 @@ def _browser(check, root, out):
         stdin = json.dumps(tokens_payload, allow_nan=False)
     command.extend([path.as_uri(), str(out.resolve()), str(height), *map(str, widths)])
 
-    result = execute(command, root, out, timeout=check.get("timeout", 60), stdin=stdin)
+    from .storage import current_isolated_env
+
+    result = execute(
+        command, root, out, timeout=check.get("timeout", 60), env=current_isolated_env(), stdin=stdin
+    )
     if result["timed_out"] or result["error"] or result["code"] != 0:
         reason = (
             "Browser timed out"
@@ -184,14 +188,29 @@ def _browser(check, root, out):
     )
 
 
-def promote_baseline(root: Path, check_id: str, to_dir: str, run_id: str | None = None) -> dict:
+def promote_baseline(
+    root: Path,
+    check_id: str,
+    to_dir: str,
+    run_id: str | None = None,
+    *,
+    export_consent: bool = False,
+) -> dict:
     """Explicitly copy screenshots from a recorded run into a project baseline directory."""
     from .core import _runs, explain
+    from .storage import resolve_write_target
 
     root = root.resolve()
     dest = _local_dir(root, to_dir)
     if dest.relative_to(root).parts[0] in (".git", ".indraloom"):
         raise ValueError("Baseline directory must be outside .git and .indraloom")
+    dest = resolve_write_target(
+        root,
+        category="deliverable",
+        rel_path=to_dir,
+        write_class="explicit_deliverable",
+        export_consent=export_consent,
+    )
     recorded = explain(root, check_id, run_id)
     src_dir = _runs(root) / recorded["run"] / check_id
     shots = sorted(p for p in src_dir.glob("*.png") if p.is_file() and not p.is_symlink())

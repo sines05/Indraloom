@@ -27,14 +27,24 @@ class ObligationsTests(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def test_recovery_vertical_slice_passes_end_to_end_and_rejects_weakened_policy_pin(self):
+        from indraloom.formal import resolve_tlc_command
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "recovery"
             shutil.copytree(RECOVERY_EXAMPLE, root)
             pin = plan(root)["policy"]
-            code, rep = self._cli(root, "verify", "--policy-pin", pin)
-            self.assertEqual(code, 0, rep)
-            self.assertEqual(rep["decision"]["status"], "pass")
-            self.assertEqual(rep["decision"]["assurance"]["status"], "pass")
+            if resolve_tlc_command() is not None:
+                code, rep = self._cli(root, "verify", "--policy-pin", pin)
+                self.assertEqual(code, 0, rep)
+                self.assertEqual(rep["decision"]["status"], "pass")
+                self.assertEqual(rep["decision"]["assurance"]["status"], "pass")
+            else:
+                code_inc, rep_inc = self._cli(root, "verify", "--policy-pin", pin)
+                self.assertEqual(code_inc, 2, rep_inc)
+                code_p, rep_p = self._cli(root, "verify", "--profile", "portable")
+                self.assertEqual(code_p, 0, rep_p)
+                self.assertIn("tlc", rep_p["decision"]["unverified_tools"])
+                self.assertFalse(rep_p["decision"]["release_eligible"])
 
             # Downgrading enforce -> observe or weakening manifest changes policy digest -> blocked by --policy-pin
             toml_text = (

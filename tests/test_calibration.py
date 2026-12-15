@@ -1,3 +1,4 @@
+import shutil
 import sys
 import tempfile
 import unittest
@@ -53,5 +54,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(
             calibration({**self.check, "positive": "../x.txt"}, self.root, self.out)["status"], "inconclusive"
         )
-        demo = Path(__file__).resolve().parents[1] / "examples/calibration"
+        demo_src = Path(__file__).resolve().parents[1] / "examples/calibration"
+        demo = self.root / "calibration_demo"
+        shutil.copytree(demo_src, demo)
         self.assertEqual(run(demo)["decision"]["status"], "pass")

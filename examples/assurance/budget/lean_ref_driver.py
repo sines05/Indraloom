@@ -19,11 +19,31 @@ def main() -> int:
 
     req = json.loads(sys.stdin.read())
     init = req["initial"]
-    lines = [f"{int(init['limit'])} {int(init.get('used', 0))} {int(init.get('reserved', 0))}"]
+    lines = [
+        json.dumps(
+            {
+                "limit": int(init["limit"]),
+                "used": int(init.get("used", 0)),
+                "reserved": int(init.get("reserved", 0)),
+            },
+            separators=(",", ":"),
+        )
+    ]
     for act in req["actions"]:
-        amt = act.get("amount")
-        op_id = act.get("operation_id") or act["id"]
-        lines.append(f"{act.get('op')} {act['id']} {op_id} {amt}")
+        step_id = act["id"]
+        op_id = act["operation_id"] if "operation_id" in act and act["operation_id"] is not None else step_id
+        lines.append(
+            json.dumps(
+                {
+                    "op": act.get("op"),
+                    "step_id": step_id,
+                    "operation_id": op_id,
+                    "amount": act.get("amount"),
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
     payload = "\n".join(lines) + "\n"
 
     proc = subprocess.run([bin_path], input=payload, capture_output=True, text=True, timeout=15)
@@ -33,7 +53,7 @@ def main() -> int:
 
     resp = json.loads(proc.stdout)
     resp["case_id"] = req["case_id"]
-    sys.stdout.write(json.dumps(resp, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(resp, sort_keys=True, ensure_ascii=False) + "\n")
     return 0
 
 

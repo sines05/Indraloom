@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -13,6 +15,24 @@ import sys
 import tempfile
 
 from .config import load
+
+PINNED_TOOL_VERSIONS: dict[str, str] = {
+    "formal-lean": "4.16.0",
+    "parity": "22.23.2",
+}
+
+
+def _probe_binary_version(argv: list[str], *, timeout: float = 5.0) -> tuple[bool, str | None]:
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        out = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0 or not out:
+            return False, None
+        first = out.splitlines()[0].strip()
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", first)
+        return True, (m.group(1) if m else first[:80])
+    except (OSError, subprocess.SubprocessError):
+        return False, None
 
 
 _CAPABILITIES = (
@@ -255,9 +275,10 @@ def _format_cmd(argv: list[str]) -> str:
     return " ".join(shlex.quote(part) for part in argv)
 
 
-def doctor(root: Path, *, deep: bool = False) -> dict:
-    """Inspect Python optional extras and external binaries; optionally probe browser screenshot health."""
+def doctor(root: Path, *, deep: bool = False, probe_versions: bool | None = None) -> dict:
+    """Inspect Python optional extras and external binaries; optionally probe browser/binary health."""
     root = root.resolve()
+    probe = deep if probe_versions is None else probe_versions
     installer = "uv" if shutil.which("uv") else "pip"
     required = _project_requirements(root)
     in_venv = sys.prefix != sys.base_prefix
@@ -273,11 +294,20 @@ def doctor(root: Path, *, deep: bool = False) -> dict:
         missing_parts: list[str] = []
         install_cmds: list[str] = []
         location: str | None = None
+        detected_version: str | None = None
+        pinned_version: str | None = PINNED_TOOL_VERSIONS.get(cid)
+        version_matches: bool | None = None
         state = "NOT_INSTALLED"
 
         if spec["kind"] in ("python", "python+browser"):
             mod_ok = importlib.util.find_spec(spec["module"]) is not None
-            if not mod_ok:
+            if mod_ok:
+                pkg_name = spec["package"].split(">=")[0].split("==")[0]
+                try:
+                    detected_version = importlib.metadata.version(pkg_name)
+                except importlib.metadata.PackageNotFoundError:
+                    detected_version = None
+            else:
                 missing_parts.append(f"python:{spec['package']}")
                 install_cmds.append(_format_cmd(_pip_install_argv(installer, [spec["extra"]])))
             if spec["kind"] == "python+browser":
@@ -305,15 +335,67 @@ def doctor(root: Path, *, deep: bool = False) -> dict:
                 state = "OPERATIONAL"
             available = not missing_parts
         else:
-            found = shutil.which(spec["binary"])
-            if not found and "alt_binary" in spec:
-                found = shutil.which(spec["alt_binary"])
-            location = found
-            available = found is not None
-            state = "EXECUTABLE" if available else "NOT_INSTALLED"
-            if not available:
-                missing_parts.append(f"binary:{spec['binary']}")
-                install_cmds.append(spec["manual_hint"])
+            if cid == "formal-tlc":
+                from .formal import resolve_tlc_command
+
+                tlc_cmd = resolve_tlc_command()
+                found = tlc_cmd[0] if tlc_cmd else None
+                location = " ".join(tlc_cmd) if tlc_cmd else None
+                available = tlc_cmd is not None
+                if available:
+                    if probe:
+                        _, detected_version = _probe_binary_version([found, "-version"])
+                    state = "EXECUTABLE"
+                else:
+                    missing_parts.append("binary:tlc_or_tla2tools.jar")
+                    install_cmds.append(spec["manual_hint"])
+            else:
+                found = shutil.which(spec["binary"])
+                if not found and "alt_binary" in spec:
+                    found = shutil.which(spec["alt_binary"])
+                location = found
+                available = found is not None
+                if available and found is not None:
+                    if cid == "formal-lean":
+                        lake_bin = shutil.which("lake")
+                        if not lake_bin:
+                            available = False
+                            state = "BROKEN"
+                            missing_parts.append("binary:lake")
+                            install_cmds.append(spec["manual_hint"])
+                        elif probe:
+                            v_ok, detected_version = _probe_binary_version([found, "--version"])
+                            lake_ok, lake_ver = _probe_binary_version([lake_bin, "--version"])
+                            if not v_ok or not lake_ok:
+                                available = False
+                                state = "BROKEN"
+                                missing_parts.append("probe:lean/lake --version failed")
+                                install_cmds.append(spec["manual_hint"])
+                            else:
+                                detected_version = f"lean={detected_version},lake={lake_ver}"
+                                state = "EXECUTABLE"
+                        else:
+                            state = "EXECUTABLE"
+                    elif probe:
+                        v_ok, detected_version = _probe_binary_version([found, "--version"])
+                        if v_ok:
+                            state = "EXECUTABLE"
+                        else:
+                            state = "BROKEN"
+                            available = False
+                            missing_parts.append(f"probe:{spec['binary']} --version failed")
+                            install_cmds.append(spec["manual_hint"])
+                    else:
+                        state = "EXECUTABLE"
+                else:
+                    missing_parts.append(f"binary:{spec['binary']}")
+                    install_cmds.append(spec["manual_hint"])
+
+        if available and pinned_version is not None and detected_version is not None:
+            if cid == "formal-lean":
+                version_matches = f"lean={pinned_version}" in detected_version
+            else:
+                version_matches = detected_version == pinned_version
 
         if not available:
             if req:
@@ -329,6 +411,9 @@ def doctor(root: Path, *, deep: bool = False) -> dict:
                 "adapters": spec["adapters"],
                 "available": available,
                 "state": state,
+                "version": detected_version,
+                "pinned_version": pinned_version,
+                "version_matches": version_matches,
                 "required_by_project": req,
                 "auto_installable": spec["auto_installable"],
                 "missing": missing_parts,

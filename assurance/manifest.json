@@ -5,35 +5,70 @@
     "REQ-GUIDES-CATALOG",
     "REQ-EXPLORE-ROUNDTRIP",
     "REQ-VISUAL-PALETTE",
-    "REQ-ORACLE-CALIBRATION"
+    "REQ-ORACLE-CALIBRATION",
+    "REQ-FORMAL-VERIFICATION",
+    "REQ-POLICY-AUDIT"
   ],
   "invariants": [
     "INV-CORE-SUITE",
     "INV-GUIDES-CATALOG",
     "INV-EXPLORE-ROUNDTRIP",
     "INV-VISUAL-PALETTE",
-    "INV-ORACLE-CALIBRATION"
+    "INV-ORACLE-CALIBRATION",
+    "INV-FORMAL-VERIFICATION",
+    "INV-POLICY-AUDIT"
   ],
   "obligations": [
     {
       "id": "O-CORE-UNIT",
       "requirement_id": "REQ-CORE-SUITE",
       "invariant_id": "INV-CORE-SUITE",
-      "method": "unit+property+fault+stateful+visual+calibration",
+      "method": "unit+examples+property+fault+stateful+visual+mutation+mutation_matrix+full_verify+review",
       "scope": "full",
-      "checks": ["unit", "roundtrip", "queue", "retry", "palette", "oracle-calibration"],
+      "checks": [
+        "unit",
+        "roundtrip",
+        "queue",
+        "retry",
+        "palette",
+        "oracle-calibration",
+        "budget-mutation",
+        "design-browser",
+        "design-journey",
+        "policy-review",
+        "recovery-trace"
+      ],
       "covers": [
         "OBL-LOGIC-CORE",
         "OBL-EFFECT-SAFETY",
         "OBL-VERIFIER-CHALLENGE",
-        "OBL-FORMAL-LEAN",
-        "OBL-FORMAL-TLA",
         "OBL-UI-JOURNEY",
         "OBL-CONCURRENCY",
-        "OBL-ESCALATE-FULL-REVIEW"
+        "OBL-ESCALATE-FULL-REVIEW",
+        "OBL-IDEMPOTENCY-FAULT",
+        "OBL-RESOLVE-UNRESOLVED",
+        "OBL-DOCS-ONLY"
+      ],
+      "witnesses": ["repo-policy-reviewed"],
+      "negative_controls": ["neg-calibration"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-CORE-FORMAL",
+      "requirement_id": "REQ-FORMAL-VERIFICATION",
+      "invariant_id": "INV-FORMAL-VERIFICATION",
+      "method": "lean+tlc+z3+calibration+schema",
+      "scope": "full",
+      "checks": ["verifier-lean", "recovery-tlc", "spec-z3", "oracle-calibration"],
+      "covers": [
+        "OBL-LEAN-PROOF",
+        "OBL-TLC-MODEL",
+        "OBL-Z3-SMT",
+        "OBL-POLICY-DOC"
       ],
       "witnesses": [],
-      "negative_controls": [],
+      "negative_controls": ["budget-mutation"],
       "min_count": 1,
       "critical": true
     },

@@ -1,8 +1,8 @@
 {
   "schema": "indraloom.assurance.manifest/v2",
   "requirements_file": "requirements.json",
-  "requirements": ["REQ-R1", "REQ-R2"],
-  "invariants": ["INV-R1", "INV-R2"],
+  "requirements": ["REQ-R1", "REQ-R2", "REQ-R3", "REQ-R4", "REQ-R5", "REQ-R6"],
+  "invariants": ["INV-R1", "INV-R2", "INV-R3", "INV-R4", "INV-R5", "INV-R6"],
   "obligations": [
     {
       "id": "O-R1-1",
@@ -11,7 +11,7 @@
       "method": "fault+sqlite",
       "scope": "full",
       "checks": ["r1-reclaim"],
-      "witnesses": ["receipt-preserved", "owner-released", "worker-b-reclaimed"],
+      "witnesses": ["receipt-preserved", "owner-released", "worker-b-reclaimed", "reconcile-entered"],
       "negative_controls": ["neg-r1-no-release"],
       "min_count": 1,
       "critical": true
@@ -20,11 +20,87 @@
       "id": "O-R2-1",
       "requirement_id": "REQ-R2",
       "invariant_id": "INV-R2",
+      "method": "fault+observer+idempotency+trace",
+      "scope": "full",
+      "checks": ["r2-no-post", "observer-liveness"],
+      "witnesses": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active", "observer-liveness-verified"],
+      "negative_controls": ["neg-r2-retry-post", "neg-r2-timeout-post"],
+      "covers": ["OBL-IDEMPOTENCY-FAULT"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-R3-1",
+      "requirement_id": "REQ-R3",
+      "invariant_id": "INV-R3",
+      "method": "fault+stateful",
+      "scope": "full",
+      "checks": ["r3-exclusive-lease"],
+      "witnesses": ["single-winner", "stale-write-rejected"],
+      "negative_controls": ["neg-r1-no-release"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-R4-1",
+      "requirement_id": "REQ-R4",
+      "invariant_id": "INV-R4",
+      "method": "sqlite+trace",
+      "scope": "full",
+      "checks": ["r4-db-durability"],
+      "witnesses": ["tx-committed", "tx-rolled-back"],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-R5-1",
+      "requirement_id": "REQ-R5",
+      "invariant_id": "INV-R5",
+      "method": "fault+stateful",
+      "scope": "full",
+      "checks": ["r5-sigkill-recovery"],
+      "witnesses": ["sigkill-lock-preserved"],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-R6-1",
+      "requirement_id": "REQ-R6",
+      "invariant_id": "INV-R6",
       "method": "fault+observer",
       "scope": "full",
-      "checks": ["r2-no-post"],
-      "witnesses": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active"],
-      "negative_controls": ["neg-r2-retry-post"],
+      "checks": ["r6-db-fail-closed"],
+      "witnesses": ["db-refusal-blocked"],
+      "negative_controls": [],
+      "min_count": 1,
+      "critical": true
+    },
+    {
+      "id": "O-REC-MODEL-LOGIC",
+      "requirement_id": "REQ-R2",
+      "invariant_id": "INV-R2",
+      "method": "tlc+examples+property+mutation+calibration+mutation_matrix+full_verify+review",
+      "scope": "full",
+      "checks": [
+        "r2-no-post",
+        "recovery-m2-coverage",
+        "recovery-tlc",
+        "recovery-mutation",
+        "recovery-calibration",
+        "recovery-review"
+      ],
+      "witnesses": ["recovery-effects-reviewed", "m2-coverage-pass"],
+      "negative_controls": ["neg-r2-retry-post", "neg-r2-timeout-post"],
+      "covers": [
+        "OBL-TLC-MODEL",
+        "OBL-LOGIC-CORE",
+        "OBL-EFFECT-SAFETY",
+        "OBL-VERIFIER-CHALLENGE",
+        "OBL-ESCALATE-FULL-REVIEW",
+        "OBL-RESOLVE-UNRESOLVED"
+      ],
       "min_count": 1,
       "critical": true
     }

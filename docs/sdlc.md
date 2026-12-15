@@ -37,8 +37,11 @@ Only `verify` here executes trusted project checks. Use its printed passing
 Inspect the subsequent release handoff and obtain separate approval before
 completing `release`. Recording a checkpoint does not deploy anything.
 
-## Packet contract
+## Packet contract & v2.3.1 task loop
 
+- For persistent SDLC enforcement across sessions, prefer `indraloom task start --intent "..."`, `indraloom task rules <id> --rules rules.json`, `indraloom task next <id>`, `indraloom task questions <id>`, `indraloom task ask <id> --key ...`, `indraloom task answer <id> ...`, `indraloom verify --task-id <id>`, `indraloom task repair <id> [--list|--work-item <wid>|--complete|--abandon]`, `indraloom review sign ...`, `indraloom supervise --task-id <id> --require-completion -- <cmd>`, and `indraloom task finish <id>` (see [Company repo guide](company-repo-guide.md) for zero-repo-trace `external` usage).
+- Stage completeness, independent review & repair loop: `workflow complete` validates structured role-bound evidence (`ReviewPolicy` bound via `indraloom.review_approval/v1` to task/attempt/stage/scope/subject/target/artifact/policy, non-placeholder prose, non-zero diff/inputs when code changes occur) and only invalidates downstream reverse-dependency DAG stages (`compile_stage_inputs`) on post-verify edits. Failed verify runs are reconciled into prioritized repair work items (`work_items` preserved on page 1 under tight `--budget`), lease-locked via `indraloom task repair`, and escalated to `blocked` when monotonic retry/time/cost budgets are exhausted.
+- Verification is null except for verified steps and `verification.evidence`.
 - `handoff NAME` previews the first ready step in workflow order without
   starting it. `--step` can select another ready branch. Blocked, stale-input
   and completed requests are rejected. Approval steps can be drafted but

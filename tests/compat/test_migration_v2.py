@@ -41,7 +41,22 @@ class MigrationAndReleaseReadinessTests(unittest.TestCase):
         self.assertEqual(r_v1["decision"]["status"], "pass", r_v1)
         require_pass(proj, f".indraloom/runs/{r_v1['run']}/report.json")
 
-        # 2. Opt-in v2 manifest with unmet critical obligation
+        # 2. Opt-in v2 manifest with unmet critical obligation + real typed checks
+        (proj / "app.py").write_text("VALUE = 1\ndef inc(x):\n    return x + 1\n", encoding="utf-8")
+        (proj / "test_app_mut.py").write_text(
+            "from app import VALUE, inc\nassert VALUE == 1\nassert inc(1) == 2\n", encoding="utf-8"
+        )
+        (proj / "drv.py").write_text(
+            "import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({'ok': True, 'witness': req}))\n",
+            encoding="utf-8",
+        )
+        (proj / "cal.py").write_text(
+            "import sys\ntxt = open(sys.argv[1]).read()\n"
+            "if 'BAD' in txt:\n    print('DEFECT_FOUND')\n    raise SystemExit(1)\nprint('OK')\n",
+            encoding="utf-8",
+        )
+        (proj / "good.txt").write_text("GOOD\n", encoding="utf-8")
+        (proj / "bad.txt").write_text("BAD\n", encoding="utf-8")
         (proj / "requirements.json").write_text('{"requirements": [{"id": "REQ-1"}]}\n', encoding="utf-8")
         (proj / "assurance").mkdir()
         manifest = {
@@ -56,9 +71,10 @@ class MigrationAndReleaseReadinessTests(unittest.TestCase):
                     "invariant_id": "INV-1",
                     "method": "command",
                     "scope": "full",
-                    "checks": ["unit"],
+                    "checks": ["unit", "prop_chk", "mut_chk", "cal_chk"],
                     "witnesses": [],
-                    "negative_controls": [],
+                    "negative_controls": ["cal_neg"],
+                    "covers": ["OBL-LOGIC-CORE", "OBL-VERIFIER-CHALLENGE", "OBL-RESOLVE-UNRESOLVED"],
                     "min_count": 5,
                     "critical": True,
                 }
@@ -67,8 +83,13 @@ class MigrationAndReleaseReadinessTests(unittest.TestCase):
         (proj / "assurance/manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         # v2 observe mode reports unmet obligation without breaking pass verdict
-        v2_observe = v1_toml.replace(
-            "version = 1", 'version = 2\n[assurance]\nmanifest = "assurance/manifest.json"\nmode = "observe"'
+        v2_observe = (
+            'version = 2\n[assurance]\nmanifest = "assurance/manifest.json"\nmode = "observe"\n'
+            f'[[checks]]\nid = "unit"\nkind = "command"\nargv = ["{sys.executable}", "-c", "import app"]\n'
+            '[[checks]]\nid = "prop_chk"\nkind = "property"\ndriver = "drv.py"\nseed = 1\ncases = 2\ndomains = {x = [1, 2]}\n'
+            f'[[checks]]\nid = "mut_chk"\nkind = "python_mutation"\nsource = "app.py"\ninclude = ["test_app_mut.py"]\nfingerprint = "AssertionError"\nlimit = 5\nargv = ["{sys.executable}", "test_app_mut.py"]\n'
+            f'[[checks]]\nid = "cal_chk"\nkind = "calibration"\nargv = ["{sys.executable}", "cal.py", "{{target}}"]\npositive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\ninclude = ["cal.py"]\n'
+            f'[[checks]]\nid = "cal_neg"\nkind = "calibration"\nargv = ["{sys.executable}", "cal.py", "{{target}}"]\npositive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\ninclude = ["cal.py"]\n'
         )
         (proj / "indraloom.toml").write_text(v2_observe, encoding="utf-8")
         r_obs = run(proj)
@@ -95,17 +116,35 @@ class MigrationAndReleaseReadinessTests(unittest.TestCase):
         self.assertNotIn("assurance", r_back["decision"])
 
     def test_consumer_vertical_slices_recovery_and_ports_replay_cleanly(self):
+        from indraloom.formal import resolve_tlc_command
+
         bud_copy = self.work / "budget"
         shutil.copytree(ROOT / "examples/assurance/budget", bud_copy)
-        bud_res = run(bud_copy)
-        self.assertEqual(bud_res["decision"]["status"], "pass", bud_res)
-        self.assertEqual(bud_res["decision"]["assurance"]["failed_obligations"], [])
+        if shutil.which("lean"):
+            bud_res = run(bud_copy)
+            self.assertEqual(bud_res["decision"]["status"], "pass", bud_res)
+            self.assertEqual(bud_res["decision"]["assurance"]["failed_obligations"], [])
+        else:
+            bud_inc = run(bud_copy)
+            self.assertEqual(bud_inc["decision"]["status"], "inconclusive", bud_inc)
+            bud_port = run(bud_copy, profile="portable")
+            self.assertEqual(bud_port["decision"]["status"], "pass", bud_port)
+            self.assertFalse(bud_port["decision"]["release_eligible"])
+            self.assertIn("lean", bud_port["decision"]["unverified_tools"])
 
         rec_copy = self.work / "recovery"
         shutil.copytree(ROOT / "examples/assurance/recovery", rec_copy)
-        rec_res = run(rec_copy)
-        self.assertEqual(rec_res["decision"]["status"], "pass", rec_res)
-        self.assertEqual(rec_res["decision"]["assurance"]["failed_obligations"], [])
+        if resolve_tlc_command() is not None:
+            rec_res = run(rec_copy)
+            self.assertEqual(rec_res["decision"]["status"], "pass", rec_res)
+            self.assertEqual(rec_res["decision"]["assurance"]["failed_obligations"], [])
+        else:
+            rec_inc = run(rec_copy)
+            self.assertEqual(rec_inc["decision"]["status"], "inconclusive", rec_inc)
+            rec_port = run(rec_copy, profile="portable")
+            self.assertEqual(rec_port["decision"]["status"], "pass", rec_port)
+            self.assertFalse(rec_port["decision"]["release_eligible"])
+            self.assertIn("tlc", rec_port["decision"]["unverified_tools"])
 
         ports_copy = self.work / "ports"
         shutil.copytree(ROOT / "examples/assurance/ports", ports_copy)

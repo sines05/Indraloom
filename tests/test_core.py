@@ -32,11 +32,25 @@ class Runtime(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def test_empty_and_overwrite(self):
-        self.assertEqual(self.cli("init")[0], 0)
+        code, init_res = self.cli("init")
+        self.assertEqual(code, 0, init_res)
+        self.assertEqual(init_res["version"], 2)
+        self.assertEqual(init_res["mode"], "enforce")
+        self.assertTrue((self.root / "assurance/manifest.json").is_file())
+        ins_code, ins_res = self.cli("inspect")
+        self.assertEqual(ins_code, 0, ins_res)
+        self.assertIn("policy_error", ins_res)
         self.assertEqual(self.cli("init")[0], 2)
         self.assertEqual(self.cli("verify")[0], 2)
         self.configure(cmd(program="raise SystemExit(1)"))
         self.assertEqual(self.cli("verify")[0], 1)
+
+    def test_init_v1_option(self):
+        code, res = self.cli("init", "--version", "1")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["version"], 1)
+        self.assertIn("version = 1", (self.root / "indraloom.toml").read_text(encoding="utf-8"))
+        self.assertFalse((self.root / "assurance/manifest.json").exists())
 
     def test_dependency_blocking_and_minimum(self):
         self.configure(

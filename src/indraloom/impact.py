@@ -4,7 +4,6 @@ import ast
 from collections import defaultdict, deque
 import os
 from pathlib import Path, PurePosixPath
-import re
 
 
 _SKIP = {
@@ -23,99 +22,511 @@ _SKIP = {
 }
 
 JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-_JS_IMPORT = re.compile(
-    r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"\n;]*?\bfrom\s+)?['"]([^'"\n]+)['"]|\brequire\s*\(\s*['"]([^'"\n]+)['"]\s*\)"""
-)
-_JS_DYNAMIC = re.compile(r"\b(?:import\s*\(|require\s*\(\s*[^'\"`\s)])")
 _JS_REGEX_PREFIX_KW = frozenset(
-    {"return", "case", "throw", "typeof", "void", "delete", "in", "of", "new", "yield", "await", "else"}
+    {
+        "return",
+        "case",
+        "throw",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "yield",
+        "await",
+        "else",
+        "do",
+        "default",
+    }
 )
+_JS_COND_KW = frozenset({"if", "while", "for", "with"})
+_JS_MULTI_PUNCT = (
+    ">>>=",
+    "===",
+    "!==",
+    ">>>",
+    "<<=",
+    ">>=",
+    "**=",
+    "&&=",
+    "||=",
+    "??=",
+    "...",
+    "++",
+    "--",
+    "=>",
+    "?.",
+    "**",
+    "<<",
+    ">>",
+    "<=",
+    ">=",
+    "==",
+    "!=",
+    "&&",
+    "||",
+    "??",
+    "+=",
+    "-=",
+    "*=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+)
+_JS_SINGLE_PUNCT = frozenset("+-*%<>=&|^!~?:;,.@")
 
 
-def _strip_js_comments(text: str) -> str:
-    """Strip JS/TS line & block comments while preserving strings, templates, and regex literals."""
-    out: list[str] = []
+def _lex_js(text: str) -> tuple[list[tuple[str, str, bool]], bool]:
+    """Zero-dependency state-machine JS/TS lexer.
+
+    Accurately distinguishes comments, strings, template literals (including
+    ``${...}`` interpolation), division (``/``, ``/=``), and regex literals
+    (``/.../flags`` with ``[...]`` classes and escapes). Sets ``uncertain=True``
+    conservatively on unclosed or unbalanced syntax.
+    """
+    tokens: list[tuple[str, str, bool]] = []
     n = len(text)
     i = 0
+    uncertain = False
     expect_regex = True
+    after_dot = False
+    pending_nl = False
+    paren_stack: list[bool] = []
+    bracket_depth = 0
+    brace_depth = 0
+    template_brace_stack: list[int] = []
+
+    if text.startswith("#!"):
+        while i < n and text[i] != "\n":
+            i += 1
+
+    def scan_template_part(is_head: bool, start_nl: bool) -> None:
+        nonlocal i, uncertain, expect_regex, after_dot
+        buf: list[str] = []
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                if i + 1 >= n:
+                    uncertain = True
+                    i += 1
+                    break
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if c == "$" and i + 1 < n and text[i + 1] == "{":
+                i += 2
+                tokens.append(("TEMPLATE_HEAD" if is_head else "TEMPLATE_MID", "".join(buf), start_nl))
+                template_brace_stack.append(0)
+                expect_regex = True
+                after_dot = False
+                return
+            if c == "`":
+                i += 1
+                tokens.append(("TEMPLATE" if is_head else "TEMPLATE_TAIL", "".join(buf), start_nl))
+                expect_regex = False
+                after_dot = False
+                return
+            buf.append(c)
+            i += 1
+        uncertain = True
+        tokens.append(("TEMPLATE" if is_head else "TEMPLATE_TAIL", "".join(buf), start_nl))
+        expect_regex = False
+        after_dot = False
+
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        if ch in ("'", '"', "`"):
-            quote = ch
-            out.append(ch)
+
+        if ch in (" ", "\t", "\v", "\f"):
             i += 1
-            while i < n:
-                c = text[i]
-                out.append(c)
-                if c == "\\" and i + 1 < n:
-                    out.append(text[i + 1])
-                    i += 2
-                    continue
-                i += 1
-                if c == quote:
-                    break
-            expect_regex = False
-        elif ch == "/" and nxt == "/":
+            continue
+        if ch in ("\n", "\r"):
+            pending_nl = True
+            i += 1
+            continue
+
+        # Comments
+        if ch == "/" and nxt == "/":
             i += 2
             while i < n and text[i] != "\n":
                 i += 1
-            out.append(" ")
-        elif ch == "/" and nxt == "*":
+            continue
+        if ch == "/" and nxt == "*":
             i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+            closed = False
+            while i < n:
+                if text[i] in ("\n", "\r"):
+                    pending_nl = True
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
                 i += 1
-            i += 2 if i + 1 < n else 0
-            out.append(" ")
-        elif ch == "/" and expect_regex:
-            out.append(ch)
+            if not closed:
+                uncertain = True
+            continue
+
+        nl = pending_nl
+        pending_nl = False
+
+        # Strings
+        if ch in ("'", '"'):
+            quote = ch
             i += 1
-            in_class = False
+            buf: list[str] = []
+            closed = False
             while i < n:
                 c = text[i]
-                out.append(c)
-                if c == "\\" and i + 1 < n:
-                    out.append(text[i + 1])
+                if c == "\\":
+                    if i + 1 >= n:
+                        uncertain = True
+                        i += 1
+                        break
+                    nxt_esc = text[i + 1]
+                    if nxt_esc == "\r" and i + 2 < n and text[i + 2] == "\n":
+                        i += 3
+                        continue
+                    if nxt_esc in ("\n", "\r"):
+                        i += 2
+                        continue
+                    buf.append(nxt_esc)
                     i += 2
                     continue
-                if c == "[":
-                    in_class = True
-                elif c == "]":
-                    in_class = False
-                elif c == "/" and not in_class:
-                    i += 1
-                    while i < n and text[i].isalpha():
-                        out.append(text[i])
-                        i += 1
+                if c in ("\n", "\r"):
+                    uncertain = True
                     break
-                elif c in ("\n", "\r"):
+                if c == quote:
                     i += 1
+                    closed = True
                     break
+                buf.append(c)
                 i += 1
+            if not closed:
+                uncertain = True
+            tokens.append(("STRING", "".join(buf), nl))
             expect_regex = False
-        elif ch.isspace():
-            out.append(ch)
+            after_dot = False
+            continue
+
+        # Template literal start
+        if ch == "`":
             i += 1
-        elif ch.isalpha() or ch in ("_", "$"):
+            scan_template_part(is_head=True, start_nl=nl)
+            continue
+
+        # Slash: regex literal vs division operator
+        if ch == "/":
+            if expect_regex:
+                start = i
+                i += 1
+                in_class = False
+                closed = False
+                while i < n:
+                    c = text[i]
+                    if c == "\\":
+                        if i + 1 >= n or text[i + 1] in ("\n", "\r"):
+                            uncertain = True
+                            break
+                        i += 2
+                        continue
+                    if c in ("\n", "\r"):
+                        uncertain = True
+                        break
+                    if c == "[" and not in_class:
+                        in_class = True
+                    elif c == "]" and in_class:
+                        in_class = False
+                    elif c == "/" and not in_class:
+                        i += 1
+                        while i < n and text[i].isalpha():
+                            i += 1
+                        closed = True
+                        break
+                    i += 1
+                if not closed:
+                    uncertain = True
+                tokens.append(("REGEX", text[start:i], nl))
+                expect_regex = False
+                after_dot = False
+            else:
+                if nxt == "=":
+                    i += 2
+                    tokens.append(("PUNCT", "/=", nl))
+                else:
+                    i += 1
+                    tokens.append(("PUNCT", "/", nl))
+                expect_regex = True
+                after_dot = False
+            continue
+
+        # Delimiters & template interpolation closing
+        if ch == "(":
+            is_cond = False
+            if tokens and not after_dot:
+                prev_k, prev_v, _ = tokens[-1]
+                if prev_k == "IDENT" and prev_v in _JS_COND_KW:
+                    is_cond = True
+                elif (
+                    prev_k == "IDENT"
+                    and prev_v == "await"
+                    and len(tokens) >= 2
+                    and tokens[-2][:2] == ("IDENT", "for")
+                ):
+                    is_cond = True
+            paren_stack.append(is_cond)
+            tokens.append(("PUNCT", "(", nl))
+            expect_regex = True
+            after_dot = False
+            i += 1
+            continue
+        if ch == ")":
+            if not paren_stack:
+                uncertain = True
+                is_cond = False
+            else:
+                is_cond = paren_stack.pop()
+            tokens.append(("PUNCT", ")", nl))
+            expect_regex = is_cond
+            after_dot = False
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            tokens.append(("PUNCT", "[", nl))
+            expect_regex = True
+            after_dot = False
+            i += 1
+            continue
+        if ch == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                uncertain = True
+                bracket_depth = 0
+            tokens.append(("PUNCT", "]", nl))
+            expect_regex = False
+            after_dot = False
+            i += 1
+            continue
+        if ch == "{":
+            if template_brace_stack:
+                template_brace_stack[-1] += 1
+            else:
+                brace_depth += 1
+            tokens.append(("PUNCT", "{", nl))
+            expect_regex = True
+            after_dot = False
+            i += 1
+            continue
+        if ch == "}":
+            if template_brace_stack:
+                if template_brace_stack[-1] == 0:
+                    template_brace_stack.pop()
+                    i += 1
+                    scan_template_part(is_head=False, start_nl=nl)
+                    continue
+                template_brace_stack[-1] -= 1
+            else:
+                brace_depth -= 1
+                if brace_depth < 0:
+                    uncertain = True
+                    brace_depth = 0
+            tokens.append(("PUNCT", "}", nl))
+            expect_regex = True
+            after_dot = False
+            i += 1
+            continue
+
+        # Identifiers (including ES2022 private `#ident`)
+        if ch == "#" and (nxt.isalpha() or nxt in ("_", "$")):
             start = i
+            i += 2
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            tokens.append(("IDENT", text[start:i], nl))
+            expect_regex = False
+            after_dot = False
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
             while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
                 i += 1
             word = text[start:i]
-            out.append(word)
-            expect_regex = word in _JS_REGEX_PREFIX_KW
-        elif ch.isdigit():
-            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
-                out.append(text[i])
+            tokens.append(("IDENT", word, nl))
+            expect_regex = (not after_dot) and (word in _JS_REGEX_PREFIX_KW)
+            after_dot = False
+            continue
+
+        # Numbers (hex/bin/oct/decimal/scientific/BigInt)
+        if ch.isdigit() or (ch == "." and nxt.isdigit()):
+            start = i
+            if ch == "0" and nxt in ("x", "X", "b", "B", "o", "O"):
+                i += 2
+                while i < n and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+            else:
+                while i < n and (text[i].isdigit() or text[i] == "_"):
+                    i += 1
+                if i < n and text[i] == ".":
+                    i += 1
+                    while i < n and (text[i].isdigit() or text[i] == "_"):
+                        i += 1
+                if i < n and text[i] in ("e", "E"):
+                    i += 1
+                    if i < n and text[i] in ("+", "-"):
+                        i += 1
+                    while i < n and (text[i].isdigit() or text[i] == "_"):
+                        i += 1
+            if i < n and text[i] == "n":
                 i += 1
+            tokens.append(("NUMBER", text[start:i], nl))
             expect_regex = False
-        else:
-            out.append(ch)
-            if ch in (")", "]", "}"):
+            after_dot = False
+            continue
+
+        # Multi-character and single-character punctuators
+        matched_op = None
+        for op in _JS_MULTI_PUNCT:
+            if text.startswith(op, i):
+                matched_op = op
+                break
+        if matched_op is not None:
+            i += len(matched_op)
+            tokens.append(("PUNCT", matched_op, nl))
+            if matched_op in ("++", "--"):
                 expect_regex = False
+                after_dot = False
+            elif matched_op == "?.":
+                expect_regex = False
+                after_dot = True
             else:
                 expect_regex = True
+                after_dot = False
+            continue
+        if ch in _JS_SINGLE_PUNCT:
             i += 1
-    return "".join(out)
+            tokens.append(("PUNCT", ch, nl))
+            if ch == ".":
+                expect_regex = False
+                after_dot = True
+            else:
+                expect_regex = True
+                after_dot = False
+            continue
+
+        # Unknown/ambiguous character
+        uncertain = True
+        i += 1
+        after_dot = False
+
+    if paren_stack or bracket_depth != 0 or brace_depth != 0 or template_brace_stack:
+        uncertain = True
+    return tokens, uncertain
+
+
+def _extract_js_imports(tokens: list[tuple[str, str, bool]]) -> tuple[list[str], bool]:
+    """Extract static JS/TS import/export/require specifiers and detect dynamic imports."""
+    specs: list[str] = []
+    has_dynamic = False
+    m = len(tokens)
+    for idx, (kind, val, nl) in enumerate(tokens):
+        if kind != "IDENT":
+            continue
+        prev_k, prev_v, _ = tokens[idx - 1] if idx > 0 else ("", "", True)
+        after_dot = prev_k == "PUNCT" and prev_v in (".", "?.")
+        if after_dot:
+            continue
+
+        if val == "require":
+            if idx + 1 < m and tokens[idx + 1][:2] == ("PUNCT", "("):
+                if idx + 3 < m and tokens[idx + 2][0] == "STRING" and tokens[idx + 3][:2] == ("PUNCT", ")"):
+                    specs.append(tokens[idx + 2][1])
+                else:
+                    has_dynamic = True
+        elif val == "import":
+            if idx + 1 < m and tokens[idx + 1][:2] == ("PUNCT", "("):
+                has_dynamic = True
+                continue
+            if idx + 1 < m and tokens[idx + 1][0] == "PUNCT" and tokens[idx + 1][1] in (".", "?."):
+                continue
+            at_stmt_start = idx == 0 or nl or (prev_k == "PUNCT" and prev_v in (";", "{", "}", ")"))
+            if not at_stmt_start:
+                continue
+            if idx + 1 < m and tokens[idx + 1][0] == "STRING":
+                specs.append(tokens[idx + 1][1])
+                continue
+            j = idx + 1
+            while j < m:
+                jk, jv, jnl = tokens[j]
+                if (jk, jv) == ("PUNCT", ";"):
+                    break
+                if (
+                    j > idx + 1
+                    and jnl
+                    and (jk, jv)
+                    in {
+                        ("IDENT", "import"),
+                        ("IDENT", "export"),
+                        ("IDENT", "const"),
+                        ("IDENT", "let"),
+                        ("IDENT", "var"),
+                        ("IDENT", "function"),
+                        ("IDENT", "class"),
+                    }
+                ):
+                    break
+                if (jk, jv) == ("IDENT", "from") and j + 1 < m and tokens[j + 1][0] == "STRING":
+                    specs.append(tokens[j + 1][1])
+                    break
+                j += 1
+        elif val == "export":
+            at_stmt_start = idx == 0 or nl or (prev_k == "PUNCT" and prev_v in (";", "{", "}", ")"))
+            if not at_stmt_start:
+                continue
+            j = idx + 1
+            while j < m:
+                jk, jv, _ = tokens[j]
+                if (jk, jv) in {("PUNCT", ";"), ("PUNCT", "=")}:
+                    break
+                if jk == "IDENT" and jv in {
+                    "const",
+                    "let",
+                    "var",
+                    "function",
+                    "class",
+                    "default",
+                    "interface",
+                    "enum",
+                    "declare",
+                    "abstract",
+                    "async",
+                }:
+                    break
+                if (jk, jv) == ("IDENT", "from") and j + 1 < m and tokens[j + 1][0] == "STRING":
+                    specs.append(tokens[j + 1][1])
+                    break
+                j += 1
+    return specs, has_dynamic
+
+
+def _strip_js_comments(text: str) -> str:
+    """Render token stream without comments for diagnostic/backward compatibility."""
+    tokens, _ = _lex_js(text)
+    parts: list[str] = []
+    for kind, val, nl in tokens:
+        if nl and parts:
+            parts.append("\n")
+        if kind == "STRING":
+            parts.append(repr(val))
+        elif kind == "TEMPLATE":
+            parts.append(f"`{val}`")
+        else:
+            parts.append(val)
+        parts.append(" ")
+    return "".join(parts).strip()
 
 
 def _sources(root, warnings):
@@ -251,11 +662,13 @@ def impact(root: Path, changed: list[str]) -> dict:
         except (OSError, ValueError):
             warnings.add(f"Cannot parse source: {path}")
             continue
-        text = _strip_js_comments(raw_text)
-        if _JS_DYNAMIC.search(text):
+        tokens, lex_uncertain = _lex_js(raw_text)
+        if lex_uncertain:
+            warnings.add(f"Ambiguous or unclosed JS/TS syntax: {path}")
+        specs, has_dynamic = _extract_js_imports(tokens)
+        if has_dynamic:
             warnings.add(f"Possible dynamic import: {path}")
-        for match in _JS_IMPORT.finditer(text):
-            spec = match.group(1) or match.group(2)
+        for spec in specs:
             if spec and spec.startswith("."):
                 target = _resolve_js(path, spec, js_set)
                 if target is None:

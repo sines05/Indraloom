@@ -127,7 +127,8 @@ class HardeningV22Tests(unittest.TestCase):
         )
         self.assertEqual(mcp_ass["manifest_obligation_ids"], ["O-MAIN"])
 
-        # Binding assessed obligations via manifest `covers` clears unbound blocker and allows PASS
+        # Negative control (B2): binding assessed obligations to `ok_check` (`print(1)`) via `covers`
+        # clears unbound_required_obligations ONLY by name, and MUST fail closed due to method mismatch!
         (repo / "assurance" / "manifest.json").write_text(
             json.dumps(
                 {
@@ -142,6 +143,97 @@ class HardeningV22Tests(unittest.TestCase):
                             "method": "command",
                             "checks": ["ok_check"],
                             "covers": ["OBL-EFFECT-SAFETY", "OBL-LOGIC-CORE", "OBL-VERIFIER-CHALLENGE"],
+                            "critical": True,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep_weak_covers = core_run(repo, base="HEAD")
+        self.assertEqual(rep_weak_covers["plan"]["assurance"]["unbound_required_obligations"], [])
+        self.assertEqual(rep_weak_covers["decision"]["status"], "inconclusive", rep_weak_covers["decision"])
+        self.assertTrue(
+            any(
+                "method_evidence_mismatch:" in r
+                for r in rep_weak_covers["decision"]["assurance"]["reason_codes"]
+            ),
+            rep_weak_covers["decision"],
+        )
+
+        # Positive control: bind genuine typed checks (fault, stateful, calibration, property, python_mutation)
+        (repo / "logic.py").write_text("def add_pos(x):\n    return x + 1\n", encoding="utf-8")
+        (repo / "test_logic_mod.py").write_text(
+            "from logic import add_pos\nassert add_pos(1) == 2\n", encoding="utf-8"
+        )
+        (repo / "drv.py").write_text(
+            "import json, sys\nreq = json.load(sys.stdin)\n"
+            "w = dict(req)\n"
+            "if 'fault' in req:\n    w['injected'] = req['fault']\n"
+            "print(json.dumps({'ok': True, 'witness': w}))\n",
+            encoding="utf-8",
+        )
+        (repo / "cal_chk.py").write_text(
+            "import sys\ntxt = open(sys.argv[1]).read()\n"
+            "if 'BAD' in txt:\n    print('DEFECT_FOUND')\n    raise SystemExit(1)\nprint('OK')\n",
+            encoding="utf-8",
+        )
+        (repo / "good.txt").write_text("GOOD\n", encoding="utf-8")
+        (repo / "bad.txt").write_text("BAD\n", encoding="utf-8")
+        (repo / "indraloom.toml").write_text(
+            "version = 2\n"
+            "[assurance]\n"
+            'manifest = "assurance/manifest.json"\n'
+            'mode = "enforce"\n'
+            "[[checks]]\n"
+            'id = "ok_check"\nkind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', 'print(1)'])}\n"
+            "[[checks]]\n"
+            'id = "prop_chk"\nkind = "property"\n'
+            'driver = "drv.py"\nseed = 1\ncases = 3\ndomains = {x = [0, 1, 2]}\n'
+            "[[checks]]\n"
+            'id = "st_chk"\nkind = "stateful"\n'
+            'driver = "drv.py"\nactions = ["a"]\ndepth = 1\n'
+            "[[checks]]\n"
+            'id = "flt_chk"\nkind = "fault"\n'
+            'driver = "drv.py"\nfaults = ["timeout"]\n'
+            "[[checks]]\n"
+            'id = "cal_chk"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal_chk.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal_chk.py"]\n'
+            "[[checks]]\n"
+            'id = "cal_neg"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal_chk.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal_chk.py"]\n'
+            "[[checks]]\n"
+            'id = "mut_chk"\nkind = "python_mutation"\n'
+            'source = "logic.py"\ninclude = ["test_logic_mod.py"]\n'
+            'fingerprint = "AssertionError"\nlimit = 5\n'
+            f"argv = {json.dumps([sys.executable, 'test_logic_mod.py'])}\n",
+            encoding="utf-8",
+        )
+        (repo / "assurance" / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": "indraloom.assurance.manifest/v2",
+                    "requirements": ["REQ-1"],
+                    "invariants": ["INV-1"],
+                    "obligations": [
+                        {
+                            "id": "O-MAIN",
+                            "invariant_id": "INV-1",
+                            "requirement_id": "REQ-1",
+                            "method": "command",
+                            "checks": ["ok_check", "prop_chk", "st_chk", "flt_chk", "cal_chk", "mut_chk"],
+                            "negative_controls": ["cal_neg"],
+                            "covers": [
+                                "OBL-EFFECT-SAFETY",
+                                "OBL-LOGIC-CORE",
+                                "OBL-VERIFIER-CHALLENGE",
+                                "OBL-RESOLVE-UNRESOLVED",
+                            ],
                             "critical": True,
                         }
                     ],

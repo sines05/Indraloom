@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable
+from contextlib import ExitStack
+import os
 from pathlib import Path
 import random
+import signal
 import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from .trace import VirtualClock
 
 _VALID_MODES = frozenset({"parallel_independent", "true_interleaving"})
-_CRASHED_GENERATORS: deque[Any] = deque(maxlen=256)
+_VALID_KILL_POINTS = frozenset({"after_claim", "after_claim_before_commit", "mid_transaction"})
+
+
+class _ScheduleCampaignResult(dict):
+    """Dict result carrying any unclosed simulated-crash generators only for its own lifetime."""
+
+    def __init__(self, *args: Any, suspended_generators: list[Any] | None = None, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._suspended_generators = suspended_generators or []
 
 
 class VirtualNetwork:
@@ -80,22 +93,28 @@ def run_schedule_campaign(
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     if len(schedule) > max_steps:
-        return {
-            "status": "inconclusive",
-            "reason": "schedule_bound_exceeded",
-            "liveness_proved": False,
-            "mode": mode,
-            "seed": seed,
-            "max_steps": max_steps,
-            "schedule": list(schedule),
-            "order": [],
-            "faults": [],
-            "crashes": [],
-            "history": [],
-        }
+        return _ScheduleCampaignResult(
+            {
+                "status": "inconclusive",
+                "reason": "schedule_bound_exceeded",
+                "evidence_class": "cooperative_simulation",
+                "accepted_as_hard_crash": False,
+                "hard_crash_evidence": False,
+                "liveness_proved": False,
+                "mode": mode,
+                "seed": seed,
+                "max_steps": max_steps,
+                "schedule": list(schedule),
+                "order": [],
+                "faults": [],
+                "crashes": [],
+                "history": [],
+            }
+        )
 
     rng = random.Random(seed)
     generators: dict[str, Any] = {}
+    suspended_crashed: list[Any] = []
     finished: set[str] = set()
     crashes: list[dict] = []
     faults: list[dict] = []
@@ -142,23 +161,30 @@ def run_schedule_campaign(
             if fault == "cancel" and gen_obj is not None:
                 gen_obj.close()
             elif gen_obj is not None:
-                # Simulated SIGKILL/crash must never execute cooperative `try/finally` blocks.
-                _CRASHED_GENERATORS.append(gen_obj)
+                # Retain simulated-crash generator only on this campaign result (never a global deque)
+                # while keeping cooperative simulation strictly marked as non-hard-crash evidence.
+                suspended_crashed.append(gen_obj)
 
-    return {
-        "status": "pass",
-        "reason": "schedule_completed",
-        "liveness_proved": False,
-        "mode": mode,
-        "seed": seed,
-        "max_steps": max_steps,
-        "schedule": [dict(s) for s in schedule],
-        "order": order,
-        "faults": faults,
-        "crashes": crashes,
-        "history": history,
-        "actors_finished": sorted(finished),
-    }
+    return _ScheduleCampaignResult(
+        {
+            "status": "pass",
+            "reason": "schedule_completed",
+            "evidence_class": "cooperative_simulation",
+            "accepted_as_hard_crash": False,
+            "hard_crash_evidence": False,
+            "liveness_proved": False,
+            "mode": mode,
+            "seed": seed,
+            "max_steps": max_steps,
+            "schedule": [dict(s) for s in schedule],
+            "order": order,
+            "faults": faults,
+            "crashes": crashes,
+            "history": history,
+            "actors_finished": sorted(finished),
+        },
+        suspended_generators=suspended_crashed,
+    )
 
 
 def replay_schedule(
@@ -236,3 +262,234 @@ def run_commit_interruption_campaign(db_path: Path, job_id: str) -> dict:
         "snapshot_preserved": after_rows == before_rows,
         "job_after": row,
     }
+
+
+_HARD_CRASH_WORKER_SCRIPT = """
+from pathlib import Path
+import sqlite3
+import sys
+
+db_path = Path(sys.argv[1])
+job_id = sys.argv[2]
+kill_point = sys.argv[3]
+marker_path = Path(sys.argv[4])
+
+conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+try:
+    if kill_point in ("after_claim", "after_claim_before_commit"):
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE jobs SET status = 'running', owner = 'worker-sigkill' WHERE id = ? AND status = 'pending'",
+            (job_id,),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("Failed to claim job")
+        conn.execute("COMMIT")
+    if kill_point in ("after_claim_before_commit", "mid_transaction"):
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE jobs SET status = 'completed', result = 'uncommitted-phantom' WHERE id = ?",
+            (job_id,),
+        )
+    print(f"KILL_POINT:{kill_point}", flush=True)
+    sys.stdin.read()
+finally:
+    marker_path.write_text("finally_executed\\n", encoding="utf-8")
+    try:
+        conn.execute("UPDATE jobs SET result = 'finally-cleanup' WHERE id = ?", (job_id,))
+    except Exception:
+        pass
+    conn.close()
+"""
+
+
+def run_hard_crash_campaign(
+    db_path: Path | None = None,
+    job_id: str = "hard-crash-job",
+    *,
+    kill_point: str = "after_claim_before_commit",
+    timeout: float = 10.0,
+) -> dict:
+    """Spawn a real worker subprocess on a fresh disposable SQLite DB, SIGKILL at handshake, and verify durability."""
+    if kill_point not in _VALID_KILL_POINTS:
+        raise ValueError(f"kill_point must be one of {sorted(_VALID_KILL_POINTS)}, got {kill_point!r}")
+
+    with ExitStack() as stack:
+        marker_dir = Path(stack.enter_context(TemporaryDirectory(prefix="indraloom-hc-marker-")))
+        finally_marker = marker_dir / "finally_ran.txt"
+        if db_path is None:
+            db_dir = Path(stack.enter_context(TemporaryDirectory(prefix="indraloom-hc-db-")))
+            target_db = db_dir / "hard_crash.db"
+        else:
+            target_db = Path(db_path)
+            sidecars = [
+                target_db,
+                Path(f"{target_db}-wal"),
+                Path(f"{target_db}-journal"),
+                Path(f"{target_db}-shm"),
+            ]
+            if any(p.exists() for p in sidecars):
+                return {
+                    "status": "inconclusive",
+                    "evidence_class": "os_hard_crash",
+                    "accepted_as_hard_crash": False,
+                    "hard_crash_evidence": False,
+                    "reason": "existing_db_prohibited",
+                    "db_path": str(target_db),
+                    "job_id": job_id,
+                    "summary": "Refused to run hard crash campaign against pre-existing DB.",
+                }
+            target_db.parent.mkdir(parents=True, exist_ok=True)
+
+        init_conn = sqlite3.connect(target_db, timeout=5.0, isolation_level=None)
+        try:
+            init_conn.execute(
+                "CREATE TABLE jobs ("
+                "id TEXT PRIMARY KEY, status TEXT NOT NULL, owner TEXT, receipt TEXT, result TEXT)"
+            )
+            init_conn.execute("BEGIN IMMEDIATE")
+            init_conn.execute(
+                "INSERT INTO jobs (id, status, owner, receipt, result) VALUES (?, 'pending', NULL, 'rcpt-1', NULL)",
+                (job_id,),
+            )
+            init_conn.execute("COMMIT")
+        finally:
+            init_conn.close()
+
+        sigkill_num = int(getattr(signal, "SIGKILL", signal.SIGTERM))
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _HARD_CRASH_WORKER_SCRIPT,
+                str(target_db),
+                job_id,
+                kill_point,
+                str(finally_marker),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        handshake_line = ""
+        handshake_confirmed = False
+        rc: int | None = None
+        try:
+            assert proc.stdout is not None
+            handshake_line = proc.stdout.readline().strip()
+            expected_handshake = f"KILL_POINT:{kill_point}"
+            handshake_confirmed = handshake_line == expected_handshake
+            if not handshake_confirmed:
+                proc.kill()
+                rc = proc.wait(timeout=timeout)
+            else:
+                os.kill(proc.pid, sigkill_num)
+                rc = proc.wait(timeout=timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                rc = proc.wait(timeout=timeout)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        killed_by_sigkill = rc == -sigkill_num
+        finally_executed = finally_marker.exists()
+
+        verify_conn = sqlite3.connect(target_db, timeout=5.0, isolation_level=None)
+        verify_conn.row_factory = sqlite3.Row
+        try:
+            row_after_crash = verify_conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            job_after_crash = dict(row_after_crash) if row_after_crash is not None else None
+        finally:
+            verify_conn.close()
+
+        phantom_rolled_back = (
+            job_after_crash is not None
+            and job_after_crash["result"] is None
+            and job_after_crash["status"] != "completed"
+        )
+        if kill_point in ("after_claim", "after_claim_before_commit"):
+            committed_claim_persisted = (
+                job_after_crash is not None
+                and job_after_crash["status"] == "running"
+                and job_after_crash["owner"] == "worker-sigkill"
+            )
+        else:
+            committed_claim_persisted = (
+                job_after_crash is not None
+                and job_after_crash["status"] == "pending"
+                and job_after_crash["owner"] is None
+            )
+
+        rec_conn = sqlite3.connect(target_db, timeout=5.0, isolation_level=None)
+        rec_conn.row_factory = sqlite3.Row
+        try:
+            rec_conn.execute("BEGIN IMMEDIATE")
+            if kill_point in ("after_claim", "after_claim_before_commit"):
+                rec_conn.execute(
+                    "UPDATE jobs SET status = 'recovered', owner = 'recovery-worker' "
+                    "WHERE id = ? AND status = 'running'",
+                    (job_id,),
+                )
+            else:
+                rec_conn.execute(
+                    "UPDATE jobs SET status = 'recovered', owner = 'recovery-worker' "
+                    "WHERE id = ? AND status = 'pending'",
+                    (job_id,),
+                )
+            rec_conn.execute("COMMIT")
+        finally:
+            rec_conn.close()
+
+        check_conn = sqlite3.connect(target_db, timeout=5.0)
+        check_conn.row_factory = sqlite3.Row
+        try:
+            row_after_recovery = check_conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            job_after_recovery = dict(row_after_recovery) if row_after_recovery is not None else None
+        finally:
+            check_conn.close()
+
+        recovery_verified = (
+            job_after_recovery is not None
+            and job_after_recovery["status"] == "recovered"
+            and job_after_recovery["owner"] == "recovery-worker"
+            and job_after_recovery["result"] is None
+        )
+        ok = (
+            handshake_confirmed
+            and killed_by_sigkill
+            and not finally_executed
+            and phantom_rolled_back
+            and committed_claim_persisted
+            and recovery_verified
+        )
+        return {
+            "status": "pass" if ok else "fail",
+            "evidence_class": "os_hard_crash",
+            "accepted_as_hard_crash": bool(ok),
+            "hard_crash_evidence": bool(ok),
+            "reason": "sigkill_verified_durable_recovery" if ok else "hard_crash_verification_failed",
+            "db_path": str(target_db),
+            "job_id": job_id,
+            "pid": proc.pid,
+            "signal": "SIGKILL",
+            "signal_num": sigkill_num,
+            "returncode": rc,
+            "killed_by_sigkill": killed_by_sigkill,
+            "finally_executed": finally_executed,
+            "kill_point": {
+                "name": kill_point,
+                "handshake": handshake_line,
+                "confirmed": handshake_confirmed,
+                "worker_pid": proc.pid,
+            },
+            "durability": {
+                "committed_claim_persisted": committed_claim_persisted,
+                "phantom_uncommitted_rolled_back": phantom_rolled_back,
+                "recovery_verified": recovery_verified,
+                "job_after_crash": job_after_crash,
+                "job_after_recovery": job_after_recovery,
+            },
+        }

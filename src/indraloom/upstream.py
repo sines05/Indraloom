@@ -102,7 +102,11 @@ def verify_model_anchors(
 ) -> dict:
     """Verify vstack source anchors and confirm modeled operators are defined in the TLA+ model."""
     root = root.resolve()
-    base = upstream({"anchors": anchors, "paths": paths, "fields": fields}, root, root / ".indraloom" / "tmp")
+    from .storage import runtime_subdir
+
+    base = upstream(
+        {"anchors": anchors, "paths": paths, "fields": fields}, root, runtime_subdir(root, "tmp", create=True)
+    )
     if base["status"] != "pass":
         return base
 

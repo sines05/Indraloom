@@ -24,13 +24,15 @@ def main() -> int:
 
     for act in req["actions"]:
         aid = act["id"]
-        key = act.get("operation_id") or aid
+        key = act["operation_id"] if "operation_id" in act and act["operation_id"] is not None else aid
         op = act.get("op")
         amount = act.get("amount")
         accepted = False
         err = None
 
-        if not _is_nat(amount):
+        if not isinstance(key, str) or not key.strip():
+            err = "Operation id must be a nonblank string"
+        elif not _is_nat(amount):
             err = f"amount must be non-negative int, got {amount!r}"
         elif key in memo:
             prev_op, prev_amt, prev_acc = memo[key]
@@ -60,6 +62,7 @@ def main() -> int:
         observations.append(
             {
                 "id": aid,
+                "operation_id": key,
                 "accepted": accepted,
                 "error": err,
                 "state": {"limit": limit, "used": used, "reserved": reserved},
@@ -73,7 +76,7 @@ def main() -> int:
         "initial": {"limit": init["limit"], "used": init.get("used", 0), "reserved": init.get("reserved", 0)},
         "observations": observations,
     }
-    sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(out, sort_keys=True, ensure_ascii=False) + "\n")
     return 0
 
 

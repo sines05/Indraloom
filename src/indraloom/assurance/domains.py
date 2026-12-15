@@ -143,7 +143,12 @@ class AbsVal:
             return other
         if other.nullable == "bottom":
             return self
-        same_const = self.const_known and other.const_known and self.const_val == other.const_val
+        same_const = (
+            self.const_known
+            and other.const_known
+            and type(self.const_val) is type(other.const_val)
+            and self.const_val == other.const_val
+        )
         same_rid = (
             self.resource_id
             if (self.resource_id is not None and self.resource_id == other.resource_id)
@@ -161,7 +166,12 @@ class AbsVal:
     def widen(self, other: AbsVal) -> AbsVal:
         if self.nullable == "bottom":
             return other
-        same_const = self.const_known and other.const_known and self.const_val == other.const_val
+        same_const = (
+            self.const_known
+            and other.const_known
+            and type(self.const_val) is type(other.const_val)
+            and self.const_val == other.const_val
+        )
         same_rid = (
             self.resource_id
             if (self.resource_id is not None and self.resource_id == other.resource_id)
@@ -244,10 +254,90 @@ def _eval_expr(
         unknowns.append({"kind": "call_top", "line": getattr(expr, "lineno", None), "reason": fname[:80]})
         return AbsVal.top()
 
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        for elt in expr.elts:
+            _eval_expr(elt, env, unknowns, resource_counter)
+        return AbsVal(Interval.top(), "nonnull", False, None, "TOP")
+
     unknowns.append(
         {"kind": "expr_top", "line": getattr(expr, "lineno", None), "reason": ast.unparse(expr)[:80]}
     )
     return AbsVal.top()
+
+
+def _eval_rhs_tree(
+    expr: ast.AST,
+    env: dict[str, AbsVal],
+    unknowns: list[dict],
+    resource_counter: list[int] | None = None,
+) -> AbsVal | tuple:
+    if isinstance(expr, (ast.Tuple, ast.List)) and not any(isinstance(elt, ast.Starred) for elt in expr.elts):
+        return tuple(_eval_rhs_tree(elt, env, unknowns, resource_counter) for elt in expr.elts)
+    return _eval_expr(expr, env, unknowns, resource_counter)
+
+
+def _collapse_rhs_val(rhs: AbsVal | tuple) -> AbsVal:
+    if isinstance(rhs, AbsVal):
+        return rhs
+    return AbsVal(Interval.top(), "nonnull", False, None, "TOP")
+
+
+def _invalidate_target(
+    tgt: ast.AST,
+    state: dict[str, AbsVal],
+    unknowns: list[dict],
+    line: int | None,
+    *,
+    reason_kind: str = "unpack_top",
+) -> None:
+    if isinstance(tgt, ast.Name):
+        state[tgt.id] = AbsVal.top()
+        return
+    if isinstance(tgt, ast.Starred):
+        _invalidate_target(tgt.value, state, unknowns, line, reason_kind=reason_kind)
+        return
+    if isinstance(tgt, (ast.Tuple, ast.List)):
+        unknowns.append({"kind": reason_kind, "target": ast.unparse(tgt), "line": line})
+        for elt in tgt.elts:
+            _invalidate_target(elt, state, unknowns, line, reason_kind=reason_kind)
+        return
+    unknowns.append({"kind": "complex_assign_target", "target": ast.unparse(tgt), "line": line})
+
+
+def _bind_target(
+    tgt: ast.AST,
+    rhs: AbsVal | tuple,
+    state: dict[str, AbsVal],
+    unknowns: list[dict],
+    line: int | None,
+) -> None:
+    if isinstance(tgt, ast.Name):
+        state[tgt.id] = _collapse_rhs_val(rhs)
+        return
+    if isinstance(tgt, (ast.Tuple, ast.List)):
+        starred_indices = [i for i, e in enumerate(tgt.elts) if isinstance(e, ast.Starred)]
+        if isinstance(rhs, tuple) and not starred_indices and len(tgt.elts) == len(rhs):
+            for sub_tgt, sub_rhs in zip(tgt.elts, rhs):
+                _bind_target(sub_tgt, sub_rhs, state, unknowns, line)
+            return
+        if isinstance(rhs, tuple) and len(starred_indices) == 1 and len(rhs) >= len(tgt.elts) - 1:
+            s_idx = starred_indices[0]
+            tail_count = len(tgt.elts) - 1 - s_idx
+            for i in range(s_idx):
+                _bind_target(tgt.elts[i], rhs[i], state, unknowns, line)
+            starred_tgt = tgt.elts[s_idx]
+            assert isinstance(starred_tgt, ast.Starred)
+            _invalidate_target(starred_tgt.value, state, unknowns, line, reason_kind="starred_unpack_top")
+            if tail_count > 0:
+                for offset, sub_tgt in enumerate(tgt.elts[s_idx + 1 :]):
+                    _bind_target(sub_tgt, rhs[len(rhs) - tail_count + offset], state, unknowns, line)
+            return
+        _invalidate_target(tgt, state, unknowns, line, reason_kind="unpack_top")
+        return
+    if isinstance(tgt, ast.Starred):
+        _invalidate_target(tgt.value, state, unknowns, line, reason_kind="starred_unpack_top")
+        return
+    unknowns.append({"kind": "complex_assign_target", "target": ast.unparse(tgt), "line": line})
 
 
 def _flip_op(op: ast.cmpop) -> ast.cmpop | None:
@@ -365,17 +455,30 @@ def interpret_function(
         # Skip final test expression statement? Keep non-expr statements & handle Calls inside Expr
         for idx, stmt in enumerate(block.stmts):
             if isinstance(stmt, ast.Assign):
-                rhs_val = _eval_expr(stmt.value, state, unknowns, resource_counter)
+                pre_state = dict(state)
+                rhs_tree = _eval_rhs_tree(stmt.value, pre_state, unknowns, resource_counter)
+                line = getattr(stmt, "lineno", None)
+                for tgt in stmt.targets:
+                    _bind_target(tgt, rhs_tree, state, unknowns, line)
+            elif isinstance(stmt, ast.AnnAssign):
+                line = getattr(stmt, "lineno", None)
+                if stmt.value is not None:
+                    pre_state = dict(state)
+                    rhs_tree = _eval_rhs_tree(stmt.value, pre_state, unknowns, resource_counter)
+                    _bind_target(stmt.target, rhs_tree, state, unknowns, line)
+                elif isinstance(stmt.target, ast.Name) and stmt.target.id not in state:
+                    state[stmt.target.id] = AbsVal.top()
+            elif isinstance(stmt, ast.Delete):
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
-                        state[tgt.id] = rhs_val
+                        state.pop(tgt.id, None)
                     else:
-                        unknowns.append(
-                            {
-                                "kind": "complex_assign_target",
-                                "target": ast.unparse(tgt),
-                                "line": getattr(stmt, "lineno", None),
-                            }
+                        _invalidate_target(
+                            tgt,
+                            state,
+                            unknowns,
+                            getattr(stmt, "lineno", None),
+                            reason_kind="complex_delete_target",
                         )
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lhs = state.get(stmt.target.id, AbsVal.top())

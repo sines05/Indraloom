@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Stage Checkpoint v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "checkpoint_id",
+    "task_id",
+    "stage",
+    "attempt",
+    "dependency_digests",
+    "rule_version",
+    "artifact_refs",
+    "artifact_digests",
+    "decision_refs",
+    "review_identity",
+    "evidence_refs",
+    "verdict",
+    "reason_codes",
+    "checkpoint_digest"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.checkpoint/v1" },
+    "checkpoint_id": { "type": "string", "minLength": 1 },
+    "task_id": { "type": "string", "minLength": 1 },
+    "stage": { "type": "string", "minLength": 1 },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "dependency_digests": { "type": "object" },
+    "rule_version": { "type": "string", "minLength": 1 },
+    "artifact_refs": { "type": "array", "items": { "type": "string" } },
+    "artifact_digests": { "type": "object" },
+    "decision_refs": { "type": "array", "items": { "type": "string" } },
+    "review_identity": { "type": ["object", "null"] },
+    "evidence_refs": { "type": "array", "items": { "type": "string" } },
+    "verdict": { "enum": ["pass", "fail", "inconclusive", "stale"] },
+    "reason_codes": { "type": "array", "items": { "type": "string" } },
+    "checkpoint_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

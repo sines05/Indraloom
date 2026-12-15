@@ -6,10 +6,13 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import contextvars
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -26,39 +29,43 @@ def digest(obj):
 
 def _inputs(root):
     """Include local untracked source files too; skip dotenv files and do not follow links."""
-    ignored = {
+    root_path = Path(root)
+    always_ignored = {
         ".git",
-        ".venv",
         "__pycache__",
         ".ruff_cache",
         ".pytest_cache",
         ".mypy_cache",
+        ".hypothesis",
+        ".lake",
+    }
+    root_only_ignored = {
+        ".venv",
         "node_modules",
         "dist",
         "build",
         ".tox",
         ".nox",
         ".cache",
-        ".hypothesis",
     }
 
     def onerror(err):
         raise err
 
-    for directory, dirs, files in os.walk(root, onerror=onerror):
+    for directory, dirs, files in os.walk(root_path, onerror=onerror):
         here = Path(directory)
-        skip = ignored | (
-            {"runs", "bench", "state", "lab", "attestations", "formal_lean_build"}
-            if here.name == ".indraloom"
-            else set()
-        )
+        skip = set(always_ignored)
+        if here == root_path:
+            skip |= root_only_ignored
+        if here == root_path / ".indraloom":
+            skip |= {"runs", "bench", "state", "lab", "attestations", "formal_lean_build"}
         dirs[:] = sorted(d for d in dirs if d not in skip and not d.endswith(".egg-info"))
         for name in sorted(files + [d for d in dirs if (here / d).is_symlink()]):
             if (
                 name == ".env"
                 or name.startswith(".env.")
                 or name.endswith((".pyc", ".pyo"))
-                or name == ".coverage"
+                or name in (".coverage", ".lifecycle.lock")
             ):
                 continue
             path = here / name
@@ -92,15 +99,34 @@ def changes(root, base):
     return sorted({os.fsdecode(p) for p in data.split(b"\0") if p})
 
 
-def plan(root: Path, base: str | None = None, *, changed_override: list[str] | None = None) -> dict:
+def plan(
+    root: Path,
+    base: str | None = None,
+    *,
+    changed_override: list[str] | None = None,
+    task: str = "",
+    profile: str = "project",
+    diff_source: str | None = None,
+    compiled_plan: dict | None = None,
+) -> dict:
+    from .assurance.context import build_verification_context, verify_compiled_plan
+
     root = root.resolve()
-    before = digest(dict(_inputs(root)))
+    inputs_map = dict(_inputs(root))
+    before = digest(inputs_map)
     config = load(root)
     checks, contracts = config["checks"], config["contracts"]
-    if changed_override is not None:
-        changed = sorted(set(changed_override))
-    else:
-        changed = changes(root, base) if base else []
+    ctx = build_verification_context(
+        root,
+        base=base,
+        changed_override=changed_override,
+        task=task,
+        profile=profile,
+        diff_source=diff_source,
+        config=config,
+        inputs_map=inputs_map,
+    )
+    changed = list(ctx["selection_changed"])
     affected = changed
     uncertain = False
     if any(p.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) for p in changed):
@@ -145,6 +171,12 @@ def plan(root: Path, base: str | None = None, *, changed_override: list[str] | N
         "version": __version__,
         "subject": before,
         "policy": digest(config),
+        "profile": ctx["profile"],
+        "task": ctx["task"],
+        "context_digest": ctx["context_digest"],
+        "diff_source": ctx["diff_source"],
+        "diff_status": ctx["diff_status"],
+        "fallback_reasons": ctx["fallback_reasons"],
         "base": base,
         "changed": changed,
         "affected": affected,
@@ -167,26 +199,68 @@ def plan(root: Path, base: str | None = None, *, changed_override: list[str] | N
         from .assurance.compiler import compile_assurance_plan
 
         ass = config["assurance"]
-        compiled = compile_assurance_plan(root, base=base, changed=changed, config=config)
+        compiled = compile_assurance_plan(
+            root,
+            base=base,
+            changed=changed_override,
+            task=ctx["task"],
+            profile=ctx["profile"],
+            diff_source=ctx["diff_source"],
+            config=config,
+            context=ctx,
+        )
+        if compiled_plan is not None:
+            verify_compiled_plan(
+                root,
+                compiled_plan,
+                base=base,
+                changed_override=changed_override,
+                task=ctx["task"],
+                profile=ctx["profile"],
+            )
+            if compiled_plan.get("digest") != compiled["digest"]:
+                raise ValueError("Supplied compiled_plan digest does not match trusted context")
+        manifest_obs = [o for o in compiled["obligations"] if o.get("source") == "manifest"]
         p_ass = {
             "mode": ass["mode"],
+            "profile": ctx["profile"],
             "manifest": ass["manifest"],
             "manifest_digest": ass["manifest_digest"],
-            "obligations": ass["obligations"],
+            "obligations": manifest_obs,
+            "requirement_trees": compiled.get("requirement_trees", {}),
+            "merge_conflicts": compiled.get("merge_conflicts", []),
             "compiled_schema": compiled["schema"],
             "compiled_digest": compiled["digest"],
             "assessed_obligations": [o for o in compiled["obligations"] if o.get("source") == "assessed"],
             "unbound_required_obligations": compiled["unbound_required_obligations"],
         }
-        for opt_k in ("requirements", "invariants", "approvals_dir", "approvals_dir_exists"):
+        for opt_k in (
+            "requirements",
+            "invariants",
+            "approvals_dir",
+            "approvals_dir_exists",
+            "approvals_digest",
+            "trust_policy",
+        ):
             if opt_k in ass and ass[opt_k] is not None:
                 p_ass[opt_k] = ass[opt_k]
         p["assurance"] = p_ass
+    elif compiled_plan is not None:
+        verify_compiled_plan(
+            root,
+            compiled_plan,
+            base=base,
+            changed_override=changed_override,
+            task=ctx["task"],
+            profile=ctx["profile"],
+        )
     return {**p, "digest": digest(p)}
 
 
 def _valid(result, minimum):
     if not isinstance(result, dict) or result.get("status") not in ("pass", "fail", "inconclusive"):
+        return False
+    if type(minimum) is not int or minimum < 0:
         return False
     if type(result.get("count")) is not int or result["count"] < 0:
         return False
@@ -197,10 +271,26 @@ def _valid(result, minimum):
     return result["status"] != "pass" or result["count"] >= minimum
 
 
+def _missing_formal_tool_for_kind(kind: str) -> str | None:
+    if kind == "lean":
+        return "lean" if not shutil.which("lean") else None
+    if kind == "tlc":
+        from .formal import resolve_tlc_command
+
+        return "tlc" if resolve_tlc_command() is None else None
+    if kind == "z3":
+        from .formal import resolve_z3_executable
+
+        return "z3" if resolve_z3_executable() is None else None
+    return None
+
+
 def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = None) -> dict:
     """A structural decision, not authentication of user-supplied records."""
+    profile = p.get("profile", "project")
     issues = []
     failed = []
+    unverified_tools: set[str] = set()
     expected = {c["id"]: c for c in p["checks"]}
     if not expected:
         issues.append("No checks configured; no verification claimed")
@@ -219,17 +309,41 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
             continue
         seen.add(name)
         c = expected[name]
-        if r.get("plan") != p["digest"] or r.get("kind") != c["kind"] or not _valid(r, c["min_count"]):
-            issues.append(f"{name}: invalid, insufficient or stale evidence")
+        c_min = c.get("min_count", 1)
+        if (
+            type(c_min) is not int
+            or c_min < 0
+            or r.get("plan") != p["digest"]
+            or r.get("kind") != c["kind"]
+            or not _valid(r, c_min)
+        ):
+            missing_tool = _missing_formal_tool_for_kind(c["kind"]) if profile == "portable" else None
+            if (
+                profile == "portable"
+                and missing_tool is not None
+                and r.get("plan") == p["digest"]
+                and r.get("kind") == c["kind"]
+                and r.get("status") == "inconclusive"
+            ):
+                unverified_tools.add(missing_tool)
+            else:
+                issues.append(f"{name}: invalid, insufficient or stale evidence")
         elif r["status"] == "fail":
             failed.append(name)
         elif r["status"] != "pass":
-            issues.append(f"{name}: {r['summary']}")
+            missing_tool = _missing_formal_tool_for_kind(c["kind"]) if profile == "portable" else None
+            if profile == "portable" and missing_tool is not None:
+                unverified_tools.add(missing_tool)
+            else:
+                issues.append(f"{name}: {r['summary']}")
     issues.extend(f"Missing evidence: {n}" for n in sorted(set(expected) - seen))
     decision = {
         "status": "fail" if failed else "inconclusive" if issues else "pass",
         "failed": failed,
         "issues": issues,
+        "profile": profile,
+        "unverified_tools": sorted(unverified_tools),
+        "release_eligible": (not failed and not issues and not unverified_tools and profile != "portable"),
     }
     if "assurance" in p:
         from .assurance.obligations import evaluate_obligations
@@ -244,27 +358,65 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
             ):
                 ev_map[r["id"]] = r
         ass_res = evaluate_obligations(
-            p["assurance"], ev_map, plan_digest=p["digest"], scope=p.get("scope", "full"), root=root
+            p["assurance"],
+            ev_map,
+            plan_digest=p["digest"],
+            scope=p.get("scope", "full"),
+            root=root,
+            profile=profile,
+            context={
+                "subject": p.get("subject"),
+                "plan_digest": p.get("digest"),
+                "profile": profile,
+            },
         )
         decision["assurance"] = ass_res
+        unverified_tools.update(ass_res.get("unverified_tools", []))
+        decision["unverified_tools"] = sorted(unverified_tools)
         if p["assurance"].get("mode") == "enforce":
             for oid in ass_res["failed_obligations"]:
                 if oid not in failed:
                     failed.append(oid)
             issues.extend(ass_res["unmet_messages"])
+            if profile == "release" and decision["unverified_tools"]:
+                issues.append(
+                    "Release profile forbids unverified formal tools: "
+                    + ", ".join(decision["unverified_tools"])
+                )
             decision["status"] = "fail" if failed else "inconclusive" if issues else "pass"
+        decision["release_eligible"] = (
+            decision["status"] == "pass"
+            and not decision["unverified_tools"]
+            and not ass_res.get("waived_obligations")
+            and ass_res.get("status") == "pass"
+            and profile != "portable"
+        )
     return decision
 
 
-def _execute(c, root, out, p):
+def _execute(c, root, out, p, iso_env=None):
+    from .storage import current_isolated_env, isolated_env_context, strong_isolation_available
+
     start = time.monotonic()
     name = c["id"]
     kind = c["kind"]
     try:
+        if c.get("sandbox") == "bwrap" and not strong_isolation_available():
+            raise ValueError("inconclusive: strong_isolation_unavailable")
         out.mkdir()
         module, fn = KINDS[kind]
         adapter = getattr(importlib.import_module("." + module, __package__), fn)
-        raw = adapter(c, root, out)
+        eff_env = iso_env if iso_env is not None else current_isolated_env()
+        eff_check = c
+        if eff_env and kind in ("command", "junit"):
+            eff_check = {**c, "env": {**eff_env, **c.get("env", {})}}
+        ctx_mgr = (
+            isolated_env_context(eff_env)
+            if eff_env is not None and current_isolated_env() is None
+            else nullcontext()
+        )
+        with ctx_mgr:
+            raw = adapter(eff_check, root, out)
         if not _valid(raw, c.get("min_count", 1)):
             raise ValueError("Invalid adapter result or too few executed cases")
         result = {k: raw[k] for k in ("status", "summary", "count")}
@@ -287,10 +439,139 @@ def _execute(c, root, out, p):
 
 
 def _runs(root):
-    path = root / ".indraloom" / "runs"
-    if path.resolve() != path:
-        raise ValueError("Refusing symlink in evidence directory")
-    return path
+    from .storage import runtime_subdir
+
+    return runtime_subdir(root, "runs")
+
+
+def resolve_report_path(
+    root: Path,
+    artifact: str,
+    *,
+    task_id: str | None = None,
+) -> tuple[Path, str]:
+    """Resolve a report artifact strictly via .indraloom/runs/<run>/report.json or bound store://<id>."""
+    from .storage import ExternalArtifactStore, is_store_ref
+
+    root_res = Path(root).resolve()
+    if is_store_ref(artifact):
+        blob_path, meta = ExternalArtifactStore(root_res).resolve(
+            artifact,
+            expected_task_id=task_id,
+            expected_kind="report",
+        )
+        if task_id is not None:
+            rep_obj = json.loads(blob_path.read_text(encoding="utf-8"))
+            if not isinstance(rep_obj, dict) or rep_obj.get("task_id") != task_id:
+                raise ValueError(
+                    f"Report task_id {rep_obj.get('task_id')!r} does not match expected task_id {task_id!r}"
+                )
+        return blob_path, meta["ref"]
+    if (
+        not isinstance(artifact, str)
+        or not artifact.strip()
+        or Path(artifact).anchor
+        or ".." in Path(artifact).parts
+    ):
+        raise ValueError("Expected .indraloom/runs/<run>/report.json")
+    rel = Path(artifact)
+    if rel.parts[:2] != (".indraloom", "runs") or len(rel.parts) != 4 or rel.name != "report.json":
+        raise ValueError("Expected .indraloom/runs/<run>/report.json")
+    runs_dir = _runs(root_res).resolve(strict=True)
+    path = (runs_dir / rel.parts[2] / "report.json").resolve(strict=True)
+    if path.parent.parent != runs_dir or path.name != "report.json":
+        raise ValueError("Expected .indraloom/runs/<run>/report.json")
+    if task_id is not None:
+        rep_obj = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(rep_obj, dict) or rep_obj.get("task_id") != task_id:
+            raise ValueError(
+                f"Report task_id {rep_obj.get('task_id')!r} does not match expected task_id {task_id!r}"
+            )
+    return path, rel.parts[2]
+
+
+def _infer_checker_name(cfg_check: dict, kind: str) -> str:
+    argv = cfg_check.get("argv")
+    if isinstance(argv, list) and argv:
+        if "-m" in argv:
+            idx = argv.index("-m")
+            if idx + 1 < len(argv) and isinstance(argv[idx + 1], str) and argv[idx + 1].strip():
+                return argv[idx + 1].strip()
+        first = str(argv[0]).strip()
+        if first:
+            return Path(first).name or kind
+    return str(kind)
+
+
+def _build_check_execution_receipt(
+    *,
+    run_id: str,
+    task_id: str | None,
+    plan_obj: dict,
+    cfg_check: dict,
+    ev: dict,
+    executed_at: str,
+    lockfile_digest: str | None,
+) -> dict:
+    from .contracts import build_execution_receipt
+    from .process import sanitize_command
+
+    details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+    raw_argv = cfg_check.get("argv") if isinstance(cfg_check.get("argv"), list) else []
+    sanitized_cmd = details.get("sanitized_command")
+    if not isinstance(sanitized_cmd, list):
+        sanitized_cmd = (
+            sanitize_command([str(a) for a in raw_argv]) if raw_argv else [str(ev.get("kind") or "check")]
+        )
+
+    eff_interp = details.get("effective_interpreter")
+    if eff_interp is not None:
+        eff_interp = str(eff_interp)
+    rt_versions = details.get("runtime_versions")
+    if not isinstance(rt_versions, dict):
+        rt_versions = {}
+    eff_lock = details.get("lockfile_digest")
+    if eff_lock is None:
+        eff_lock = lockfile_digest
+
+    obs_budget: dict | None = None
+    budget_parts: dict = {}
+    if cfg_check.get("timeout") is not None:
+        budget_parts["timeout"] = cfg_check.get("timeout")
+    if ev.get("seconds") is not None:
+        budget_parts["seconds"] = ev.get("seconds")
+    if budget_parts:
+        obs_budget = budget_parts
+
+    witness = details.get("witness")
+    if witness is None or witness == {}:
+        witness = {
+            "summary": str(ev.get("summary") or ""),
+            "exit_code": details.get("exit_code", details.get("code")),
+            "error_type": details.get("error_type"),
+            "traceback_tail": str(details.get("traceback_tail") or "")[:2000],
+        }
+    log_digests = details.get("log_digests") if isinstance(details.get("log_digests"), dict) else {}
+    ev_executed_at = str(details.get("executed_at") or executed_at)
+
+    return build_execution_receipt(
+        execution_id=f"exec-{run_id}-{ev['id']}",
+        task_id=task_id,
+        check_id=str(ev["id"]),
+        kind=str(ev.get("kind") or cfg_check.get("kind") or "command"),
+        plan_digest=str(plan_obj["digest"]),
+        effective_interpreter=eff_interp,
+        runtime_versions=rt_versions,
+        lockfile_digest=eff_lock,
+        checker=_infer_checker_name(cfg_check, str(ev.get("kind") or "command")),
+        observed_scope=str(plan_obj.get("scope") or "full"),
+        observed_budget=obs_budget,
+        sanitized_command=[str(a) for a in sanitized_cmd],
+        result=str(ev.get("status") or "inconclusive"),
+        witness=witness,
+        executed_at=ev_executed_at,
+        log_digests=log_digests,
+    )
 
 
 def run(
@@ -300,11 +581,32 @@ def run(
     *,
     policy_pin: str | None = None,
     changed_override: list[str] | None = None,
+    task: str = "",
+    profile: str = "project",
+    diff_source: str | None = None,
+    compiled_plan: dict | None = None,
+    task_id: str | None = None,
+    require_strong_isolation: bool = False,
 ) -> dict:
+    from .storage import (
+        is_external_runtime,
+        isolated_env_context,
+        isolated_subprocess_env,
+        run_in_isolated_workspace,
+    )
+
     root = root.resolve()
     if not 1 <= jobs <= 32:
         raise ValueError("jobs must be in 1..32")
-    p = plan(root, base, changed_override=changed_override)
+    p = plan(
+        root,
+        base,
+        changed_override=changed_override,
+        task=task,
+        profile=profile,
+        diff_source=diff_source,
+        compiled_plan=compiled_plan,
+    )
     if policy_pin is not None and (
         base is not None or changed_override is not None or p["policy"] != policy_pin
     ):
@@ -315,56 +617,137 @@ def run(
     runs = _runs(root)
     runs.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ-"), dir=runs))
-    results = {}
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        while len(results) < len(p["checks"]):
-            wave = {}
-            for c in p["checks"]:
-                n = c["id"]
-                if n in results or set(c["needs"]) - results.keys():
-                    continue
-                if any(results[d]["status"] != "pass" for d in c["needs"]):
-                    results[n] = {
-                        "id": n,
-                        "kind": c["kind"],
-                        "plan": p["digest"],
-                        "status": "inconclusive",
-                        "summary": "Blocked by prerequisite",
-                        "count": 0,
-                        "details": {},
-                    }
-                else:
-                    wave[n] = pool.submit(_execute, config["checks"][n], root, folder / n, p)
-            results.update({n: f.result() for n, f in wave.items()})
+
+    def _run_checks(exec_root: Path, iso_env: dict[str, str] | None = None) -> dict[str, dict]:
+        res_map: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            while len(res_map) < len(p["checks"]):
+                wave = {}
+                for c in p["checks"]:
+                    n = c["id"]
+                    if n in res_map or set(c["needs"]) - res_map.keys():
+                        continue
+                    if any(res_map[d]["status"] != "pass" for d in c["needs"]):
+                        res_map[n] = {
+                            "id": n,
+                            "kind": c["kind"],
+                            "plan": p["digest"],
+                            "status": "inconclusive",
+                            "summary": "Blocked by prerequisite",
+                            "count": 0,
+                            "details": {},
+                        }
+                    else:
+                        ctx = contextvars.copy_context()
+                        wave[n] = pool.submit(
+                            ctx.run, _execute, config["checks"][n], exec_root, folder / n, p, iso_env
+                        )
+                res_map.update({n: f.result() for n, f in wave.items()})
+        return res_map
+
+    eff_strong = bool(require_strong_isolation or os.environ.get("INDRALOOM_REQUIRE_STRONG_ISOLATION") == "1")
+    if is_external_runtime(root) or eff_strong:
+        results = run_in_isolated_workspace(
+            root,
+            lambda ws, iso_env: _run_checks(ws, iso_env),
+            require_strong_isolation=eff_strong,
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="indraloom-env-") as tmp_env:
+            iso_env = isolated_subprocess_env(Path(tmp_env))
+            with isolated_env_context(iso_env):
+                results = _run_checks(root, iso_env)
+
+    from .process import _compute_lockfile_digest
+
     evidence = [results[c["id"]] for c in p["checks"]]
     decision = decide(p, evidence, digest(dict(_inputs(root))), root=root)
     artifacts = dict(_inputs(folder))
+    executed_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    root_lockfile_digest = _compute_lockfile_digest(root)
+    execution_receipts = [
+        _build_check_execution_receipt(
+            run_id=folder.name,
+            task_id=task_id,
+            plan_obj=p,
+            cfg_check=config["checks"].get(ev["id"], {}),
+            ev=ev,
+            executed_at=executed_at_utc,
+            lockfile_digest=root_lockfile_digest,
+        )
+        for ev in evidence
+    ]
     report = {
         "run": folder.name,
+        "executed_at_utc": executed_at_utc,
         "plan": p,
         "evidence": evidence,
+        "execution_receipts": execution_receipts,
         "decision": decision,
         "artifacts": artifacts,
     }
+    if task_id is not None:
+        report["task_id"] = task_id
+    report_json = json.dumps(report, indent=2, allow_nan=False) + "\n"
     tmp = folder / "report.tmp"
-    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.write_text(report_json, encoding="utf-8")
     tmp.replace(folder / "report.json")
+    if task_id is not None:
+        from .storage import ExternalArtifactStore
+        from .tasks import record_verification_run, task_exists
+
+        stored = ExternalArtifactStore(root).put(
+            task_id=task_id,
+            kind="report",
+            name=f"verify-{folder.name}.json",
+            data=report_json,
+        )
+        out_report = {**report, "report_ref": stored["ref"]}
+        if task_exists(root, task_id):
+            from .repair import reconcile_verification_with_repair
+
+            record_verification_run(root, task_id, out_report)
+            out_report = {
+                **out_report,
+                "repair": reconcile_verification_with_repair(root, task_id, out_report),
+            }
+        return out_report
     return report
 
 
-def require_pass(root: Path, artifact: str) -> None:
+def require_pass(
+    root: Path,
+    artifact: str,
+    *,
+    task: str | None = None,
+    profile: str | None = None,
+    require_full: bool = True,
+    task_id: str | None = None,
+) -> None:
     """Bind a local checkpoint to a fresh, complete run. This is not a signature."""
-    path = (root / artifact).resolve(strict=True)
-    if path.parent.parent != _runs(root) or path.name != "report.json":
-        raise ValueError("Expected .indraloom/runs/<run>/report.json")
+    path, run_ref = resolve_report_path(root, artifact, task_id=task_id)
     report = json.loads(path.read_text(encoding="utf-8"))
-    current = plan(root)
-    if not isinstance(report, dict) or report.get("plan") != current or report.get("run") != path.parent.name:
+    if not isinstance(report, dict) or not isinstance(report.get("plan"), dict):
+        raise ValueError("Expected a valid verification report")
+    if task_id is not None and report.get("task_id") != task_id:
+        raise ValueError(
+            f"Report task_id {report.get('task_id')!r} does not match expected task_id {task_id!r}"
+        )
+    rep_plan = report["plan"]
+    if require_full and rep_plan.get("scope") != "full":
+        raise ValueError("Scoped report cannot satisfy a full verification requirement")
+    eff_task = rep_plan.get("task", "") if task is None else task
+    eff_profile = rep_plan.get("profile", "project") if profile is None else profile
+    current = plan(root, task=str(eff_task), profile=str(eff_profile))
+    if not run_ref.startswith("store:") and report.get("run") != run_ref:
         raise ValueError("Expected a fresh full verification report")
-    artifacts = dict(_inputs(path.parent))
-    artifacts.pop("report.json", None)
-    if report.get("artifacts") != artifacts:
-        raise ValueError("Run artifacts changed or missing")
+    if rep_plan != current:
+        raise ValueError("Expected a fresh full verification report")
+    if not run_ref.startswith("store:"):
+        artifacts = dict(_inputs(path.parent))
+        artifacts.pop("report.json", None)
+        if report.get("artifacts") != artifacts:
+            raise ValueError("Run artifacts changed or missing")
     evidence = report.get("evidence")
     if not isinstance(evidence, list):
         raise ValueError("Invalid evidence")
@@ -391,11 +774,28 @@ def explain(root: Path, name: str, run_id: str | None = None) -> dict:
     if path.resolve() != path or not path.is_file():
         raise ValueError("No completed report for this run")
     report = json.loads(path.read_text(encoding="utf-8"))
+    fresh_tree = digest(dict(_inputs(root))) == report["plan"]["subject"]
+    claim_trace = None
+    if "assurance" in report.get("plan", {}):
+        from .assurance.evidence_types import trace_claim_graph
+
+        claim_trace = trace_claim_graph(report, name)
     for entry in report["evidence"]:
         if entry["id"] == name:
-            return {
+            out = {
                 "run": directory.name,
-                "fresh_tree": digest(dict(_inputs(root))) == report["plan"]["subject"],
+                "fresh_tree": fresh_tree,
                 "evidence": entry,
             }
+            if claim_trace is not None:
+                out["claim_trace"] = claim_trace
+            return out
+    if claim_trace is not None and (
+        claim_trace["obligations"] or claim_trace["requirements"] or claim_trace["invariants"]
+    ):
+        return {
+            "run": directory.name,
+            "fresh_tree": fresh_tree,
+            "claim_trace": claim_trace,
+        }
     raise ValueError(f"No evidence for {name}")

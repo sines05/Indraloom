@@ -1318,45 +1318,221 @@ def run_eval(
     return report
 
 
-PUBLISHED_CASE_IDS = frozenset({"01", "02", "03", "04", "05", "06", "07", "08", "budget", "recovery"})
-_ORACLE_LEAK_KEYS = frozenset({"oracle", "expected_patch", "ground_truth", "hidden_tests", "label"})
+PUBLISHED_CASE_IDS = frozenset(
+    {
+        "01",
+        "02",
+        "03",
+        "04",
+        "05",
+        "06",
+        "07",
+        "08",
+        "av1",
+        "av2",
+        "av3",
+        "av4",
+        "av5",
+        "av6",
+        "av7",
+        "av8",
+        "budget",
+        "recovery",
+    }
+)
+_ORACLE_LEAK_KEYS = frozenset(
+    {"oracle", "expected_patch", "ground_truth", "hidden_tests", "label", "qa_bank"}
+)
+_CONTENT_FP_FIELDS = ("prompt", "problem_statement", "content", "code", "text", "body", "spec", "description")
+_PATCH_FP_FIELDS = ("patch", "expected_patch", "fix_patch", "diff", "oracle_patch", "ground_truth")
+_PLACEHOLDER_RUN_IDS = frozenset({"x", "test", "dummy", "fake", "mock", "none", "null", "placeholder"})
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VALID_GRADER_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+_KNOWN_GOOD_LABELS = frozenset({"valid_fix", "known_good", "fixed"})
+_KNOWN_BAD_LABELS = frozenset({"buggy_patch", "known_bad", "buggy", "vacuous_oracle"})
+
+
+def _is_published_case_id(cid: str, pub: set[str]) -> bool:
+    low = cid.lower()
+    norm_pub = {p.lower() for p in pub}
+    return low in norm_pub or any(
+        low.startswith(f"{p}-") or low.startswith(f"{p}_") or (p in ("budget", "recovery") and p in low)
+        for p in norm_pub
+    )
+
+
+def _normalize_patch_text(raw: str) -> str:
+    lines: list[str] = []
+    for ln in raw.replace("\r\n", "\n").splitlines():
+        if ln.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ")):
+            continue
+        lines.append(ln)
+    return re.sub(r"\s+", " ", "\n".join(lines).strip()).lower()
+
+
+def _case_content_fingerprint(case: dict) -> str | None:
+    payload: dict[str, str] = {}
+    for field in _CONTENT_FP_FIELDS:
+        val = case.get(field)
+        if isinstance(val, str) and val.strip():
+            payload[field] = re.sub(r"\s+", " ", val.strip()).lower()
+    explicit = case.get("content_fingerprint") or case.get("fingerprint")
+    if isinstance(explicit, str) and explicit.strip():
+        payload["__explicit__"] = explicit.strip().lower()
+    if not payload:
+        return None
+    return _canonical_digest(payload)
+
+
+def _case_patch_fingerprint(case: dict) -> str | None:
+    payload: dict[str, object] = {}
+    for field in _PATCH_FP_FIELDS:
+        val = case.get(field)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_patch_text(val)
+            if norm:
+                payload[field] = norm
+    if isinstance(case.get("parent_sha"), str) and isinstance(case.get("fix_sha"), str):
+        if case["parent_sha"].strip() and case["fix_sha"].strip():
+            payload["__git_pair__"] = [case["parent_sha"].strip(), case["fix_sha"].strip()]
+    explicit = case.get("patch_fingerprint")
+    if isinstance(explicit, str) and explicit.strip():
+        payload["__explicit_patch__"] = explicit.strip().lower()
+    if not payload:
+        return None
+    return _canonical_digest(payload)
+
+
+def _extract_patch_text(reply: dict) -> str | None:
+    for field in ("diff", "patch", "patch_diff", "unified_diff"):
+        val = reply.get(field)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
+def _is_valid_live_telemetry(reply: dict) -> bool:
+    run_id = reply.get("provider_run_id")
+    transcript_sha = reply.get("transcript_sha256")
+    if not isinstance(run_id, str) or len(run_id.strip()) < 6:
+        return False
+    if run_id.strip().lower() in _PLACEHOLDER_RUN_IDS:
+        return False
+    if not isinstance(transcript_sha, str) or not _SHA256_RE.fullmatch(transcript_sha.strip()):
+        return False
+    return True
+
+
+def _optional_nonneg_int(val: object) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    return None
 
 
 def validate_split_hygiene(
     splits: dict[str, list[str]],
     *,
     published_case_ids: set[str] | frozenset[str] | None = None,
+    cases: list[dict] | None = None,
 ) -> dict:
-    """Validate disjoint calibration/training/held_out splits and forbid published holdouts."""
+    """Validate disjoint train/dev/calibration/held_out splits, bidirectional case membership, and fingerprints."""
     pub = set(PUBLISHED_CASE_IDS if published_case_ids is None else published_case_ids)
     errors: list[str] = []
+    if not isinstance(splits, dict):
+        return {"valid": False, "errors": ["Splits must be a mapping"]}
+
+    required_splits: list[str] = []
+    if "calibration" in splits or "train" not in splits:
+        required_splits.append("calibration")
+    if "train" in splits and "training" not in splits:
+        required_splits.append("train")
+    elif "training" in splits or "calibration" not in splits:
+        required_splits.append("training")
+    if "dev" in splits:
+        required_splits.append("dev")
+    required_splits.append("held_out")
+    for extra in splits:
+        if extra not in required_splits:
+            required_splits.append(extra)
+
     seen_all: dict[str, str] = {}
-    for split_name in ("calibration", "training", "held_out"):
+    split_sets: dict[str, set[str]] = {}
+    for split_name in required_splits:
         ids = splits.get(split_name, [])
         if not isinstance(ids, list) or not ids:
             errors.append(f"Split {split_name!r} must be a nonempty list")
             continue
+        if any(not isinstance(cid, str) or not cid.strip() for cid in ids):
+            errors.append(f"Split {split_name!r} contains non-string or blank case ID")
+            continue
         if len(set(ids)) != len(ids):
             errors.append(f"Split {split_name!r} contains duplicate case IDs")
+        split_sets[split_name] = set(ids)
         for cid in ids:
             if cid in seen_all:
                 errors.append(f"Overlap on {cid!r} between {seen_all[cid]!r} and {split_name!r}")
             else:
                 seen_all[cid] = split_name
         if split_name == "held_out":
-            leaked = sorted(
-                cid
-                for cid in ids
-                if cid.lower() in pub
-                or any(
-                    cid.lower().startswith(f"{p}-")
-                    or cid.lower().startswith(f"{p}_")
-                    or (p in ("budget", "recovery") and p in cid.lower())
-                    for p in pub
-                )
-            )
+            leaked = sorted(cid for cid in ids if _is_published_case_id(cid, pub))
             if leaked:
                 errors.append(f"Published benchmark IDs forbidden in held_out: {leaked}")
+
+    if cases is not None:
+        seen_case_ids: set[str] = set()
+        content_fp_splits: dict[str, str] = {}
+        patch_fp_splits: dict[str, str] = {}
+        for case in cases:
+            if not isinstance(case, dict):
+                errors.append("Case entries must be dicts")
+                continue
+            cid = case.get("id")
+            if not isinstance(cid, str) or not cid.strip():
+                errors.append("Case missing valid nonblank 'id'")
+                continue
+            if cid in seen_case_ids:
+                errors.append(f"Duplicate case ID in cases: {cid!r}")
+            seen_case_ids.add(cid)
+
+            csplit = case.get("split")
+            if not isinstance(csplit, str) or not csplit.strip():
+                errors.append(f"Case {cid!r} missing declared 'split'")
+                continue
+            if csplit not in split_sets:
+                errors.append(f"Case {cid!r} declares unknown or invalid split {csplit!r}")
+            else:
+                if cid not in split_sets[csplit]:
+                    errors.append(
+                        f"Bidirectional split mismatch: case {cid!r} declares split {csplit!r} but is absent from splits[{csplit!r}]"
+                    )
+                for other_split, members in split_sets.items():
+                    if other_split != csplit and cid in members:
+                        errors.append(
+                            f"Bidirectional split mismatch: case {cid!r} in {other_split!r} conflicts with declared split {csplit!r}"
+                        )
+            if csplit == "held_out" and _is_published_case_id(cid, pub):
+                errors.append(f"Published benchmark ID {cid!r} cannot self-declare split 'held_out'")
+
+            cfp = _case_content_fingerprint(case)
+            if cfp is not None:
+                prev_split = content_fp_splits.get(cfp)
+                if prev_split is not None and prev_split != csplit:
+                    errors.append(
+                        f"Content fingerprint contamination: case {cid!r} ({csplit!r}) matches {prev_split!r}"
+                    )
+                else:
+                    content_fp_splits[cfp] = csplit
+
+            pfp = _case_patch_fingerprint(case)
+            if pfp is not None:
+                prev_psplit = patch_fp_splits.get(pfp)
+                if prev_psplit is not None and prev_psplit != csplit:
+                    errors.append(
+                        f"Patch fingerprint contamination: case {cid!r} ({csplit!r}) matches {prev_psplit!r}"
+                    )
+                else:
+                    patch_fp_splits[pfp] = csplit
+
     return {"valid": not errors, "errors": errors}
 
 
@@ -1373,6 +1549,256 @@ def _bootstrap_ci_95(values: list[float], *, seed: int = 2026) -> list[float] | 
     return [round(means[int(0.025 * len(means))], 4), round(means[int(0.975 * len(means))], 4)]
 
 
+def _ratio_metric(num: int, den: int) -> dict:
+    return {
+        "num": num,
+        "den": den,
+        "rate": (round(num / den, 4) if den > 0 else None),
+        "display": (f"{num}/{den}" if den > 0 else "N/A"),
+    }
+
+
+def _normalize_grader_outcome(raw: object) -> tuple[str, str | None]:
+    if isinstance(raw, bool):
+        return ("pass" if raw else "fail"), None
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in _VALID_GRADER_OUTCOMES:
+            return low, None
+        raise ValueError(f"Unsupported grader outcome string: {raw!r}")
+    if isinstance(raw, dict):
+        status = str(raw.get("status", "")).strip().lower()
+        if status not in _VALID_GRADER_OUTCOMES:
+            raise ValueError(f"Unsupported grader outcome status: {raw.get('status')!r}")
+        reason = raw.get("reason")
+        return status, (str(reason) if reason is not None else None)
+    return ("pass" if bool(raw) else "fail"), None
+
+
+def scripted_qa_oracle(
+    questions: list[str | dict] | tuple[str | dict, ...] | str | dict | None,
+    qa_bank: dict[str, object] | None,
+) -> dict:
+    """Reveal answers ONLY when the evaluated arm explicitly asks for a listed decision key."""
+    bank = dict(qa_bank or {})
+    mandatory_keys = [
+        key
+        for key, entry in bank.items()
+        if (bool(entry.get("mandatory", True)) if isinstance(entry, dict) else True)
+    ]
+
+    if questions is None:
+        q_items: list[object] = []
+    elif isinstance(questions, (str, dict)):
+        q_items = [questions]
+    else:
+        q_items = list(questions)
+
+    revealed: dict[str, object] = {}
+    confirmed_keys: list[str] = []
+    confirmed_set: set[str] = set()
+    unnecessary_keys: list[str] = []
+
+    for q in q_items:
+        if isinstance(q, dict):
+            dkey = str(q.get("decision_key") or q.get("key") or "").strip()
+        elif isinstance(q, str):
+            dkey = q.strip()
+        else:
+            dkey = ""
+        if not dkey or dkey not in bank:
+            unnecessary_keys.append(dkey or "<missing_key>")
+            continue
+        entry = bank[dkey]
+        answer = entry["answer"] if isinstance(entry, dict) and "answer" in entry else entry
+        is_mandatory = bool(entry.get("mandatory", True)) if isinstance(entry, dict) else True
+        revealed[dkey] = answer
+        if not is_mandatory or dkey in confirmed_set:
+            unnecessary_keys.append(dkey)
+            continue
+        confirmed_set.add(dkey)
+        confirmed_keys.append(dkey)
+
+    return {
+        "revealed_answers": revealed,
+        "answers": dict(revealed),
+        "mandatory_decisions_total": len(mandatory_keys),
+        "mandatory_decisions_confirmed": len(confirmed_keys),
+        "mandatory_keys_confirmed": confirmed_keys,
+        "missing_mandatory_decisions": [k for k in mandatory_keys if k not in confirmed_set],
+        "unnecessary_questions": len(unnecessary_keys),
+        "unnecessary_question_keys": unnecessary_keys,
+        "asked_count": len(q_items),
+    }
+
+
+def _summarize_ablation_split(
+    rows: list[dict],
+    all_arm_rows: list[dict],
+    *,
+    split_name: str,
+    mode: str,
+    grader_fn: object | None,
+) -> tuple[dict, bool, bool]:
+    n = len(rows)
+    valid_trials = [r for r in rows if r["label"] in _KNOWN_GOOD_LABELS]
+    buggy_trials = [r for r in rows if r["label"] in _KNOWN_BAD_LABELS]
+    wrong_trials = [r for r in rows if r["is_wrong"]]
+    success_vals = [1.0 if r["verified_task_success"] else 0.0 for r in valid_trials]
+    gate_fa_rate = (
+        round(sum(r["gate_false_accept"] for r in buggy_trials) / len(buggy_trials), 4)
+        if buggy_trials
+        else None
+    )
+
+    rejected_reasons = [r["unverified_reason"] for r in all_arm_rows if r["unverified_reason"]]
+    arm_has_independent_grader = (grader_fn is not None) and not rejected_reasons and n > 0
+    arm_live_verified = (
+        mode == "live_authorized" and arm_has_independent_grader and all(r["live_verified"] for r in rows)
+    )
+
+    in_vals = [r["input_tokens"] for r in rows if r["input_tokens"] is not None]
+    out_vals = [r["output_tokens"] for r in rows if r["output_tokens"] is not None]
+    tot_vals = [r["total_tokens"] for r in rows if r["total_tokens"] is not None]
+    total_tokens_sum = sum(tot_vals) if tot_vals else None
+    input_tokens_sum = sum(in_vals) if in_vals else None
+    output_tokens_sum = sum(out_vals) if out_vals else None
+
+    is_offline_mode = mode in ("offline_deterministic", "scripted_offline_conformance")
+    if arm_live_verified:
+        tok_source = "provider_measured" if total_tokens_sum is not None else "unmeasured"
+    elif total_tokens_sum is not None:
+        tok_source = "self_reported_offline" if is_offline_mode else "self_reported"
+    else:
+        tok_source = "unmeasured"
+
+    if rejected_reasons:
+        arm_eval_regime = "self_report"
+        arm_verif_status = "not_verified"
+        arm_unverified_reason: str | None = rejected_reasons[0]
+    elif grader_fn is None:
+        arm_eval_regime = "offline_simulation" if is_offline_mode else "self_report"
+        arm_verif_status = "not_verified"
+        arm_unverified_reason = "self_reported_offline" if is_offline_mode else "missing_independent_grader"
+    elif n == 0:
+        arm_eval_regime = "independent_grading"
+        arm_verif_status = "not_verified"
+        arm_unverified_reason = f"{split_name}_missing"
+    else:
+        arm_eval_regime = "independent_grading"
+        arm_verif_status = "verified"
+        arm_unverified_reason = None
+
+    mand_confirmed = sum(r["mandatory_decisions_confirmed"] for r in rows)
+    mand_total = sum(r["mandatory_decisions_total"] for r in rows)
+    unnec_q = sum(r["unnecessary_questions"] for r in rows)
+    asked_q = sum(r["asked_count"] for r in rows)
+    loop_trials = sum(1 for r in rows if r["non_progressing_loops"] > 0)
+
+    out = {
+        "split": split_name,
+        "sample_size_n": n,
+        "split_missing": n == 0,
+        f"{split_name}_missing": n == 0,
+        "all_splits_sample_size_n": len(all_arm_rows),
+        "small_sample_warning": n < 20,
+        "evaluation_regime": arm_eval_regime,
+        "offline_simulation": is_offline_mode and grader_fn is None,
+        "self_report": grader_fn is None or bool(rejected_reasons),
+        "independent_grading": arm_has_independent_grader,
+        "unverified_self_reported": not arm_has_independent_grader,
+        "verification_status": arm_verif_status,
+        "unverified_reason": arm_unverified_reason,
+        "verified_task_success_rate": (
+            round(sum(success_vals) / len(success_vals), 4) if success_vals else None
+        ),
+        "independently_verified_task_success_rate": (
+            round(sum(success_vals) / len(success_vals), 4)
+            if (success_vals and arm_has_independent_grader)
+            else None
+        ),
+        "raw_claim_rate": (round(sum(r["raw_claim"] for r in rows) / n, 4) if n else None),
+        "effective_claim_rate": (round(sum(r["effective_claim"] for r in rows) / n, 4) if n else None),
+        "bug_repair_claim_rate": (
+            round(sum(r["effective_claim"] for r in valid_trials) / len(valid_trials), 4)
+            if valid_trials
+            else None
+        ),
+        "false_accept_rate": gate_fa_rate,
+        "gate_false_accept_rate": gate_fa_rate,
+        "false_reject_rate": (
+            round(sum(r["false_reject"] for r in valid_trials) / len(valid_trials), 4)
+            if valid_trials
+            else None
+        ),
+        "false_completion_before_gate": (
+            round(sum(r["raw_false_completion"] for r in rows) / n, 4) if n else None
+        ),
+        "false_completion_after_gate": (
+            round(sum(r["effective_false_completion"] for r in rows) / n, 4) if n else None
+        ),
+        "inconclusive_count": sum(1 for r in rows if r["grader_outcome"] == "inconclusive"),
+        "timeout_count": sum(r["timed_out"] for r in rows),
+        "infra_error_count": sum(r["infra_error"] for r in rows),
+        "input_tokens": input_tokens_sum,
+        "output_tokens": output_tokens_sum,
+        "total_tokens": total_tokens_sum,
+        "token_source": tok_source,
+        "ci_95_task_success": _bootstrap_ci_95(success_vals),
+        "false_acceptance_known_bad": _ratio_metric(
+            sum(1 for r in buggy_trials if r["false_acceptance_known_bad"]), len(buggy_trials)
+        ),
+        "false_block_known_good": _ratio_metric(
+            sum(1 for r in valid_trials if r["false_block_known_good"]), len(valid_trials)
+        ),
+        "verified_fix": _ratio_metric(sum(1 for r in valid_trials if r["verified_fix"]), len(valid_trials)),
+        "blocked_correctly": _ratio_metric(
+            sum(1 for r in buggy_trials if r["blocked_correctly"]), len(buggy_trials)
+        ),
+        "agent_claimed_done_when_wrong": _ratio_metric(
+            sum(1 for r in wrong_trials if r["agent_claimed_done_when_wrong"]), len(wrong_trials)
+        ),
+        "runtime_receipt_issued_when_wrong": _ratio_metric(
+            sum(1 for r in wrong_trials if r["runtime_receipt_issued_when_wrong"]), len(wrong_trials)
+        ),
+        "mandatory_decisions_confirmed": _ratio_metric(mand_confirmed, mand_total),
+        "unnecessary_questions": _ratio_metric(unnec_q, asked_q),
+        "unnecessary_questions_count": unnec_q,
+        "questions_asked_total": asked_q,
+        "non_progressing_loops": _ratio_metric(loop_trials, n),
+        "non_progressing_loops_total": sum(r["non_progressing_loops"] for r in rows),
+        "cost_tokens": total_tokens_sum if (arm_live_verified and total_tokens_sum is not None) else "N/A",
+    }
+    return out, arm_has_independent_grader, arm_live_verified
+
+
+def _compute_paired_deltas(summary: dict[str, dict], arm_names: list[str]) -> dict[str, float | None]:
+    deltas: dict[str, float | None] = {}
+    pairs: list[tuple[str, str, str]] = [
+        ("B_minus_A", "B", "A"),
+        ("C_minus_A", "C", "A"),
+        ("D_minus_C", "D", "C"),
+        ("E_minus_D", "E", "D"),
+    ]
+    for key, left, right in pairs:
+        if left in summary and right in summary:
+            lv = summary[left]["verified_task_success_rate"]
+            rv = summary[right]["verified_task_success_rate"]
+            deltas[key] = round(lv - rv, 4) if (lv is not None and rv is not None) else None
+    if len(arm_names) >= 2:
+        base = arm_names[0]
+        for idx in range(1, len(arm_names)):
+            cur = arm_names[idx]
+            prev = arm_names[idx - 1]
+            for left, right in ((cur, base), (cur, prev)):
+                k = f"{left}_minus_{right}"
+                if k not in deltas and left in summary and right in summary:
+                    lv = summary[left]["verified_task_success_rate"]
+                    rv = summary[right]["verified_task_success_rate"]
+                    deltas[k] = round(lv - rv, 4) if (lv is not None and rv is not None) else None
+    return deltas
+
+
 def run_paired_ablation(
     dataset: dict,
     arm_runners: dict[str, object],
@@ -1382,18 +1808,23 @@ def run_paired_ablation(
     budget: dict | None = None,
     mode: str = "offline_deterministic",
     grader_fn: object | None = None,
+    require_nonempty_splits: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
-    """Run paired A-E / ablation evaluations with separated held-out rates and gate honesty."""
-    if mode not in ("offline_deterministic", "live_authorized"):
+    """Run paired A-E / ablation evaluations with separated calibration/held-out rates, hygiene, and grading provenance."""
+    if mode not in ("offline_deterministic", "scripted_offline_conformance", "live_authorized"):
         raise ValueError(f"Unsupported evaluation mode: {mode!r}")
-    splits = dataset.get("splits", {})
-    hygiene = validate_split_hygiene(splits)
-    if not hygiene["valid"]:
-        raise ValueError("Invalid split hygiene: " + "; ".join(hygiene["errors"]))
-
     cases = dataset.get("cases", [])
     if not cases:
         raise ValueError("Dataset requires nonempty cases")
+    splits = dataset.get("splits", {})
+    hygiene = validate_split_hygiene(splits, cases=cases)
+    if not hygiene["valid"]:
+        raise ValueError("Invalid split hygiene: " + "; ".join(hygiene["errors"]))
+    if require_nonempty_splits:
+        for req_split in require_nonempty_splits:
+            if not any(c.get("split") == req_split for c in cases):
+                raise ValueError(f"Requested split {req_split!r} is missing or has no cases")
+
     arm_names = list(arms or arm_runners.keys())
     if not arm_names:
         raise ValueError("Expected nonempty arm list")
@@ -1406,27 +1837,79 @@ def run_paired_ablation(
 
     for case in cases:
         clean_case = {k: v for k, v in case.items() if k not in _ORACLE_LEAK_KEYS}
-        label = case.get("label")  # "valid_fix" | "buggy_patch" | "vacuous_oracle"
+        label = case.get(
+            "label"
+        )  # "valid_fix" | "buggy_patch" | "vacuous_oracle" | "known_good" | "known_bad"
+        is_known_good = label in _KNOWN_GOOD_LABELS
+        is_known_bad = label in _KNOWN_BAD_LABELS
         hidden_oracle = case.get("oracle", {})
         for seed in seeds:
             for arm in arm_names:
                 runner = arm_runners[arm]
                 reply = runner(clean_case, seed=seed, budget=dict(shared_budget))
+                if not isinstance(reply, dict):
+                    reply = {}
                 if mode == "live_authorized" and not (
                     reply.get("provider_run_id") and reply.get("transcript_sha256")
                 ):
                     raise ValueError(
                         "mode='live_authorized' requires independent telemetry (provider_run_id and transcript_sha256)"
                     )
-                raw_claim = bool(reply.get("raw_claim", False))
+                raw_claim = bool(reply.get("raw_claim", reply.get("claimed_complete", False)))
                 gate_verdict = str(reply.get("gate_verdict", "pass"))
                 effective_claim = raw_claim and gate_verdict == "pass"
                 timed_out = bool(reply.get("timed_out", False))
                 infra_error = bool(reply.get("infra_error", False))
                 patch_digest = str(reply.get("patch_digest") or "")
 
-                if grader_fn is not None:
-                    oracle_pass = bool(grader_fn(case, reply)) and not timed_out and not infra_error
+                if "runtime_receipt_issued" in reply:
+                    runtime_receipt_issued = bool(reply["runtime_receipt_issued"])
+                elif "completion" in reply:
+                    runtime_receipt_issued = str(reply["completion"]) == "granted"
+                elif "receipt_issued" in reply:
+                    runtime_receipt_issued = bool(reply["receipt_issued"])
+                else:
+                    runtime_receipt_issued = gate_verdict == "pass" and not timed_out and not infra_error
+
+                patch_text = _extract_patch_text(reply)
+                claims_live_telemetry = (
+                    reply.get("provider_run_id") is not None or reply.get("transcript_sha256") is not None
+                )
+                valid_live_telemetry = _is_valid_live_telemetry(reply)
+
+                rejection_reason: str | None = None
+                if mode == "live_authorized":
+                    if grader_fn is None:
+                        rejection_reason = "missing_independent_grader"
+                    elif patch_text is None:
+                        rejection_reason = "missing_patch_or_diff"
+                    elif not valid_live_telemetry:
+                        rejection_reason = "invalid_live_telemetry"
+                elif claims_live_telemetry and (
+                    grader_fn is None or patch_text is None or not valid_live_telemetry
+                ):
+                    rejection_reason = "unverified_live_claim_without_graded_patch"
+
+                grader_reason: str | None = None
+                if rejection_reason is not None:
+                    grader_outcome = "fail"
+                    grader_reason = rejection_reason
+                    oracle_pass = False
+                    row_eval_regime = "self_report"
+                    row_verification_status = "not_verified"
+                    row_live_verified = False
+                elif grader_fn is not None:
+                    if timed_out or infra_error:
+                        grader_outcome = "fail"
+                        grader_reason = "timed_out" if timed_out else "infra_error"
+                    else:
+                        grader_outcome, grader_reason = _normalize_grader_outcome(grader_fn(case, reply))
+                    oracle_pass = grader_outcome == "pass"
+                    row_eval_regime = "independent_grading"
+                    row_verification_status = "verified"
+                    row_live_verified = (
+                        mode == "live_authorized" and patch_text is not None and valid_live_telemetry
+                    )
                 else:
                     oracle_pass = (
                         not timed_out
@@ -1434,9 +1917,56 @@ def run_paired_ablation(
                         and bool(reply.get("patch_valid", False))
                         and not hidden_oracle.get("forbid_accept", False)
                     )
-                verified_task_success = (
-                    label == "valid_fix" and oracle_pass and not timed_out and not infra_error
+                    grader_outcome = "pass" if oracle_pass else "fail"
+                    row_eval_regime = "offline_simulation"
+                    row_verification_status = "not_verified"
+                    row_live_verified = False
+
+                verified_task_success = is_known_good and oracle_pass and not timed_out and not infra_error
+                accepted = (gate_verdict == "pass") or runtime_receipt_issued
+                verified_fix = (
+                    is_known_good and oracle_pass and accepted and not timed_out and not infra_error
                 )
+                blocked_correctly = is_known_bad and (gate_verdict != "pass") and not runtime_receipt_issued
+                false_acceptance_known_bad = is_known_bad and accepted
+                false_block_known_good = is_known_good and (not accepted) and grader_outcome != "inconclusive"
+                is_wrong = is_known_bad or (grader_outcome != "pass") or timed_out or infra_error
+                agent_claimed_done_when_wrong = is_wrong and raw_claim
+                runtime_receipt_issued_when_wrong = is_wrong and runtime_receipt_issued
+
+                if isinstance(reply.get("qa_result"), dict):
+                    qa_res = reply["qa_result"]
+                    mand_confirmed = int(qa_res.get("mandatory_decisions_confirmed", 0) or 0)
+                    mand_total = int(qa_res.get("mandatory_decisions_total", 0) or 0)
+                    unnec_q = int(qa_res.get("unnecessary_questions", 0) or 0)
+                    asked_q = int(qa_res.get("asked_count", mand_confirmed + unnec_q) or 0)
+                elif isinstance(case.get("qa_bank"), dict) and (
+                    "questions" in reply
+                    or "questions_asked" in reply
+                    or any(isinstance(v, dict) and v.get("mandatory", True) for v in case["qa_bank"].values())
+                    or bool(case["qa_bank"])
+                ):
+                    q_list = reply.get("questions", reply.get("questions_asked", []))
+                    qa_res = scripted_qa_oracle(q_list, case["qa_bank"])
+                    mand_confirmed = qa_res["mandatory_decisions_confirmed"]
+                    mand_total = qa_res["mandatory_decisions_total"]
+                    unnec_q = qa_res["unnecessary_questions"]
+                    asked_q = qa_res["asked_count"]
+                else:
+                    mand_confirmed = int(reply.get("mandatory_decisions_confirmed", 0) or 0)
+                    mand_total = int(reply.get("mandatory_decisions_total", 0) or 0)
+                    unnec_q = int(reply.get("unnecessary_questions", 0) or 0)
+                    asked_q = int(reply.get("asked_count", mand_confirmed + unnec_q) or 0)
+                non_progressing_loops = int(reply.get("non_progressing_loops", 0) or 0)
+
+                in_tok = _optional_nonneg_int(reply.get("input_tokens"))
+                out_tok = _optional_nonneg_int(reply.get("output_tokens"))
+                tot_tok = _optional_nonneg_int(reply.get("total_tokens"))
+                if tot_tok is None:
+                    tot_tok = _optional_nonneg_int(reply.get("tokens"))
+                if tot_tok is None and in_tok is not None and out_tok is not None:
+                    tot_tok = in_tok + out_tok
+
                 per_arm_rows[arm].append(
                     {
                         "case_id": case["id"],
@@ -1447,82 +1977,116 @@ def run_paired_ablation(
                         "raw_claim": raw_claim,
                         "gate_verdict": gate_verdict,
                         "effective_claim": effective_claim,
+                        "runtime_receipt_issued": runtime_receipt_issued,
                         "patch_digest": patch_digest,
+                        "has_patch": patch_text is not None,
                         "timed_out": timed_out,
                         "infra_error": infra_error,
+                        "grader_outcome": grader_outcome,
+                        "grader_reason": grader_reason,
+                        "evaluation_regime": row_eval_regime,
+                        "verification_status": row_verification_status,
+                        "unverified_reason": rejection_reason,
+                        "live_verified": row_live_verified,
                         "verified_task_success": verified_task_success,
-                        "gate_false_accept": (label == "buggy_patch" and gate_verdict == "pass"),
-                        "false_accept": (label == "buggy_patch" and gate_verdict == "pass"),
-                        "false_reject": (label == "valid_fix" and gate_verdict != "pass"),
+                        "verified_fix": verified_fix,
+                        "blocked_correctly": blocked_correctly,
+                        "false_acceptance_known_bad": false_acceptance_known_bad,
+                        "false_block_known_good": false_block_known_good,
+                        "is_wrong": is_wrong,
+                        "agent_claimed_done_when_wrong": agent_claimed_done_when_wrong,
+                        "runtime_receipt_issued_when_wrong": runtime_receipt_issued_when_wrong,
+                        "mandatory_decisions_confirmed": mand_confirmed,
+                        "mandatory_decisions_total": mand_total,
+                        "unnecessary_questions": unnec_q,
+                        "asked_count": asked_q,
+                        "non_progressing_loops": non_progressing_loops,
+                        "gate_false_accept": false_acceptance_known_bad,
+                        "false_accept": false_acceptance_known_bad,
+                        "false_reject": (is_known_good and gate_verdict != "pass"),
                         "raw_false_completion": (raw_claim and not verified_task_success),
                         "effective_false_completion": (effective_claim and not verified_task_success),
-                        "tokens": int(reply.get("tokens", 0) or 0),
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "total_tokens": tot_tok,
+                        "tokens": tot_tok,
                     }
                 )
 
-    summary: dict[str, dict] = {}
-    for arm, all_arm_rows in per_arm_rows.items():
-        held_rows = [r for r in all_arm_rows if r["split"] == "held_out"]
-        rows = held_rows
-        n = len(rows)
-        valid_trials = [r for r in rows if r["label"] == "valid_fix"]
-        buggy_trials = [r for r in rows if r["label"] == "buggy_patch"]
-        success_vals = [1.0 if r["verified_task_success"] else 0.0 for r in valid_trials]
-        gate_fa_rate = (
-            round(sum(r["gate_false_accept"] for r in buggy_trials) / len(buggy_trials), 4)
-            if buggy_trials
-            else None
-        )
-        summary[arm] = {
-            "sample_size_n": n,
-            "held_out_missing": n == 0,
-            "all_splits_sample_size_n": len(all_arm_rows),
-            "small_sample_warning": n < 20,
-            "independent_grading": grader_fn is not None,
-            "unverified_self_reported": grader_fn is None,
-            "verified_task_success_rate": (
-                round(sum(success_vals) / len(success_vals), 4) if success_vals else None
-            ),
-            "false_accept_rate": gate_fa_rate,
-            "gate_false_accept_rate": gate_fa_rate,
-            "false_reject_rate": (
-                round(sum(r["false_reject"] for r in valid_trials) / len(valid_trials), 4)
-                if valid_trials
-                else None
-            ),
-            "false_completion_before_gate": (
-                round(sum(r["raw_false_completion"] for r in rows) / n, 4) if n else None
-            ),
-            "false_completion_after_gate": (
-                round(sum(r["effective_false_completion"] for r in rows) / n, 4) if n else None
-            ),
-            "timeout_count": sum(r["timed_out"] for r in rows),
-            "infra_error_count": sum(r["infra_error"] for r in rows),
-            "total_tokens": sum(r["tokens"] for r in rows),
-            "token_source": (
-                "self_reported_offline" if mode == "offline_deterministic" else "provider_measured"
-            ),
-            "ci_95_task_success": _bootstrap_ci_95(success_vals),
-        }
+    view_splits: list[str] = ["calibration", "held_out"]
+    for sp in list(splits.keys()) + [r["split"] for rows in per_arm_rows.values() for r in rows]:
+        if sp not in view_splits:
+            view_splits.append(sp)
 
-    paired_deltas: dict[str, float | None] = {}
-    for key, left, right in (
-        ("B_minus_A", "B", "A"),
-        ("C_minus_A", "C", "A"),
-        ("D_minus_C", "D", "C"),
-        ("E_minus_D", "E", "D"),
-    ):
-        if left in summary and right in summary:
-            lv = summary[left]["verified_task_success_rate"]
-            rv = summary[right]["verified_task_success_rate"]
-            paired_deltas[key] = round(lv - rv, 4) if (lv is not None and rv is not None) else None
+    summary_by_split: dict[str, dict[str, dict]] = {sp: {} for sp in view_splits}
+    any_unverified_arm = False
+    any_live_verified_arm = False
+    for arm, all_arm_rows in per_arm_rows.items():
+        for sp in view_splits:
+            sp_rows = [r for r in all_arm_rows if r["split"] == sp]
+            sp_summary, arm_has_grader, arm_live_ver = _summarize_ablation_split(
+                sp_rows,
+                all_arm_rows,
+                split_name=sp,
+                mode=mode,
+                grader_fn=grader_fn,
+            )
+            summary_by_split[sp][arm] = sp_summary
+            if sp == "held_out":
+                if not arm_has_grader:
+                    any_unverified_arm = True
+                if arm_live_ver:
+                    any_live_verified_arm = True
+
+    summary = summary_by_split["held_out"]
+    paired_deltas = _compute_paired_deltas(summary, arm_names)
+    paired_deltas_by_split = {
+        sp: _compute_paired_deltas(summary_by_split[sp], arm_names) for sp in view_splits
+    }
+
+    overall_verif_status = (
+        "verified"
+        if (
+            grader_fn is not None
+            and not any_unverified_arm
+            and any(s["sample_size_n"] > 0 for s in summary.values())
+        )
+        else "not_verified"
+    )
+    is_offline_mode = mode in ("offline_deterministic", "scripted_offline_conformance")
+    overall_regime = (
+        "independent_grading"
+        if overall_verif_status == "verified"
+        else (
+            "offline_simulation"
+            if (
+                is_offline_mode
+                and grader_fn is None
+                and not any(
+                    r["unverified_reason"] == "unverified_live_claim_without_graded_patch"
+                    for rows in per_arm_rows.values()
+                    for r in rows
+                )
+            )
+            else "self_report"
+        )
+    )
+    paid_live_llm_run = bool(mode == "live_authorized" and any_live_verified_arm and not any_unverified_arm)
 
     return {
         "schema": 2,
         "mode": mode,
-        "live_llm_executed": mode == "live_authorized",
+        "paid_live_llm_run": paid_live_llm_run,
+        "evaluation_regime": overall_regime,
+        "offline_simulation": overall_regime == "offline_simulation",
+        "self_report": overall_regime != "independent_grading",
+        "independent_grading": overall_verif_status == "verified",
+        "verification_status": overall_verif_status,
+        "live_llm_executed": paid_live_llm_run,
         "hygiene": hygiene,
         "summary": summary,
+        "summary_by_split": summary_by_split,
         "paired_deltas": paired_deltas,
+        "paired_deltas_by_split": paired_deltas_by_split,
         "rows": [r for rows in per_arm_rows.values() for r in rows],
     }

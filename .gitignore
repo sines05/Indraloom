@@ -15,5 +15,10 @@ dist/
 **/.indraloom/bench/
 **/.indraloom/lab/
 **/.indraloom/attestations/
+**/.indraloom/formal_lean_build/
+**/.indraloom/drt/
+**/.lake/
+.lifecycle.lock
+**/.lifecycle.lock
 .env
 .env.*

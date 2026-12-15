@@ -1,6 +1,7 @@
 """Collect proposals from trusted workers and independently judge each one."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -83,8 +84,8 @@ def _git(root: Path, *args: str) -> str:
     return res.stdout
 
 
-def _capture_worktree_diff(worktree: Path) -> str:
-    tracked = _git(worktree, "diff", "--no-color", "HEAD")
+def _capture_worktree_diff(worktree: Path, base_sha: str = "HEAD") -> str:
+    tracked = _git(worktree, "diff", "--no-color", base_sha)
     untracked_raw = _git(worktree, "ls-files", "--others", "--exclude-standard")
     parts = [tracked] if tracked.strip() else []
     for rel in sorted(untracked_raw.splitlines()):
@@ -92,17 +93,54 @@ def _capture_worktree_diff(worktree: Path) -> str:
             continue
         p = worktree / rel
         if p.is_file():
-            content = p.read_text(encoding="utf-8", errors="replace").splitlines()
-            body = "\n".join("+" + line for line in content)
-            parts.append(f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(content)} @@\n{body}\n")
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            if not raw:
+                parts.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nindex 0000000..e69de29\n")
+            else:
+                content = raw.splitlines()
+                body = "\n".join("+" + line for line in content)
+                no_nl = "" if raw.endswith("\n") else "\n\\ No newline at end of file"
+                parts.append(
+                    f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n"
+                    f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(content)} @@\n{body}{no_nl}\n"
+                )
     return "\n".join(parts)
+
+
+def _is_valid_diff_text(diff: str) -> bool:
+    if not _text(diff):
+        return False
+    padded = "\n" + diff
+    if all(s in padded for s in ("\n--- ", "\n+++ ", "\n@@ ")):
+        return True
+    return "\ndiff --git " in padded and any(
+        k in padded for k in ("\nnew file mode ", "\ndeleted file mode ", "\nrename from ")
+    )
+
+
+def _pin_diff_digest(diff: str, evidence: Path) -> str:
+    diff_bytes = diff.encode("utf-8")
+    digest = hashlib.sha256(diff_bytes).hexdigest()
+    (evidence / "proposal.diff").write_bytes(diff_bytes)
+    written_digest = hashlib.sha256((evidence / "proposal.diff").read_bytes()).hexdigest()
+    if written_digest != digest:
+        raise ValueError("Proposal diff digest mismatch when pinning evidence")
+    return digest
 
 
 def _validate_diff_paths(diff_text: str) -> list[str]:
     p_flag: list[str] = []
     has_prefix = False
     for line in diff_text.splitlines():
-        if line.startswith(("--- ", "+++ ")):
+        if line.startswith("diff --git "):
+            tokens = line[len("diff --git ") :].split()
+            for tok in tokens:
+                if tok.startswith(("a/", "b/")):
+                    has_prefix = True
+                    tok = tok[2:]
+                if not tok or "\x00" in tok or tok.startswith("/") or ".." in Path(tok).parts:
+                    raise ValueError(f"Unsafe diff path: {tok!r}")
+        elif line.startswith(("--- ", "+++ ")):
             raw_path = line[4:].split("\t", 1)[0].strip()
             if raw_path == "/dev/null":
                 continue
@@ -159,15 +197,17 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
         proposal = _invoke_snapshot(task["argv"], snapshot, evidence, timeout, request)
         if set(proposal) - {"summary", "diff"} or not _text(proposal.get("summary")):
             raise ValueError("Expected a nonblank proposal summary and optional diff")
+        diff_sha256: str | None = None
         if "diff" in proposal:
             diff = proposal["diff"]
-            if not _text(diff) or not all(s in "\n" + diff for s in ("\n--- ", "\n+++ ", "\n@@ ")):
+            if not _is_valid_diff_text(diff):
                 raise ValueError("Expected unified diff headers and hunk")
-            (evidence / "proposal.diff").write_bytes(diff.encode())
+            diff_sha256 = _pin_diff_digest(diff, evidence)
+            row["diff_sha256"] = diff_sha256
         row["summary"] = proposal["summary"]
         (evidence / "proposal.json").write_text(json.dumps(proposal), encoding="utf-8")
 
-        judge_payload = {**request, "proposal": proposal}
+        judge_payload = {**request, "proposal": proposal, "diff_sha256": diff_sha256}
         vinfo = None
         if verify_argv:
             stage = "verifier"
@@ -175,6 +215,8 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
                 vpath = Path(vcwd)
                 shutil.copytree(snapshot, vpath, dirs_exist_ok=True)
                 if "diff" in proposal:
+                    if hashlib.sha256(proposal["diff"].encode("utf-8")).hexdigest() != diff_sha256:
+                        raise ValueError("Proposal diff digest mismatch before verification")
                     try:
                         _apply_unified_diff(vpath, proposal["diff"])
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -184,11 +226,14 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
                             "timed_out": False,
                             "summary": f"Proposed diff failed to apply: {exc}"[:300],
                             "diff_applied": False,
+                            "diff_sha256": diff_sha256,
                         }
                         (evidence / "verify.json").write_text(json.dumps(vinfo, indent=2), encoding="utf-8")
                 if vinfo is None:
                     vinfo = _run_verifier(verify_argv, vpath, evidence, timeout)
                     vinfo["diff_applied"] = "diff" in proposal
+                    vinfo["diff_sha256"] = diff_sha256
+                    (evidence / "verify.json").write_text(json.dumps(vinfo, indent=2), encoding="utf-8")
             row["verification"] = vinfo
             judge_payload["verification"] = vinfo
 
@@ -208,7 +253,7 @@ def _review_snapshot(task, judge, snapshot, out, timeout, verify_argv):
     return row
 
 
-def _review_worktree(task, judge, root, out, timeout, verify_argv):
+def _review_worktree(task, judge, root, out, timeout, verify_argv, base_sha=None):
     request = {"id": task["id"], "prompt": task["prompt"]}
     row = {"id": task["id"], "accepted": False}
     stage = "worktree"
@@ -218,48 +263,96 @@ def _review_worktree(task, judge, root, out, timeout, verify_argv):
         wt_path = Path(wt_parent) / "wt"
         created = False
         try:
-            _git(root, "worktree", "add", "--detach", str(wt_path), "HEAD")
+            pinned_sha = base_sha or _git(root, "rev-parse", "--verify", "HEAD").strip()
+            row["base_sha"] = pinned_sha
+            _git(root, "worktree", "add", "--detach", str(wt_path), pinned_sha)
             created = True
             stage = "worker"
             proposal = _invoke_in(task["argv"], wt_path, evidence, timeout, request)
             if set(proposal) - {"summary", "diff"} or not _text(proposal.get("summary")):
                 raise ValueError("Expected a nonblank proposal summary and optional diff")
-            if "diff" not in proposal:
-                captured = _capture_worktree_diff(wt_path)
-                if captured.strip():
-                    proposal["diff"] = captured
+            captured = _capture_worktree_diff(wt_path, pinned_sha)
+            if "diff" not in proposal and captured.strip():
+                proposal["diff"] = captured
+            diff_sha256: str | None = None
             if "diff" in proposal:
                 diff = proposal["diff"]
-                if not _text(diff) or not all(s in "\n" + diff for s in ("\n--- ", "\n+++ ", "\n@@ ")):
+                if not _is_valid_diff_text(diff):
                     raise ValueError("Expected unified diff headers and hunk")
-                (evidence / "proposal.diff").write_bytes(diff.encode())
+                diff_sha256 = _pin_diff_digest(diff, evidence)
+                row["diff_sha256"] = diff_sha256
+            elif captured.strip():
+                raise ValueError("Worktree changes detected but proposal diff could not be retained")
             row["summary"] = proposal["summary"]
             (evidence / "proposal.json").write_text(json.dumps(proposal), encoding="utf-8")
 
-            judge_payload = {**request, "proposal": proposal}
+            judge_payload = {
+                **request,
+                "proposal": proposal,
+                "base_sha": pinned_sha,
+                "diff_sha256": diff_sha256,
+            }
             vinfo = None
-            if verify_argv:
+            if verify_argv or "diff" in proposal:
                 stage = "verifier"
-                if "diff" in proposal:
-                    with TemporaryDirectory(prefix="indraloom-verify-") as v_parent:
-                        v_path = Path(v_parent) / "clean"
-                        _git(root, "worktree", "add", "--detach", str(v_path), "HEAD")
-                        try:
-                            _apply_unified_diff(v_path, proposal["diff"])
+                with TemporaryDirectory(prefix="indraloom-verify-") as v_parent:
+                    v_path = Path(v_parent) / "clean"
+                    _git(root, "worktree", "add", "--detach", str(v_path), pinned_sha)
+                    try:
+                        if _git(v_path, "rev-parse", "HEAD").strip() != pinned_sha:
+                            raise ValueError("Clean verification snapshot HEAD mismatch")
+                        if "diff" in proposal:
+                            pinned_bytes = (evidence / "proposal.diff").read_bytes()
+                            if (
+                                hashlib.sha256(pinned_bytes).hexdigest() != diff_sha256
+                                or hashlib.sha256(proposal["diff"].encode("utf-8")).hexdigest() != diff_sha256
+                            ):
+                                raise ValueError("Proposal diff digest mismatch before verification")
+                            try:
+                                _apply_unified_diff(v_path, proposal["diff"])
+                            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                                vinfo = {
+                                    "passed": False,
+                                    "code": 1,
+                                    "timed_out": False,
+                                    "summary": f"Proposed diff failed to apply: {exc}"[:300],
+                                    "diff_applied": False,
+                                    "base_sha": pinned_sha,
+                                    "diff_sha256": diff_sha256,
+                                }
+                                (evidence / "verify.json").write_text(
+                                    json.dumps(vinfo, indent=2), encoding="utf-8"
+                                )
+                        if verify_argv and vinfo is None:
                             vinfo = _run_verifier(verify_argv, v_path, evidence, timeout)
-                        finally:
-                            subprocess.run(
-                                ["git", "worktree", "remove", "--force", str(v_path)],
-                                cwd=root,
-                                capture_output=True,
+                            vinfo["diff_applied"] = "diff" in proposal
+                            vinfo["base_sha"] = pinned_sha
+                            vinfo["diff_sha256"] = diff_sha256
+                            (evidence / "verify.json").write_text(
+                                json.dumps(vinfo, indent=2), encoding="utf-8"
                             )
-                else:
-                    vinfo = _run_verifier(verify_argv, wt_path, evidence, timeout)
+                    finally:
+                        subprocess.run(
+                            ["git", "worktree", "remove", "--force", str(v_path)],
+                            cwd=root,
+                            capture_output=True,
+                        )
+            if vinfo is not None:
                 row["verification"] = vinfo
                 judge_payload["verification"] = vinfo
 
             stage = "judge"
-            verdict = _invoke_in(judge, wt_path, evidence, timeout, judge_payload)
+            with TemporaryDirectory(prefix="indraloom-judge-") as j_parent:
+                j_path = Path(j_parent) / "clean"
+                _git(root, "worktree", "add", "--detach", str(j_path), pinned_sha)
+                try:
+                    verdict = _invoke_in(judge, j_path, evidence, timeout, judge_payload)
+                finally:
+                    subprocess.run(
+                        ["git", "worktree", "remove", "--force", str(j_path)],
+                        cwd=root,
+                        capture_output=True,
+                    )
             if (
                 set(verdict) != {"id", "accept", "reason"}
                 or verdict["id"] != task["id"]
@@ -268,6 +361,14 @@ def _review_worktree(task, judge, root, out, timeout, verify_argv):
             ):
                 raise ValueError("Expected matching id, boolean accept and nonblank reason")
             accepted, reason, blocked = _enforce_verdict(verdict, vinfo)
+            if accepted and diff_sha256 is not None:
+                diff_file = evidence / "proposal.diff"
+                if (
+                    "diff" not in proposal
+                    or not diff_file.is_file()
+                    or hashlib.sha256(diff_file.read_bytes()).hexdigest() != diff_sha256
+                ):
+                    raise ValueError("Refused to accept proposal with dropped or modified patch")
             row.update(accepted=accepted, reason=reason, blocked_by_verifier=blocked)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
             row["error"] = f"{stage}: {exc}"
@@ -311,13 +412,14 @@ def delegate(check, root, out):
             seen.add(name)
             if strings(task["argv"], "argv") == judge:
                 raise ValueError("Judge command must differ from worker command")
+        base_sha: str | None = None
         if mode == "worktree":
-            _git(root, "rev-parse", "--verify", "HEAD")
+            base_sha = _git(root, "rev-parse", "--verify", "HEAD").strip()
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 rows = list(
                     pool.map(
                         lambda t: _review_worktree(
-                            t, judge, root, out, check.get("timeout", 60), verify_argv
+                            t, judge, root, out, check.get("timeout", 60), verify_argv, base_sha=base_sha
                         ),
                         tasks,
                     )
@@ -337,9 +439,12 @@ def delegate(check, root, out):
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
         return dict(status="fail", count=0, summary=str(exc), details={})
     count = sum(row["accepted"] for row in rows)
+    details: dict[str, object] = {"mode": mode, "tasks": rows}
+    if base_sha is not None:
+        details["base_sha"] = base_sha
     return dict(
         status="pass" if count == len(rows) else "fail",
         count=count,
         summary=f"Judge accepted {count}/{len(rows)} proposals",
-        details={"mode": mode, "tasks": rows},
+        details=details,
     )

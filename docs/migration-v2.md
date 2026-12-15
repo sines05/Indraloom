@@ -19,8 +19,16 @@ This guide covers adopting Indraloom 2.0 assurance features without breaking exi
 
 ## 2. Rollback Procedure
 
-1. Restore the pinned v1 `indraloom.toml` (`version = 1`), removing `[assurance]`.
-2. Re-run `indraloom verify -j 2` on the restored snapshot so only fresh v1 evidence gates downstream steps.
+1. Restore the pinned v1 `indraloom.toml` (`version = 1`), removing `[assurance]`. Never allow an automatic silent fallback from `version = 2` to `version = 1` to bypass failing v2 obligations.
+2. Clear stale derived artifacts under `.indraloom/{runs,lab,state,formal_lean_build}/` and re-run `indraloom verify -j 2` on the restored snapshot so only fresh v1 evidence gates downstream steps.
+3. For v2.3 `external` personal installations on company repos, run `indraloom integration uninstall --id <id> --write` (plus optional `indraloom integration purge --confirm`) — the repository itself stays unmodified throughout install and rollback (see [company-repo-guide.md](company-repo-guide.md)).
+
+## 3. Verification Profiles & Offline Demos
+
+- `--profile portable`: runs core & stdlib/Python checks without failing on missing formal binaries, recording explicit `unverified_tools` metadata.
+- `--profile project` (default): enforces configured `[assurance]` checks and installed toolchains.
+- `--profile release`: enforces strict formal tool pinning (`lean` `4.16.0`, `node` `22.23.2`, `z3`, `tlc`, Chromium) and verified provenance (`scripts/release_verify.py`); missing binaries or receipts fail closed with `release_eligible = false`.
+- **Offline scripted demos:** `examples/demos/demo_recovery.py`, `examples/demos/demo_budget.py`, and `examples/demos/demo_verifier_self.py` exercise end-to-end Assurance M0–M4 flows offline without external LLM API keys.
 
 ## 3. SBOM & Zero Core Dependencies
 
@@ -41,3 +49,23 @@ This guide covers adopting Indraloom 2.0 assurance features without breaking exi
 | Live TLC (`tla2tools.jar`) (`P03`) | **Verified (Linux)** | Live TLC exhaustive BFS passed `Recovery.cfg` (116 distinct/385 generated) & `RecoveryTwoJobs.cfg` (3608/14850) and caught R1 & R2 mutants |
 | Multi-model live LLM benchmark (`E02`) | **Antigravity pilot + offline verified** | Offline deterministic A–E ablation + 2-subagent `antigravity/flash` pilot (`n = 2`, `9/9` blind oracle) verified in `benchmarks/ablation_e02/PILOT_REPORT.md`; billed multi-vendor API sweeps unexecuted |
 | Claude / Codex / Gemini host integrations | **Protocol verified** | Tested locally via `integrate` & MCP protocol tests; live cloud hosts unverified |
+
+## 5. v2.3 → v2.3.1 State Migration & Rollback (`indraloom migrate`)
+
+Upgrade existing v2.2/v2.3 external (`worktree_storage_root`) and legacy `.indraloom/` state safely:
+
+```sh
+# 1. Inspect pre-migration inventory and flag non-compliant records without writing
+indraloom --json migrate --dry-run
+
+# 2. Apply atomic migration snapshot + manifest under <ext_root>/migration/v2.3.1/
+indraloom --json migrate
+
+# 3. Roll back to exact preimage bytes if needed (verifies manifest + postimage SHA-256)
+indraloom --json migrate --rollback /path/to/migration/v2.3.1/manifest.json
+```
+
+Safety invariants enforced by `indraloom.migration.run_migration`:
+- **No silent trust promotion:** Legacy receipts or attestations lacking provenance, mismatched on `scope`/`subject_digest`/`policy_digest`/`binding_digest`, or carrying conflicting `ReviewPolicy` schemas are flagged `status = "revalidate_required"` (`promoted_to_approval = false`). Signed historical artifacts are never rewritten or deleted.
+- **No silent enforcement downgrade:** Apply mode blocks overlay configs attempting to downgrade `local-enforce`/`team-enforce` or `[assurance].mode = "enforce"` (`status = "blocked"`). Rollback refuses downgrading enforcement unless an explicit HMAC-signed override (`signed_downgrade_override`) validates cleanly.
+- **Evidence preservation & locking:** Migration writes acquire `locked_dir` over `<ext_root>/migration`, verify every postimage hash before restoring preimage bytes on rollback, and never modify or delete `store/`, `tasks/`, or `attestations/`.

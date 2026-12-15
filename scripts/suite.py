@@ -1,8 +1,13 @@
 """Run the test suite as an explicit nonempty evidence producer."""
 
 import json
+from pathlib import Path
 import sys
 import unittest
+
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 request = json.load(sys.stdin)
 suite = unittest.defaultTestLoader.discover("tests")

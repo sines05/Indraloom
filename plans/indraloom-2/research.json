@@ -1,0 +1,1031 @@
+{
+  "schema": "indraloom-research/v1",
+  "scope": "Directional decisions only. Not a dependency lock, installation or redistribution approval.",
+  "records": [
+    {
+      "name": "obra/superpowers",
+      "url": "https://github.com/obra/superpowers/tree/522986dabe61efd8bee711a6ffe30df679cf6195",
+      "category": "workflow and verification",
+      "tasks": [
+        "A02"
+      ],
+      "knowledge": "Kết thúc bằng bằng chứng, không tin argv tùy chọn hoặc sổ tiến độ. MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "mattpocock/skills",
+      "url": "https://github.com/mattpocock/skills/tree/8497ce434abe59d36dc159ef47d46b4f84912c4f",
+      "category": "workflow and verification",
+      "tasks": [
+        "I01"
+      ],
+      "knowledge": "Bắt đầu từ hành vi public và oracle độc lập, giảm ví dụ lỗi. MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "garrytan/gstack",
+      "url": "https://github.com/garrytan/gstack/tree/2359c0272d64f5286d106a4e3549d64f79a9cb73",
+      "category": "workflow and verification",
+      "tasks": [
+        "L01",
+        "Q03"
+      ],
+      "knowledge": "Đã dùng parity JSON; nghiên cứu `lib/formal-verify.ts`, `lib/test-knockout.ts` và `/port`. Kiểm solver thật. MIT + notices.",
+      "decision": "ADAPT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "affaan-m/ECC",
+      "url": "https://github.com/affaan-m/ECC/tree/4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "category": "workflow and verification",
+      "tasks": [
+        "A01",
+        "E01"
+      ],
+      "knowledge": "Context profile, contract trước khi giao, re-check trước khi đóng; không nhập mọi hook. MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "github/spec-kit",
+      "url": "https://github.com/github/spec-kit/tree/425e9b14305d3e19547f36b9371c849c96fe6a74",
+      "category": "workflow and verification",
+      "tasks": [
+        "I01",
+        "I04"
+      ],
+      "knowledge": "Map FR→AC→case theo `converge`, không buộc sinh tài liệu mọi task. MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "open-gsd/gsd-core",
+      "url": "https://github.com/open-gsd/gsd-core/tree/d891bb73bf47f9c871e6e58bd6796411a606e7af",
+      "category": "workflow and verification",
+      "tasks": [
+        "F02",
+        "A02"
+      ],
+      "knowledge": "Fingerprint và validator TDD RED; không lấy `exit 0` của bộ render làm verdict. MIT, snapshot nhánh next.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "hieubui2409/sdlc-harness-release",
+      "url": "https://github.com/hieubui2409/sdlc-harness-release/tree/f8921815706839912ff377239810e9a4e767e950",
+      "category": "workflow and verification",
+      "tasks": [
+        "A01"
+      ],
+      "knowledge": "Tham khảo `test next` và policy/receipt trong bundle 7.6.0. Repo phát triển private, chưa thấy license chung: không sao chép.",
+      "decision": "REJECT",
+      "validation": "Không phân phối mã từ bundle khi chưa có quyền; chỉ so sánh ý tưởng với A01.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "trailofbits/skills",
+      "url": "https://github.com/trailofbits/skills/tree/c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
+      "category": "workflow and verification",
+      "tasks": [
+        "Q02",
+        "Q03"
+      ],
+      "knowledge": "Học cách giữ ca và đối chứng đỏ/xanh, PBT và lint proof; repo CC BY-SA 4.0, không mặc định MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "hao-ai-lab/vstack",
+      "url": "https://github.com/hao-ai-lab/vstack/tree/c1398e2668e30472699f1cce08dd367135b7bde7",
+      "category": "workflow and verification",
+      "tasks": [
+        "P03",
+        "Q03"
+      ],
+      "knowledge": "Đã dùng helper anchors; nghiên cứu contract card, S4, S5, classifier TLC. MIT + kiểm NOTICE.",
+      "decision": "ADAPT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Shopify/liquid-spec",
+      "url": "https://github.com/Shopify/liquid-spec/tree/84bf25e0edbca5f7e530574788b0f875ab331f50",
+      "category": "workflow and verification",
+      "tasks": [
+        "L02"
+      ],
+      "knowledge": "Chọn ca lỗi, differential + shrink; phân biệt zero selected và pass; không nhập runtime Ruby. MIT.",
+      "decision": "REIMPLEMENT",
+      "validation": "Kiểm đúng/sai/unknown theo từng task; so sánh với cách làm native.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "tree-sitter/tree-sitter",
+      "url": "https://github.com/tree-sitter/tree-sitter",
+      "category": "Source intelligence",
+      "tasks": [
+        "F03",
+        "X02"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Thử parser tăng dần đa ngôn ngữ; đo lỗi parse và chi phí so AST hiện có. Không đồng nhất syntax với semantic resolution.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "abhigyanpatwari/GitNexus",
+      "url": "https://github.com/abhigyanpatwari/GitNexus",
+      "category": "Source intelligence",
+      "tasks": [
+        "F04",
+        "X02"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Đọc graph sẵn có nếu index đúng SHA; kiểm đường gọi qua wrapper, thiếu index quay về phân tích cục bộ + unknown.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "microsoft/pyright",
+      "url": "https://github.com/microsoft/pyright",
+      "category": "Source intelligence",
+      "tasks": [
+        "F03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Thêm type hint và resolved symbol khi có cấu hình đúng; chấm overload, không kết luận side effect từ tên.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Instagram/LibCST",
+      "url": "https://github.com/Instagram/LibCST",
+      "category": "Source intelligence",
+      "tasks": [
+        "F03",
+        "Q03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Chuyển đổi source có giữ comment cho mutant có mục tiêu; test round trip và diff một site.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Technologicat/pyan",
+      "url": "https://github.com/Technologicat/pyan",
+      "category": "Source intelligence",
+      "tasks": [
+        "F04"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "So call graph Python trên higher-order/alias với fixture gán nhãn, giữ unresolved khi sai.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "networkx/networkx",
+      "url": "https://github.com/networkx/networkx",
+      "category": "Source intelligence",
+      "tasks": [
+        "F04"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "SCC, dominator, reachability và đường giải thích. So chi phí với stdlib trước khi thêm dependency.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "open-telemetry/opentelemetry-python",
+      "url": "https://github.com/open-telemetry/opentelemetry-python",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T01"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Nhập span có correlation, lọc attribute trước lưu; span rớt không phải chứng cứ vắng side effect.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "coveragepy/coveragepy",
+      "url": "https://github.com/coveragepy/coveragepy",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T01",
+        "Q02"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Branch coverage, chứng kiến nhánh fault; đo trên code thật, không dùng % làm oracle.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "gaogaotiantian/viztracer",
+      "url": "https://github.com/gaogaotiantian/viztracer",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T01"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Thử Python execution timelines trên fixture, đo overhead và redaction.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "se2p/pynguin",
+      "url": "https://github.com/se2p/pynguin",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T02",
+        "Q03"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Sinh unit tests sandbox cục bộ; lọc assertion sao chép bug, đo mutant kill riêng.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "HypothesisWorks/hypothesis",
+      "url": "https://github.com/HypothesisWorks/hypothesis",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T02",
+        "L02"
+      ],
+      "decision": "ADOPT",
+      "knowledge": "Đã có extra. Dùng state machine, shrink, replay; pin seed + phiên bản và raw trace.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "codespecs/daikon",
+      "url": "https://github.com/codespecs/daikon",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "T02"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Chạy riêng trên trace opt-in, so false candidates với template native; không coi learned invariant là proof.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "pschanely/CrossHair",
+      "url": "https://github.com/pschanely/CrossHair",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "Q02"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Tìm phản ví dụ contract Python thuần; code chạy thật, chỉ dùng fixture; unknown không phải proof.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "EvoSuite/evosuite",
+      "url": "https://github.com/EvoSuite/evosuite",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Nghiên cứu search-based test Java khi có consumer JVM, đo assertion quality trên mutant.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "boxed/mutmut",
+      "url": "https://github.com/boxed/mutmut",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "Q03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Đối chiếu mutant Python với engine sẵn có; tách survivor, timeout, equivalent và lỗi hạ tầng.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "schemathesis/schemathesis",
+      "url": "https://github.com/schemathesis/schemathesis",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Sinh case từ OpenAPI trên fake service; không gửi đến endpoint thật; kiểm schema, trạng thái và effect.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "pact-foundation/pact-python",
+      "url": "https://github.com/pact-foundation/pact-python",
+      "category": "Quan sát và kiểm thử tự động",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Consumer contract Python và provider replay riêng; chưa kiểm provider thì ghi giới hạn.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "leanprover/lean4",
+      "url": "https://github.com/leanprover/lean4",
+      "category": "Formal methods",
+      "tasks": [
+        "P01",
+        "P02"
+      ],
+      "decision": "ADOPT",
+      "knowledge": "Kernel, Lake và executable, smoke theorem đúng/sai và kiểm type/axiom closure.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "leanprover-community/mathlib4",
+      "url": "https://github.com/leanprover-community/mathlib4",
+      "category": "Formal methods",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Chỉ thêm lemma chuyên môn khi core thiếu; pin mathlib và toolchain đồng bộ, đo build time.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "oOo0oOo/lean-lsp-mcp",
+      "url": "https://github.com/oOo0oOo/lean-lsp-mcp",
+      "category": "Formal methods",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Tra goal, diagnostics, lemma theo yêu cầu; LSP không cấp pass, CI chạy proof lại.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "lean-dojo/LeanDojo",
+      "url": "https://github.com/lean-dojo/LeanDojo",
+      "category": "Formal methods",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thử benchmark tìm proof trong môi trường cô lập; theo dõi premise leakage và chi phí.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "tlaplus/tlaplus",
+      "url": "https://github.com/tlaplus/tlaplus",
+      "category": "Formal methods",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "ADOPT",
+      "knowledge": "Đã có TLC. Check cfg, bounds, coverage và genuine trace trên fixture, không đếm simulation như exhaustive.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "tlaplus/tlapm",
+      "url": "https://github.com/tlaplus/tlapm",
+      "category": "Formal methods",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thử proof inductive giao thức thay vì tăng bound mãi; tách TLAPS khỏi TLC.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "apalache-mc/apalache",
+      "url": "https://github.com/apalache-mc/apalache",
+      "category": "Formal methods",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "DEFER",
+      "knowledge": "SMT model checking có giới hạn; so trace trên cùng đặc tả, ghi unsupported semantics.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Z3Prover/z3",
+      "url": "https://github.com/Z3Prover/z3",
+      "category": "Formal methods",
+      "tasks": [
+        "Q02"
+      ],
+      "decision": "ADOPT",
+      "knowledge": "Đã có Z3. SAT witness, SMT preconditions, kiểm sai khác oracle, unknown/timeout phải chặn.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "dafny-lang/dafny",
+      "url": "https://github.com/dafny-lang/dafny",
+      "category": "Formal methods",
+      "tasks": [
+        "P01",
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Spike proof-bearing code nếu có consumer. Đo phí đồng bộ proof và implementation.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "AeneasVerif/aeneas",
+      "url": "https://github.com/AeneasVerif/aeneas",
+      "category": "Formal methods",
+      "tasks": [
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thử Rust subset → Lean; ghi phần chưa hỗ trợ và ranh giới tin cậy translator.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "model-checking/kani",
+      "url": "https://github.com/model-checking/kani",
+      "category": "Formal methods",
+      "tasks": [
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Bounded Rust harness; lưu unwinding bounds, thử lỗi biên thực sự.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "verus-lang/verus",
+      "url": "https://github.com/verus-lang/verus",
+      "category": "Formal methods",
+      "tasks": [
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Nghiên cứu chứng minh code Rust có annotation; so maintenance với DRT.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "cedar-policy/cedar-spec",
+      "url": "https://github.com/cedar-policy/cedar-spec",
+      "category": "Executable models",
+      "tasks": [
+        "L01",
+        "P02"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Mượn DRT, typed generators, shared schema và paired diagnostics; adapter theo domain, không cài Rust nếu không cần.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "quint-co/quint",
+      "url": "https://github.com/quint-co/quint",
+      "category": "Executable models",
+      "tasks": [
+        "L03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Executable state specification, sinh ITF với choices; đối chiếu hành động có tên.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "quint-co/quint-connect",
+      "url": "https://github.com/quint-co/quint-connect",
+      "category": "Executable models",
+      "tasks": [
+        "L03"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Mẫu driver Rust, tái hiện từng bước. Không giả định có Python binding.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "thomasnormal/proglib",
+      "url": "https://github.com/thomasnormal/proglib",
+      "category": "Executable models",
+      "tasks": [
+        "P01",
+        "X02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thí nghiệm ngữ nghĩa Python trong Lean trên subset; so Python thật và báo phần không có model, không dùng làm gate mặc định.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "jepsen-io/jepsen",
+      "url": "https://github.com/jepsen-io/jepsen",
+      "category": "Reliability",
+      "tasks": [
+        "X01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Lịch sử concurrent operations và consistency checker. Môi trường disposable; học mô hình, không tác động dịch vụ thật.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "microsoft/coyote",
+      "url": "https://github.com/microsoft/coyote",
+      "category": "Reliability",
+      "tasks": [
+        "X01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thử systematic scheduling cho .NET nếu consumer yêu cầu; lưu schedule.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "tokio-rs/loom",
+      "url": "https://github.com/tokio-rs/loom",
+      "category": "Reliability",
+      "tasks": [
+        "X01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Mẫu concurrency Rust có instrument, ghi bound và giả định memory model.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "awslabs/shuttle",
+      "url": "https://github.com/awslabs/shuttle",
+      "category": "Reliability",
+      "tasks": [
+        "X01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "So chiến lược schedule exploration Rust và khả năng replay.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Shopify/toxiproxy",
+      "url": "https://github.com/Shopify/toxiproxy",
+      "category": "Reliability",
+      "tasks": [
+        "T03",
+        "X01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Fault proxy loopback opt-in; mặc định fake transport trong tiến trình, xác nhận lỗi đã tiêm.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "SWE-bench/SWE-bench",
+      "url": "https://github.com/SWE-bench/SWE-bench",
+      "category": "Đánh giá và agent",
+      "tasks": [
+        "E02"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Học cách pin repo/issue/test và đánh giá patch; split chống contamination.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "benchflow-ai/skillsbench",
+      "url": "https://github.com/benchflow-ai/skillsbench",
+      "category": "Đánh giá và agent",
+      "tasks": [
+        "E02"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Học paired no-skill vs skill và deterministic scoring; đo riêng theo host/model.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "OpenHands/OpenHands",
+      "url": "https://github.com/OpenHands/OpenHands",
+      "category": "Đánh giá và agent",
+      "tasks": [
+        "A02",
+        "E02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Tích hợp command protocol trên snapshot nếu có phép, đo artifact và chi phí thay vì fork agent runtime.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "SWE-agent/SWE-agent",
+      "url": "https://github.com/SWE-agent/SWE-agent",
+      "category": "Đánh giá và agent",
+      "tasks": [
+        "A02",
+        "E02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Đối chiếu Agent–Computer Interface, ghi lệnh thực tế và patch digest.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "UKGovernmentBEIS/inspect_ai",
+      "url": "https://github.com/UKGovernmentBEIS/inspect_ai",
+      "category": "Đánh giá và agent",
+      "tasks": [
+        "E02"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Thử grader adapter và telemetry; tách tool errors khỏi điểm agent.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "leanprover/skills",
+      "url": "https://github.com/leanprover/skills",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Tham khảo `lean-proof` chính thức và setup theo host; opt-in hướng dẫn, không mặc định cài.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "cameronfreer/lean4-skills",
+      "url": "https://github.com/cameronfreer/lean4-skills",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "So guided proof workflow với native; đo số repair loops.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "tlaplus/agentskills",
+      "url": "https://github.com/tlaplus/agentskills",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "`tlaplus-from-source`, split action và thêm biến; counterexample khi mất action.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "alok/vericoding-skill",
+      "url": "https://github.com/alok/vericoding-skill",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "I02",
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Đọc cách khóa statement, kiểm edit và axiom; không coi skill là ACL.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "hirosassa/lean-verify",
+      "url": "https://github.com/hirosassa/lean-verify",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "So proof mẫu chuyển đổi số và overflow; không ngoại suy sang hệ động.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "hyhmrright/brooks-lint",
+      "url": "https://github.com/hyhmrright/brooks-lint",
+      "category": "Skill hỗ trợ authoring",
+      "tasks": [
+        "Q02"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Thử subset contract số nguyên Python, so với code và test tràn miền.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "microsoft/playwright",
+      "url": "https://github.com/microsoft/playwright",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "ADOPT",
+      "knowledge": "Đã có browser extra. Journey + screenshot với browser đúng build, font và viewport pin.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "dequelabs/axe-core",
+      "url": "https://github.com/dequelabs/axe-core",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "INTEGRATE",
+      "knowledge": "Đối chứng accessibility có nhãn; không thay kiểm keyboard và người dùng.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "storybookjs/storybook",
+      "url": "https://github.com/storybookjs/storybook",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Fixture component variants và visual states, ưu tiên offline snapshot.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "figma/mcp-server-guide",
+      "url": "https://github.com/figma/mcp-server-guide",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "X03"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Design input adapter nếu người dùng có quyền; mặc định fixture token và asset tự tạo.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "in-toto/attestation",
+      "url": "https://github.com/in-toto/attestation",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "E01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Statement subject digest + predicate versioned; HMAC nội bộ không tự thành provenance chuỗi cung ứng.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "open-policy-agent/opa",
+      "url": "https://github.com/open-policy-agent/opa",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "E01"
+      ],
+      "decision": "DEFER",
+      "knowledge": "Chỉ PoC Rego khi nhiều team có policy khác nhau; kiểm kết quả trùng evaluator native.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "lexifina/lean-us-law",
+      "url": "https://github.com/lexifina/lean-us-law",
+      "category": "Design, governance và nguồn minh họa",
+      "tasks": [
+        "I02",
+        "Q02"
+      ],
+      "decision": "REIMPLEMENT",
+      "knowledge": "Bài học từ logic luật: kiểm trích dẫn khác với kiểm tính đúng của diễn giải.",
+      "validation": "So với native trên fixture đúng/sai/unknown theo acceptance của các task được dẫn; đo chi phí và sai lệch.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Chú thích điểm điều khiển",
+      "url": "https://doi.org/10.1090/psapm/019/0235771",
+      "category": "method",
+      "tasks": [
+        "F04",
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Gắn mệnh đề tại điểm trước gọi, sau ghi nhận và khi khôi phục; kiểm từng đường đi giữa các điểm.",
+      "validation": "Bỏ sót nhánh lỗi hay điểm mất điện thì lập luận không bao phủ đường đó.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Logic Hoare",
+      "url": "https://doi.org/10.1145/363235.363259",
+      "category": "method",
+      "tasks": [
+        "I02",
+        "P01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Viết tiền điều kiện, thao tác và hậu điều kiện; tách nghĩa vụ bảo toàn bất biến.",
+      "validation": "Tính đúng bộ phận không bảo đảm kết thúc. Tiền điều kiện bất khả thi có thể khiến mệnh đề đúng một cách vô nghĩa.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Diễn giải trừu tượng",
+      "url": "https://doi.org/10.1145/512950.512973",
+      "category": "method",
+      "tasks": [
+        "F05"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Tính xấp xỉ trên tập trạng thái có thể tới qua nhiều lần thử lại; đánh dấu nơi có thể mất dấu khóa.",
+      "validation": "Muốn kết luận loại trừ phải chứng minh xấp xỉ bao phủ ngữ nghĩa cụ thể. Nhận dạng tên API bằng mẫu không đủ.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Khám phá bất biến động (Daikon)",
+      "url": "https://doi.org/10.1109/32.908957",
+      "category": "method",
+      "tasks": [
+        "T02"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Từ vết chạy, đề xuất quan hệ giữa mã thao tác, số lần gọi và số lần ghi nhận.",
+      "validation": "Chỉ là giả thuyết phụ thuộc mẫu quan sát; có thể mô tả cả lỗi hiện có. Không tự nâng thành yêu cầu.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm thử theo thuộc tính",
+      "url": "https://doi.org/10.1145/351240.351266",
+      "category": "method",
+      "tasks": [
+        "L02"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Sinh đầu vào hợp lệ và biên; lưu dữ liệu, hạt giống và cấu hình để tái hiện lỗi.",
+      "validation": "Qua mẫu ngẫu nhiên không phải chứng minh. Đếm cả mẫu bị loại bởi tiền điều kiện.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Logic thời gian của hành động",
+      "url": "https://doi.org/10.1145/177492.177726",
+      "category": "method",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Mô hình hóa gửi, mất phản hồi, thử lại và khôi phục. Tách an toàn “không lặp hiệu ứng” khỏi tiến triển “cuối cùng hoàn tất”.",
+      "validation": "Nêu giả định công bằng và khả năng phục hồi. Kiểm tra mô hình hữu hạn không chứng minh mọi kích thước hoặc mã triển khai.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "CEGAR",
+      "url": "https://doi.org/10.1007/10722167_15",
+      "category": "method",
+      "tasks": [
+        "P03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Kiểm tra tính khả thi của phản ví dụ trừu tượng; nếu giả, bổ sung phân biệt trạng thái còn thiếu.",
+      "validation": "Không tái hiện được một lần chưa đủ kết luận phản ví dụ giả. Không loại bỏ đường đi thật để kiểm tra đạt.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "CEGIS",
+      "url": "https://doi.org/10.1145/1168857.1168907",
+      "category": "method",
+      "tasks": [
+        "A03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Phỏng theo vòng tổng hợp chương trình hữu hạn: sinh ứng viên bất biến trong khuôn giới hạn, dùng bộ kiểm độc lập tìm phản ví dụ, rồi sinh lại.",
+      "validation": "Bài gốc không tự tìm mục tiêu nghiệp vụ. Giữ cố định yêu cầu cần kéo theo; hết ngân sách không đồng nghĩa đã chứng minh.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm thử biến hình",
+      "url": "https://doi.org/10.1016/S0950-5849%2802%2900129-5",
+      "category": "method",
+      "tasks": [
+        "Q01"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Từ ca thành công, chèn lần gửi trùng cùng khóa và nội dung; so sánh hiệu ứng cuối.",
+      "validation": "Chỉ hợp lệ nếu hợp đồng cho phép lặp trong cửa sổ đó. Hai kết quả cùng sai vẫn có thể thỏa quan hệ.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm thử đột biến",
+      "url": "https://doi.org/10.1109/C-M.1978.218136",
+      "category": "method",
+      "tasks": [
+        "Q03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Trong môi trường cô lập, bỏ bước chống trùng; yêu cầu phép kiểm thất bại vì đúng vi phạm dự kiến.",
+      "validation": "Phân biệt đột biến tương đương, không chạy tới và lỗi biên dịch. Diệt được đột biến không chứng minh đặc tả đầy đủ.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm thử dựa trên mô hình",
+      "url": "https://doi.org/10.1002/stvr.456",
+      "category": "method",
+      "tasks": [
+        "L01",
+        "L03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Sinh chuỗi lệnh từ mô hình, chạy qua bộ chuyển đổi và so quan sát sau mỗi bước với tập kết quả được phép.",
+      "validation": "Đây là bài phân loại. Độ bao phủ phụ thuộc mô hình, cách chọn chuỗi và phép quan sát.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Giám sát lúc chạy",
+      "url": "https://doi.org/10.1145/2000799.2000800",
+      "category": "method",
+      "tasks": [
+        "T01",
+        "T03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Đánh giá tiền tố vết sự kiện theo ba kết quả: đúng, sai, chưa kết luận.",
+      "validation": "Vết hữu hạn có thể chưa quyết định tiến triển. Phải báo riêng dữ liệu thiếu hoặc sai thứ tự.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm chứng từng lần dịch",
+      "url": "https://doi.org/10.1007/BFb0054170",
+      "category": "method",
+      "tasks": [
+        "P02",
+        "X02"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Khi sinh đặc tả đích từ nguồn có ngữ nghĩa rõ, kiểm quan hệ tinh chỉnh của chính cặp nguồn–đích đó.",
+      "validation": "Không chứng minh bộ sinh luôn đúng. So sánh văn bản hoặc mã băm không xác nhận bảo toàn ngữ nghĩa.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Kiểm thử vi sai",
+      "url": "https://doi.org/10.1145/1993498.1993532",
+      "category": "method",
+      "tasks": [
+        "L02",
+        "P02"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Học từ Csmith: chạy cùng ca có nghĩa xác định trên bản tham chiếu và bản thật, chuẩn hóa phần được phép khác nhau.",
+      "validation": "Sai khác cần điều tra, chưa xác định bên sai. Hai bên có thể chung lỗi.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "Ánh xạ tinh chỉnh",
+      "url": "https://doi.org/10.1016/0304-3975%2891%2990224-P",
+      "category": "method",
+      "tasks": [
+        "L03"
+      ],
+      "decision": "MERGE",
+      "knowledge": "Ánh xạ trạng thái cụ thể sang trừu tượng; kiểm khởi tạo và từng bước, kể cả bước không đổi trạng thái trừu tượng. Kiểm tiến triển riêng.",
+      "validation": "Có thể cần biến phụ lưu lịch sử hoặc dự báo. Ánh xạ bỏ qua hiệu ứng bên ngoài không bảo đảm thuộc tính về hiệu ứng đó.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "SkillsBench",
+      "url": "https://arxiv.org/abs/2602.12670v4",
+      "category": "agent research",
+      "tasks": [
+        "A01",
+        "E02"
+      ],
+      "decision": "ADAPT",
+      "knowledge": "Tách tác dụng hướng dẫn khỏi công cụ và gate.",
+      "validation": "Paired A–E theo evaluation.md; không lấy số liệu của bài làm kết quả Indraloom.",
+      "license_review": "pending for any new reuse"
+    },
+    {
+      "name": "AGENTS.md",
+      "url": "https://arxiv.org/abs/2602.11988v3",
+      "category": "agent research",
+      "tasks": [
+        "A01",
+        "E02"
+      ],
+      "decision": "ADAPT",
+      "knowledge": "Tách tác dụng hướng dẫn khỏi công cụ và gate.",
+      "validation": "Paired A–E theo evaluation.md; không lấy số liệu của bài làm kết quả Indraloom.",
+      "license_review": "pending for any new reuse"
+    }
+  ]
+}

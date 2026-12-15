@@ -140,7 +140,16 @@ def _generate(source, rows):
     return text, "\n".join(policy)
 
 
-def derive(root: Path, source: Path, requirements: Path | None = None, out: Path | None = None):
+def derive(
+    root: Path,
+    source: Path,
+    requirements: Path | None = None,
+    out: Path | None = None,
+    *,
+    export_consent: bool = False,
+):
+    from .storage import resolve_write_target
+
     root = root.resolve()
     src = _file(root, source, ".py")
     raw = src.read_bytes()
@@ -165,13 +174,16 @@ def derive(root: Path, source: Path, requirements: Path | None = None, out: Path
     report["requirements"] = [r["id"] for r in rows]
     report["uncovered"] = sorted({f.name for f in fns} - {r["function"] for r in rows})
     if out:
-        dest = root / out
-        if (
-            out.is_absolute()
-            or ".." in out.parts
-            or dest.resolve() != dest
-            or any(p.startswith(".") for p in out.parts)
-        ):
+        if out.is_absolute() or ".." in out.parts or any(p.startswith(".") for p in out.parts):
+            raise ValueError("Choose a new project-relative output directory outside metadata")
+        dest = resolve_write_target(
+            root,
+            category="deliverable",
+            rel_path=out,
+            write_class="explicit_deliverable",
+            export_consent=export_consent,
+        )
+        if dest.resolve() != dest:
             raise ValueError("Choose a new project-relative output directory outside metadata")
         if src.stem in sys.stdlib_module_names or src.name == "test_contracts.py":
             raise ValueError("Conflicting source filename")

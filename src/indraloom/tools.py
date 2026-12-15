@@ -24,10 +24,11 @@ def _junit(report, expected, details):
         failures = any(int(s.get(k, "0")) > 0 for s in suites for k in ("errors", "failures"))
         skips = any(int(s.get("skipped", "0")) > 0 for s in suites)
     except (OSError, ET.ParseError, ValueError, LookupError) as exc:
-        status = "fail" if details["code"] else "inconclusive"
+        status = "fail" if details.get("code") else "inconclusive"
         return _result(status, f"Cannot read JUnit report: {exc}", details)
 
     ran, skipped, failed = [], [], []
+    junit_witness_parts: list[str] = []
     for suite in suites:
         for case in suite.findall("testcase"):
             name = case.get("name", "").strip()
@@ -35,16 +36,26 @@ def _junit(report, expected, details):
                 continue
             cls = case.get("classname", "").strip()
             ident = f"{cls}.{name}" if cls else name
-            if case.find("failure") is not None or case.find("error") is not None:
+            f_el = case.find("failure")
+            e_el = case.find("error")
+            if f_el is not None or e_el is not None:
                 failed.append(ident)
+                node = f_el if f_el is not None else e_el
+                msg = (node.get("message") or node.get("type") or (node.text or "")).strip()
+                if msg:
+                    junit_witness_parts.append(f"{ident}: {msg[:400]}")
             elif case.find("skipped") is not None or case.get("status") in ("notrun", "disabled"):
                 skipped.append(ident)
                 continue
             ran.append(ident)
     missing = sorted(set(expected) - set(ran))
     details.update(executed=ran, failed=failed, skipped=skipped, missing=missing)
+    if junit_witness_parts and not details.get("traceback_tail"):
+        details["traceback_tail"] = "\n".join(junit_witness_parts)[-2000:]
+    if failed and not details.get("error_type"):
+        details["error_type"] = "AssertionError"
     count = len(ran)
-    if failed or failures or details["code"] or any(e.tag in ("failure", "error") for e in tree.iter()):
+    if failed or failures or details.get("code") or any(e.tag in ("failure", "error") for e in tree.iter()):
         return _result("fail", "JUnit failures or nonzero exit", details, count)
     if not count or skipped or skips or missing:
         return _result("inconclusive", "Empty, skipped or missing tests", details, count)
@@ -76,7 +87,12 @@ def tool(check: dict, root: Path, out: Path) -> dict:
             return _result("inconclusive", f"Invalid require expression: {exc}", {})
 
     run = execute(argv, root, out, check.get("timeout", 60), env, stdin, sandbox=check.get("sandbox"))
+    witness = run.get("witness") if isinstance(run.get("witness"), dict) else {}
     details = {k: v for k, v in run.items() if k not in ("stdout", "stderr")}
+    details.setdefault("exit_code", run.get("code"))
+    details.setdefault("log_digests", run.get("log_digests", {}))
+    details["error_type"] = witness.get("error_type")
+    details["traceback_tail"] = witness.get("traceback_tail", "")
     if run["error"] or run["timed_out"]:
         return _result("inconclusive", run["error"] or "Command timed out", details)
     if junit:
@@ -88,6 +104,7 @@ def tool(check: dict, root: Path, out: Path) -> dict:
             return _result("inconclusive", "Truncated output for require", details)
         match = pattern.search(run["stdout"])
         if not match:
+            details["error_type"] = details.get("error_type") or "RequireMatchError"
             return _result("fail", "Required output not found", details, 1)
         if not match.group():
             return _result("inconclusive", "Empty require match", details)

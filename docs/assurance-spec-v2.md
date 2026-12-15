@@ -1,6 +1,6 @@
-# Indraloom 2.0 Assurance Contracts (`indraloom.assurance/v2`)
+# Indraloom 2.2.1 Assurance Contracts (`indraloom.assurance/v2`)
 
-This specification stabilizes the wire formats, CLI/MCP boundaries, trust-boundary pins, and backward-compatibility guarantees for Indraloom 2.0.
+This specification stabilizes the wire formats, M0–M5 contracts, CLI/MCP boundaries, profiles, trust-boundary pins, and backward-compatibility guarantees for Indraloom 2.2.1.
 
 ## 1. Compatibility & Opt-In Rule
 
@@ -36,5 +36,14 @@ Declared via `[assurance]` in `indraloom.toml`:
 
 ## 6. CLI & MCP Surface
 
-- **Write / Gate CLI:** `assess`, `invariants {discover, list, show, propose, review, challenge, formalize, verify}` (`propose`, `review`, and `formalize` preview by default and require explicit `--write`; `review` forbids self-approval).
-- **Read-Only MCP (`12` tools):** `assess`, `catalog`, `doctor`, `explain`, `handoff`, `impact`, `inspect`, `obligations`, `plan`, `search`, `suggest`, `workflow_status`.
+- **Write / Gate CLI:** `assess`, `invariants {discover, list, show, propose, review, challenge, formalize, verify}` (`propose`, `review`, and `formalize` preview by default and require explicit `--write`; `review` forbids self-approval), `coverage {show, diff}`, `provenance {build, verify}`, `drt {replay, crystallize, replay-corpus}`, and `explain <id> --invariant`.
+- **Read-Only MCP (`12` tools):** `assess`, `catalog`, `doctor`, `explain`, `handoff`, `impact`, `inspect`, `obligations`, `plan`, `search`, `suggest`, `workflow_status`. MCP tools never sign, build, run plugins, or auto-approve.
+
+## 7. M0–M5 Contracts, Profiles & Privacy Limits
+
+- **M0 Task & Context Digest (`indraloom.assurance.context/v1`):** `plan`, `assess --compile`, and `handoff` bind a canonical `context_digest` (task, base, base SHA, dirty/untracked fingerprint, changed files, compiled manifest obligations, profile). Derived artifacts (`__pycache__/`, `*.pyc`, `.lifecycle.lock`, `.lake/`, `.indraloom/{runs,state,bench,lab,attestations,formal_lean_build,drt}/`) are excluded from source hashing so evaluation does not drift subject/context digests.
+- **M1 Evidence Types & Strict Obligations:** Typed obligations distinguish `formal_proof`, `exhaustive_exploration`, `differential_drt`, `mutation_matrix`, `runtime_trace`, `oracle_calibration`, `review`, `approval`, and `command`. Compound methods (`+`) cannot pass without evidence matching every component type, and `unbound_required_obligations` fails/blocks `decide()` in `enforce` mode.
+- **M2 Invariant Coverage (`indraloom.assurance.coverage.{plan,report}/v1`):** Matrix over `invariant_revision × transition × fault × observer × control` with fail-closed `unknown` cells, explicit `(reason, scope, authority)` on `not_applicable`, deduped retries, mutation kill-reason buckets (`killed_correct_reason`, `survived`, `wrong_failure`, `not_reached`, `equivalent_reviewed`, `infra_error`, `timeout`), and `diff_coverage` denominator-shrinkage detection.
+- **M3 Isolated Build Provenance (`indraloom.assurance.build_provenance/v1`):** Clean temp workspace copy of validated `source_closure`, explicit env whitelist, builder tool version verification, hash-pinned `in-toto` v1 statement (`slsa_claimed=false` under local HMAC), and read-only staging prior to execution. **Trust limits:** local HMAC assumes key secrecy outside the workspace; full multi-party hardware/OIDC SLSA provenance requires an external trusted CI KMS.
+- **M4 Differential Random Testing (`indraloom.assurance.drt.{campaign,case}/v1`):** Three input classes (`valid`, `malformed_structure`, `semantic_contradiction`) with fixed+fresh seeds, shrinking preserving `divergence_class`, append-only crystallization, `reproduce` vs `verify_fix` replay, and CEGIS repair loop. Bounded DRT explores finite seeds and never proves general functional equivalence.
+- **Profiles & Privacy:** `portable` allows smoke verification without Lean/TLC/Z3 while recording unverified tools; `release` blocks (`inconclusive`) whenever pinned tools (`lean` `4.16.0`, `node` `22.23.2`, `tlc`, `z3`, `browser`) or provenance receipts are missing. Trace recorders redact common secret tokens and PII emails (`alice@example.org` -> `[REDACTED_EMAIL]`), while corpus/logs remain stored locally under `.indraloom/` — avoid committing trace logs or raw customer payloads.

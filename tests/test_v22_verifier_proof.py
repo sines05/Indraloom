@@ -13,38 +13,14 @@ from pathlib import Path
 
 from indraloom.assurance.lifecycle import approve_invariant
 from indraloom.assurance.records import SCHEMA_VERSION, dumps_strict
+from indraloom.config import KINDS as CONFIG_KINDS
 from indraloom.core import decide, digest
 from indraloom.formal import build_lean_proof_receipt, verify_lean_proof_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "examples" / "assurance" / "verifier" / "model"
 
-ALL_24_KINDS = [
-    "alignment",
-    "browser",
-    "calibration",
-    "command",
-    "delegates",
-    "differential",
-    "fault",
-    "golden",
-    "hypothesis",
-    "journey",
-    "json_parity",
-    "junit",
-    "lean",
-    "metamorphic",
-    "mutation",
-    "plugin",
-    "property",
-    "python_mutation",
-    "regression",
-    "stateful",
-    "tlc",
-    "visual",
-    "vstack-anchors",
-    "z3",
-]
+ALL_24_KINDS = sorted(CONFIG_KINDS)
 
 EXPECTED_THEOREMS = {
     "Verifier.empty_checks_never_pass": (
@@ -121,6 +97,18 @@ EXPECTED_THEOREMS = {
         "(henf : pol.enforced = true) (hnon : decide p evList ≠ Verdict.pass) : "
         "decide (withObligation p pol extra) evList ≠ Verdict.pass"
     ),
+    "Verifier.contradictory_unbound_never_pass": (
+        "theorem Verifier.contradictory_unbound_never_pass (p : Plan) (pol : AssurancePolicy) "
+        "(ob : Obligation) (evList : List Evidence) (hass : p.assurance = some pol) "
+        "(henf : pol.enforced = true) (hob : ob ∈ pol.obligations) "
+        "(hcon : ob.id ∈ pol.unboundRequiredObligations) : decide p evList ≠ Verdict.pass"
+    ),
+    "Verifier.malformed_evidence_never_pass": (
+        "theorem Verifier.malformed_evidence_never_pass (p : Plan) (evList : List Evidence) "
+        "(ev : Evidence) (hmem : ev ∈ evList) "
+        "(hbad : ev.summaryNonEmpty = false ∨ ev.detailsValid = false ∨ ev.countValid = false) : "
+        "decide p evList ≠ Verdict.pass"
+    ),
 }
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -149,6 +137,7 @@ def _encode_json_scenario(
     encoded_evs = []
     for ev in evidence:
         if not isinstance(ev, dict):
+            encoded_evs.append(ev)
             continue
         ev_copy = json.loads(json.dumps(ev))
         det = ev_copy.get("details")
@@ -160,9 +149,14 @@ def _encode_json_scenario(
                 isinstance(src_sha, str)
                 and isinstance(tr_sha, str)
                 and _HEX64.fullmatch(src_sha)
+                and set(src_sha) != {"0"}
                 and src_sha == tr_sha
                 and isinstance(thms, dict)
                 and bool(thms)
+                and all(
+                    v is not False and not (isinstance(v, dict) and v.get("verified") is False)
+                    for v in thms.values()
+                )
             )
         encoded_evs.append(ev_copy)
     return json.dumps(
@@ -983,20 +977,10 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 )
             )
 
-            # B4 24x24 CheckKind mismatch pairs across all 9 previously-collided kinds
-            sub_kinds = [
-                "browser",
-                "delegates",
-                "golden",
-                "journey",
-                "json_parity",
-                "junit",
-                "regression",
-                "visual",
-                "vstack-anchors",
-            ]
-            for k_spec in sub_kinds:
-                for k_ev in sub_kinds:
+            # B4 FULL 24x24 CheckKind mismatch pairs dynamically derived from config.KINDS
+            self.assertEqual(len(ALL_24_KINDS), 24)
+            for k_spec in ALL_24_KINDS:
+                for k_ev in ALL_24_KINDS:
                     if k_spec == k_ev:
                         continue
                     pk = self._base_plan(
@@ -1017,12 +1001,222 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                         )
                     )
 
+            # V2 corpus discrepancies (all 6 table rows + raw parser boundary cases)
+            p_v2_contradict = self._base_plan(unbound_required=["O-1"])
+            scenarios.append(
+                (
+                    "33_v2_contradictory_unbound_O1",
+                    p_v2_contradict,
+                    [
+                        self._ev("chk-lean", p_v2_contradict["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p_v2_contradict["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p_v2_surr = self._base_plan(
+                checks=[{"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}],
+                obligations=[
+                    {
+                        "id": "O-SURR",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "command",
+                        "checks": ["c1"],
+                        "negative_controls": [],
+                        "witnesses": ["😀"],
+                        "min_count": 1,
+                        "critical": True,
+                    }
+                ],
+            )
+            scenarios.append(
+                (
+                    "34_v2_surrogate_pair_mismatch",
+                    p_v2_surr,
+                    [self._ev("c1", p_v2_surr["digest"], kind="command", witnesses=["😁"])],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "35_v2_surrogate_pair_exact",
+                    p_v2_surr,
+                    [self._ev("c1", p_v2_surr["digest"], kind="command", witnesses=["😀"])],
+                    "subj-abc",
+                    None,
+                    [],
+                    "pass",
+                )
+            )
+
+            p_v2_mal = self._base_plan(with_assurance=False)
+            scenarios.append(
+                (
+                    "36_v2_evidence_plus_empty_obj",
+                    p_v2_mal,
+                    [
+                        self._ev("chk-lean", p_v2_mal["digest"]),
+                        self._ev("neg-ctrl", p_v2_mal["digest"], kind="command"),
+                        {},
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "37_v2_evidence_plus_null",
+                    p_v2_mal,
+                    [
+                        self._ev("chk-lean", p_v2_mal["digest"]),
+                        self._ev("neg-ctrl", p_v2_mal["digest"], kind="command"),
+                        None,
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            scenarios.append(
+                (
+                    "38_v2_nbsp_summary",
+                    p_v2_mal,
+                    [
+                        self._ev("chk-lean", p_v2_mal["digest"], summary="\u00a0\u00a0"),
+                        self._ev("neg-ctrl", p_v2_mal["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            p_v2_req_int = self._base_plan(
+                obligations=[
+                    {
+                        **p1["assurance"]["obligations"][0],
+                        "requirement_id": 123,
+                    }
+                ]
+            )
+            scenarios.append(
+                (
+                    "39_v2_numeric_requirement_id",
+                    p_v2_req_int,
+                    [
+                        self._ev("chk-lean", p_v2_req_int["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p_v2_req_int["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
+            for sep_label, sep_char in (
+                ("newline", "\n"),
+                ("plus", "+"),
+                ("comma", ","),
+                ("slash", "/"),
+                ("pipe", "|"),
+                ("tab", "\t"),
+                ("crlf", "\r\n"),
+            ):
+                p_sep = self._base_plan(
+                    checks=[
+                        {"id": "c1", "kind": "command", "min_count": 1, "needs": [], "reasons": ["full"]}
+                    ],
+                    obligations=[
+                        {
+                            "id": f"O-SEP-{sep_label}",
+                            "invariant_id": "INV-1",
+                            "requirement_id": "REQ-1",
+                            "method": f"command{sep_char}unit",
+                            "checks": ["c1"],
+                            "negative_controls": [],
+                            "witnesses": [],
+                            "min_count": 1,
+                            "critical": True,
+                        }
+                    ],
+                )
+                scenarios.append(
+                    (
+                        f"40_v2_method_sep_{sep_label}",
+                        p_sep,
+                        [self._ev("c1", p_sep["digest"], kind="command")],
+                        "subj-abc",
+                        None,
+                        [],
+                        "pass",
+                    )
+                )
+
+            scenarios.append(
+                (
+                    "41_v2_string_count",
+                    p_v2_mal,
+                    [
+                        self._ev("chk-lean", p_v2_mal["digest"], count="2"),
+                        self._ev("neg-ctrl", p_v2_mal["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+            scenarios.append(
+                (
+                    "42_v2_bool_count",
+                    p_v2_mal,
+                    [
+                        self._ev("chk-lean", p_v2_mal["digest"], count=True),
+                        self._ev("neg-ctrl", p_v2_mal["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                    None,
+                    [],
+                    "inconclusive",
+                )
+            )
+
             for label, plan_obj, evs, act_subj, rdir, app_recs, expected in scenarios:
                 with self.subTest(case=label):
                     py_dec = decide(plan_obj, evs, act_subj, root=rdir)
                     self.assertEqual(py_dec["status"], expected, (label, py_dec))
                     if self.verifier_exe is not None:
-                        lean_in = _encode_json_scenario(plan_obj, evs, act_subj, app_recs)
+                        if label == "34_v2_surrogate_pair_mismatch":
+                            # Send explicit JSON \uD83D\uDE00 / \uD83D\uDE01 escapes (`ensure_ascii=True`)
+                            lean_in = json.dumps(
+                                {
+                                    "plan": plan_obj,
+                                    "computed_digest": digest(
+                                        {k: v for k, v in plan_obj.items() if k != "digest"}
+                                    ),
+                                    "actual_subject": act_subj,
+                                    "approvals": app_recs,
+                                    "evidence": evs,
+                                },
+                                ensure_ascii=True,
+                            )
+                            self.assertIn("\\ud83d\\ude00", lean_in.lower())
+                        else:
+                            lean_in = _encode_json_scenario(plan_obj, evs, act_subj, app_recs)
                         lean_verdict = self._run_lean_oracle(lean_in)
                         self.assertEqual(lean_verdict, expected, (label, lean_verdict))
                         self.assertEqual(py_dec["status"], lean_verdict, (label, py_dec, lean_verdict))
@@ -1043,10 +1237,145 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                         k,
                     )
 
-            # Negative mutant control: weaken Python verdict on stale evidence -> DRT catches divergence
+            # Verify raw JSON parser hardening boundaries on compiled Lean oracle & Python json/loads_strict
             if self.verifier_exe is not None:
-                lean_stale = self._run_lean_oracle(_encode_json_scenario(p7, ev7, "subj-abc"))
-                self.assertNotEqual(lean_stale, "pass")
+                ok_json = _encode_json_scenario(
+                    p1,
+                    [
+                        self._ev("chk-lean", p1["digest"], witnesses=["wit-proof"]),
+                        self._ev("neg-ctrl", p1["digest"], kind="command"),
+                    ],
+                    "subj-abc",
+                )
+                self.assertEqual(self._run_lean_oracle(ok_json + " trailing_garbage"), "inconclusive")
+                dup_json = ok_json[:-1] + ',"actual_subject":"other"}'
+                self.assertEqual(self._run_lean_oracle(dup_json), "inconclusive")
+                lone_surr = ok_json.replace("wit-proof", "\\ud83d")
+                self.assertEqual(self._run_lean_oracle(lone_surr), "inconclusive")
+
+            # Monotonicity pair check across base vs extended obligation in BOTH Python & Lean
+            p_base_mono = self._base_plan()
+            ev_mono = [
+                self._ev("chk-lean", p_base_mono["digest"], witnesses=["wit-proof"]),
+                self._ev("neg-ctrl", p_base_mono["digest"], kind="command"),
+            ]
+            p_ext_mono = self._base_plan(
+                obligations=[
+                    p_base_mono["assurance"]["obligations"][0],
+                    {
+                        "id": "O-MONO",
+                        "invariant_id": "INV-1",
+                        "requirement_id": "REQ-1",
+                        "method": "tlc",
+                        "checks": ["chk-lean"],
+                        "negative_controls": ["neg-ctrl"],
+                        "witnesses": ["wit-proof"],
+                        "min_count": 1,
+                        "critical": True,
+                    },
+                ]
+            )
+            ev_ext_mono = [
+                self._ev("chk-lean", p_ext_mono["digest"], witnesses=["wit-proof"]),
+                self._ev("neg-ctrl", p_ext_mono["digest"], kind="command"),
+            ]
+            self.assertEqual(decide(p_base_mono, ev_mono, "subj-abc")["status"], "pass")
+            self.assertEqual(decide(p_ext_mono, ev_ext_mono, "subj-abc")["status"], "inconclusive")
+            if self.verifier_exe is not None:
+                self.assertEqual(
+                    self._run_lean_oracle(_encode_json_scenario(p_base_mono, ev_mono, "subj-abc")), "pass"
+                )
+                self.assertEqual(
+                    self._run_lean_oracle(_encode_json_scenario(p_ext_mono, ev_ext_mono, "subj-abc")),
+                    "inconclusive",
+                )
+
+            # Real EXECUTED Python mutants in isolated sandboxed subprocesses (NO fake mocks!)
+            import sys
+
+            mutant_specs = [
+                (
+                    "mutant_drop_stale_check",
+                    p7,
+                    ev7,
+                    None,
+                    [],
+                    "src/indraloom/core.py",
+                    'r.get("plan") != p["digest"]',
+                    "False",
+                ),
+                (
+                    "mutant_drop_method_mismatch",
+                    p17,
+                    ev17,
+                    None,
+                    [],
+                    "src/indraloom/assurance/evidence_types.py",
+                    'if ev_kind not in spec["allowed_adapters"]:\n        return False, "wrong_type"',
+                    "if False:\n        pass",
+                ),
+                (
+                    "mutant_drop_approval_check",
+                    p15,
+                    ev15,
+                    self_dir,
+                    self_lean_app,
+                    "src/indraloom/assurance/obligations.py",
+                    "if has_approvals_dir:",
+                    "if False and has_approvals_dir:",
+                ),
+                (
+                    "mutant_drop_summary_valid",
+                    p28,
+                    [
+                        self._ev("chk-lean", p28["digest"], summary="   "),
+                        self._ev("neg-ctrl", p28["digest"], kind="command"),
+                    ],
+                    None,
+                    [],
+                    "src/indraloom/core.py",
+                    'if not isinstance(result.get("summary"), str) or not result["summary"].strip():',
+                    "if False:",
+                ),
+            ]
+            for m_name, mp, mevs, mrdir, mapp, target_rel, needle, repl in mutant_specs:
+                with self.subTest(mutant=m_name):
+                    clean_py = decide(mp, mevs, "subj-abc", root=mrdir)["status"]
+                    self.assertNotEqual(clean_py, "pass")
+                    if self.verifier_exe is not None:
+                        lean_v = self._run_lean_oracle(_encode_json_scenario(mp, mevs, "subj-abc", mapp))
+                        self.assertEqual(clean_py, lean_v, m_name)
+
+                    mut_root = Path(td) / f"src_{m_name}"
+                    shutil.copytree(ROOT / "src", mut_root)
+                    src_file = mut_root / Path(target_rel).relative_to("src")
+                    orig_txt = src_file.read_text(encoding="utf-8")
+                    self.assertIn(needle, orig_txt, f"{m_name} pattern missing in {target_rel}")
+                    src_file.write_text(orig_txt.replace(needle, repl, 1), encoding="utf-8")
+
+                    driver_code = (
+                        "import json, sys\n"
+                        f"sys.path.insert(0, {str(mut_root)!r})\n"
+                        "from pathlib import Path\n"
+                        "from indraloom.core import decide\n"
+                        "payload = json.loads(sys.stdin.read())\n"
+                        "rdir = Path(payload['root']) if payload['root'] else None\n"
+                        "dec = decide(payload['plan'], payload['evs'], 'subj-abc', root=rdir)\n"
+                        "print(json.dumps({'verdict': dec['status']}))\n"
+                    )
+                    mut_proc = subprocess.run(
+                        [sys.executable, "-c", driver_code],
+                        input=json.dumps({"plan": mp, "evs": mevs, "root": str(mrdir) if mrdir else None}),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=True,
+                    )
+                    mut_verdict = json.loads(mut_proc.stdout.strip())["verdict"]
+                    self.assertEqual(mut_verdict, "pass", f"Mutant {m_name} did not bypass when weakened!")
+                    if self.verifier_exe is not None:
+                        lean_ref = self._run_lean_oracle(_encode_json_scenario(mp, mevs, "subj-abc", mapp))
+                        self.assertNotEqual(mut_verdict, lean_ref, f"Lean oracle failed to catch {m_name}!")
 
 
 if __name__ == "__main__":

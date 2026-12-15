@@ -30,6 +30,11 @@ kind = "plugin"
 argv = ["python3", "checks/verify_budget.py", "neg-bud-1"]
 
 [[checks]]
+id = "neg-bud-always-reject"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "neg-bud-always-reject"]
+
+[[checks]]
 id = "budget-alignment"
 kind = "alignment"
 reference = ["python3", "reference_driver.py"]
@@ -55,3 +60,53 @@ actions = [
   { id = "r1", op = "reserve", amount = 40 },
   { id = "r2", op = "reserve", amount = 20 }
 ]
+
+[[checks.cases]]
+case_id = "operation-id-spaces-and-unicode"
+seed = 7
+initial = { limit = 100, used = 10, reserved = 0 }
+actions = [
+  { id = "s1", operation_id = "order 1", op = "reserve", amount = 25 },
+  { id = "s2", operation_id = "order 1", op = "reserve", amount = 25 },
+  { id = "s3", operation_id = "op-α-🚀", op = "commit", amount = 10 },
+  { id = "s4", operation_id = "op-α-🚀", op = "commit", amount = 10 }
+]
+
+[[checks]]
+id = "budget-lean"
+kind = "lean"
+file = "model/Budget.lean"
+theorem = "Budget.reserve_preserves"
+forbid_trivial = true
+required_terms = ["ValidState", "reserve"]
+
+[[checks]]
+id = "budget-lean-iff"
+kind = "lean"
+file = "model/Budget.lean"
+theorem = "Budget.reserve_iff_eligible"
+forbid_trivial = true
+required_terms = ["step", "reserve"]
+
+[[checks]]
+id = "budget-mutation"
+kind = "python_mutation"
+source = "budget.py"
+include = ["checks/test_budget_mutants.py"]
+fingerprint = "AssertionError"
+limit = 10
+argv = ["python3", "checks/test_budget_mutants.py"]
+
+[[checks]]
+id = "budget-calibration"
+kind = "calibration"
+argv = ["python3", "checks/calibrate_budget.py", "{target}"]
+positive = "checks/good.json"
+negative = "checks/bad.json"
+fingerprint = "DEFECT_FOUND"
+include = ["checks/calibrate_budget.py"]
+
+[[checks]]
+id = "budget-review"
+kind = "plugin"
+argv = ["python3", "checks/verify_budget.py", "bud-review"]

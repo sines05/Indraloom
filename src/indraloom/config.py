@@ -45,7 +45,7 @@ FIELDS = {
     "mutation": "baseline mutated fingerprint stdin",
     "plugin": "argv options",
     "tlc": "file cfg jar executable",
-    "lean": "file theorem executable forbid_trivial",
+    "lean": "file theorem executable forbid_trivial required_terms",
     "z3": "file expected executable",
     "visual": "candidate expected threshold",
     "browser": "path widths height tokens baseline_dir threshold",
@@ -151,10 +151,18 @@ def validate_check(name: str, c: dict) -> list[str]:
 
 
 def load(root: Path) -> dict:
+    from .storage import external_config_file, is_external_runtime, merge_configs_monotone
+
+    root = Path(root).resolve()
     path = root / "indraloom.toml"
-    if not path.is_file():
-        raise ValueError("Missing indraloom.toml. Run indraloom init or select a project with --root.")
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    repo_data = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    ext_path = external_config_file(root)
+    ext_data = None
+    if ext_path.is_file() and (is_external_runtime(root) or repo_data is None):
+        if ext_path.is_symlink():
+            raise ValueError(f"Refusing symlink external config: {ext_path}")
+        ext_data = tomllib.loads(ext_path.read_text(encoding="utf-8"))
+    data = merge_configs_monotone(repo_data, ext_data)
     ver = data.get("version")
     if type(ver) is not int or ver not in (1, 2):
         raise ValueError(f"Expected version = 1 or 2, got {ver!r}")
@@ -196,7 +204,7 @@ def load(root: Path) -> dict:
         ass_raw = data["assurance"]
         if not isinstance(ass_raw, dict):
             raise ValueError("[assurance] must be a TOML table")
-        extra_ass = set(ass_raw) - {"manifest", "mode", "approvals_dir"}
+        extra_ass = set(ass_raw) - {"manifest", "mode", "approvals_dir", "trust_policy", "trust_policy_file"}
         if extra_ass:
             raise ValueError(f"Unknown [assurance] fields: {sorted(extra_ass)}")
         manifest_rel = ass_raw.get("manifest")
@@ -207,16 +215,81 @@ def load(root: Path) -> dict:
             raise ValueError(f"[assurance].mode must be 'observe' or 'enforce', got {mode!r}")
 
         from .assurance.obligations import load_assurance_manifest
-        from .assurance.records import normalize_rel_path
+        from .assurance.records import dumps_strict, loads_strict, normalize_rel_path
+        import hashlib
 
         manifest_data = load_assurance_manifest(root, manifest_rel)
         for ob in manifest_data["obligations"]:
             missing_only = (set(ob["checks"]) | set(ob["negative_controls"])) - checks.keys()
             if missing_only:
                 raise ValueError(f"{ob['id']}: missing configured checks {sorted(missing_only)}")
+
+        trust_policy: dict | None = None
+        tp_raw = ass_raw.get("trust_policy")
+        tp_file = ass_raw.get("trust_policy_file")
+        if tp_raw is not None and tp_file is not None:
+            raise ValueError("[assurance] cannot specify both trust_policy and trust_policy_file")
+        if tp_file is not None:
+            if not isinstance(tp_file, str) or not tp_file.strip():
+                raise ValueError("[assurance].trust_policy_file must be a nonblank relative path")
+            tp_rel = normalize_rel_path(tp_file)
+            tp_path = root.resolve() / tp_rel
+            if tp_path.is_symlink() or not tp_path.is_file():
+                raise ValueError(f"Invalid or missing trust_policy_file: {tp_rel}")
+            if not tp_path.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Escaping trust_policy_file: {tp_rel}")
+            tp_raw = loads_strict(tp_path.read_bytes())
+        if tp_raw is not None:
+            if not isinstance(tp_raw, dict):
+                raise ValueError("[assurance].trust_policy must be an object/table")
+            allowed_tp = {
+                "require_signature",
+                "trusted_key_envs",
+                "allowed_authorities",
+                "allowed_approvers",
+                "trusted_producers",
+                "trusted_formal_producers",
+                "allow_local_formal_plugins",
+                "revoked_digests",
+                "revoked_ids",
+            }
+            extra_tp = set(tp_raw) - allowed_tp
+            if extra_tp:
+                raise ValueError(f"Unknown trust_policy fields: {sorted(extra_tp)}")
+            trust_policy = {
+                "require_signature": bool(tp_raw.get("require_signature", False)),
+                "trusted_key_envs": strings(
+                    tp_raw.get("trusted_key_envs", []), "trust_policy.trusted_key_envs", allow_empty=True
+                ),
+                "allowed_authorities": strings(
+                    tp_raw.get("allowed_authorities", []),
+                    "trust_policy.allowed_authorities",
+                    allow_empty=True,
+                ),
+                "allowed_approvers": strings(
+                    tp_raw.get("allowed_approvers", []), "trust_policy.allowed_approvers", allow_empty=True
+                ),
+                "trusted_producers": strings(
+                    tp_raw.get("trusted_producers", []), "trust_policy.trusted_producers", allow_empty=True
+                ),
+                "trusted_formal_producers": strings(
+                    tp_raw.get("trusted_formal_producers", []),
+                    "trust_policy.trusted_formal_producers",
+                    allow_empty=True,
+                ),
+                "allow_local_formal_plugins": bool(tp_raw.get("allow_local_formal_plugins", False)),
+                "revoked_digests": strings(
+                    tp_raw.get("revoked_digests", []), "trust_policy.revoked_digests", allow_empty=True
+                ),
+                "revoked_ids": strings(
+                    tp_raw.get("revoked_ids", []), "trust_policy.revoked_ids", allow_empty=True
+                ),
+            }
+
         approvals_rel = ass_raw.get("approvals_dir")
         approvals_dir_norm = None
         approvals_dir_exists = False
+        approvals_digest = None
         if approvals_rel is not None:
             if not isinstance(approvals_rel, str) or not approvals_rel.strip():
                 raise ValueError("[assurance].approvals_dir must be a nonblank relative path")
@@ -229,7 +302,20 @@ def load(root: Path) -> dict:
                 if not resolved_app.is_relative_to(root.resolve()):
                     raise ValueError(f"Escaping [assurance].approvals_dir: {approvals_dir_norm}")
                 approvals_dir_exists = resolved_app.is_dir()
-        groups["assurance"] = {
+                if approvals_dir_exists:
+                    app_entries: list[tuple[str, str]] = []
+                    for jf in sorted(resolved_app.glob("*.json")):
+                        if jf.is_symlink():
+                            app_entries.append((jf.name, "symlink"))
+                        elif jf.is_file():
+                            app_entries.append((jf.name, hashlib.sha256(jf.read_bytes()).hexdigest()))
+                    approvals_digest = hashlib.sha256(
+                        dumps_strict({"dir": approvals_dir_norm, "files": app_entries}, indent=None).encode(
+                            "utf-8"
+                        )
+                    ).hexdigest()
+
+        ass_out = {
             "mode": mode,
             "manifest": manifest_data["manifest_path"],
             "manifest_digest": manifest_data["manifest_digest"],
@@ -238,5 +324,9 @@ def load(root: Path) -> dict:
             "obligations": manifest_data["obligations"],
             "approvals_dir": approvals_dir_norm,
             "approvals_dir_exists": approvals_dir_exists,
+            "approvals_digest": approvals_digest,
         }
+        if trust_policy is not None:
+            ass_out["trust_policy"] = trust_policy
+        groups["assurance"] = ass_out
     return groups

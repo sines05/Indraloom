@@ -218,11 +218,94 @@ class ObligationCompilerV21Tests(unittest.TestCase):
         self.assertEqual(rc_rev, 0, rev)
         self.assertTrue((self.root / rev["approval_path"]).is_file())
 
+        # Bind genuine typed checks for all assessed obligations and verify gate passes once approved
+        (self.root / "drv.py").write_text(
+            "import json, sys\nreq = json.load(sys.stdin)\n"
+            "w = dict(req)\n"
+            "if 'fault' in req:\n    w['injected'] = req['fault']\n"
+            "print(json.dumps({'ok': True, 'witness': w}))\n",
+            encoding="utf-8",
+        )
+        (self.root / "cal.py").write_text(
+            "import sys\ntxt = open(sys.argv[1]).read()\n"
+            "if 'BAD' in txt:\n    print('DEFECT_FOUND')\n    raise SystemExit(1)\nprint('OK')\n",
+            encoding="utf-8",
+        )
+        (self.root / "good.txt").write_text("GOOD\n", encoding="utf-8")
+        (self.root / "bad.txt").write_text("BAD\n", encoding="utf-8")
+        (self.root / "mod.py").write_text("def check(x):\n    return x + 1\n", encoding="utf-8")
+        (self.root / "test_mod.py").write_text(
+            "from mod import check\nassert check(1) == 2\n", encoding="utf-8"
+        )
+        (self.root / "indraloom.toml").write_text(
+            "version = 2\n"
+            "[assurance]\n"
+            'manifest = "assurance/manifest.json"\n'
+            'mode = "enforce"\n'
+            'approvals_dir = "assurance/approvals"\n'
+            "[[checks]]\n"
+            'id = "ok_check"\nkind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', 'print(1)'])}\n"
+            "[[checks]]\n"
+            'id = "prop_chk"\nkind = "property"\n'
+            'driver = "drv.py"\nseed = 1\ncases = 2\ndomains = {x = [1, 2]}\n'
+            "[[checks]]\n"
+            'id = "st_chk"\nkind = "stateful"\n'
+            'driver = "drv.py"\nactions = ["step"]\ndepth = 1\n'
+            "[[checks]]\n"
+            'id = "flt_chk"\nkind = "fault"\n'
+            'driver = "drv.py"\nfaults = ["timeout"]\n'
+            "[[checks]]\n"
+            'id = "cal_chk"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal.py"]\n'
+            "[[checks]]\n"
+            'id = "cal_neg"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal.py"]\n'
+            "[[checks]]\n"
+            'id = "mut_chk"\nkind = "python_mutation"\n'
+            'source = "mod.py"\ninclude = ["test_mod.py"]\n'
+            'fingerprint = "AssertionError"\nlimit = 5\n'
+            f"argv = {json.dumps([sys.executable, 'test_mod.py'])}\n",
+            encoding="utf-8",
+        )
+        (self.root / "assurance" / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": "indraloom.assurance.manifest/v2",
+                    "requirements": ["REQ-1"],
+                    "invariants": ["INV-1"],
+                    "obligations": [
+                        {
+                            "id": "O-MAN-1",
+                            "invariant_id": "INV-1",
+                            "requirement_id": "REQ-1",
+                            "method": "command",
+                            "checks": ["ok_check", "prop_chk", "st_chk", "flt_chk", "cal_chk", "mut_chk"],
+                            "negative_controls": ["cal_neg"],
+                            "covers": [
+                                "OBL-EFFECT-SAFETY",
+                                "OBL-LOGIC-CORE",
+                                "OBL-VERIFIER-CHALLENGE",
+                                "OBL-RESOLVE-UNRESOLVED",
+                            ],
+                            "witnesses": [],
+                            "critical": True,
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         comp = compile_assurance_plan(self.root)
         self.assertEqual(comp["approval_files_count"], 1, comp)
         self.assertEqual(comp["invalid_approval_files"], [], comp)
 
-        # Verify gate passes now that valid external approval is present
+        # Verify gate passes now that valid external approval and typed checks are present
         rep_ok = core_run(self.root)
         self.assertEqual(rep_ok["decision"]["status"], "pass", rep_ok["decision"])
 

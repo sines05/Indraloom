@@ -110,4 +110,33 @@ theorem fold_preserves (acts : List Action) (s : State) (h : ValidState s) :
     simp only [runActions, List.foldl_cons]
     exact ih (step s a).1 (step_preserves s a h)
 
+theorem reserve_iff_eligible (s : State) (amount : Nat) :
+    (step s (.reserve amount)).snd = true ↔ amount > 0 ∧ s.used + s.reserved + amount ≤ s.limit := by
+  by_cases hg : amount > 0 ∧ s.used + s.reserved + amount ≤ s.limit <;>
+    simp [step, hg]
+
+theorem commit_iff_eligible (s : State) (amount : Nat) :
+    (step s (.commit amount)).snd = true ↔ amount > 0 ∧ amount ≤ s.reserved := by
+  by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+    simp [step, hg]
+
+theorem release_iff_eligible (s : State) (amount : Nat) :
+    (step s (.release amount)).snd = true ↔ amount > 0 ∧ amount ≤ s.reserved := by
+  by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+    simp [step, hg]
+
+theorem reject_preserves_state (s : State) (act : Action) :
+    (step s act).snd = false → (step s act).1 = s := by
+  intro hrej
+  cases act with
+  | reserve amount =>
+    by_cases hg : amount > 0 ∧ s.used + s.reserved + amount ≤ s.limit <;>
+      simp [step, hg] at hrej ⊢
+  | commit amount =>
+    by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+      simp [step, hg] at hrej ⊢
+  | release amount =>
+    by_cases hg : amount > 0 ∧ amount ≤ s.reserved <;>
+      simp [step, hg] at hrej ⊢
+
 end Budget

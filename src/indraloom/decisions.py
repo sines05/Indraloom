@@ -1,0 +1,1117 @@
+"""S03 Human Decision Gate (indraloom.question/v1 and indraloom.decision/v1)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+from typing import Any
+
+from .contracts import build_rule_provenance_table, canon_digest
+from .governance import verify_record_signature
+from .storage import _canon_digest, locked_dir, runtime_subdir
+from .tasks import (
+    _append_event_unlocked,
+    _fmt_utc,
+    _now_utc,
+    _parse_utc,
+    _project_from_events,
+    _read_events_unlocked,
+    _rebuild_projections_unlocked,
+    _task_dir,
+    load_task,
+    redact_task_payload,
+)
+from .workflow import _locked as wf_locked, _save as wf_save
+
+QUESTION_SCHEMA = "indraloom.question/v1"
+DECISION_SCHEMA = "indraloom.decision/v1"
+QUESTION_PACKET_SCHEMA = "indraloom.question_packet/v1"
+
+VALID_SEVERITIES = ("info", "blocking", "critical")
+VALID_AUTHORITIES = ("user", "domain_owner", "maintainer", "release_owner", "security_owner")
+_AUTH_RANK = {
+    "user": 1,
+    "domain_owner": 2,
+    "maintainer": 3,
+    "release_owner": 4,
+    "security_owner": 5,
+}
+VALID_TRUST_LEVELS = ("proposal", "interactive_user", "signed_external", "trusted_ci")
+_SPOOFED_SOURCES = frozenset(
+    {
+        "repo_file",
+        "readme",
+        "prompt_injection",
+        "tool_output",
+        "cli_approve_flag",
+        "approve_flag",
+        "cli_actor_spoof",
+        "agent_injected",
+        "untrusted_hook",
+    }
+)
+_PROPOSAL_ONLY_SOURCES = frozenset(
+    {
+        "agent_paraphrase",
+        "agent_copy",
+        "agent",
+        "agent_proposal",
+        "summary",
+    }
+)
+_CLI_UNVERIFIED_SOURCES = frozenset(
+    {"cli", "cli_flag", "cli_actor", "cli_arg", "stdin", "env", "file", "local_file", "markdown", "doc"}
+)
+_TRUSTED_INTERACTIVE_SOURCES = frozenset(
+    {"interactive_user", "interactive_session", "cli_interactive", "host_ui", "signed_external", "trusted_ci"}
+)
+
+
+def _questions_path(task_dir: Path) -> Path:
+    return task_dir / "questions.json"
+
+
+def _decisions_path(task_dir: Path) -> Path:
+    return task_dir / "decisions.json"
+
+
+def _read_list_unlocked(path: Path) -> list[dict[str, Any]]:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink decision store file: {path}")
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"Expected JSON array in {path}")
+    return data
+
+
+def compute_question_digest(question: dict[str, Any]) -> str:
+    """Compute canonical digest of immutable question content."""
+    core = {
+        "schema": QUESTION_SCHEMA,
+        "question_id": question["question_id"],
+        "task_id": question["task_id"],
+        "stage": question["stage"],
+        "decision_key": question["decision_key"],
+        "problem": question["problem"],
+        "evidence_refs": question["evidence_refs"],
+        "unknown": question["unknown"],
+        "options": question["options"],
+        "recommendation": question["recommendation"],
+        "recommendation_reason": question["recommendation_reason"],
+        "allow_custom_or_decline": question["allow_custom_or_decline"],
+        "severity": question["severity"],
+        "blocked_nodes": question["blocked_nodes"],
+        "required_authority": question["required_authority"],
+        "scope": question["scope"],
+        "context_revision": question["context_revision"],
+        "expiry": question["expiry"],
+    }
+    return _canon_digest("indraloom.question.v1", core)
+
+
+def _compute_decision_digest(dec: dict[str, Any]) -> str:
+    core = {k: v for k, v in dec.items() if k != "decision_digest"}
+    return _canon_digest("indraloom.decision.v1", core)
+
+
+def _stage_matches_block(stage_id: str, blocked_ref: str) -> bool:
+    if stage_id == blocked_ref:
+        return True
+    if ":" in stage_id and stage_id.split(":", 1)[1] == blocked_ref:
+        return True
+    return False
+
+
+def _compute_ready_and_blocked(
+    snap: dict[str, Any],
+    questions: list[dict[str, Any]],
+    *,
+    extra_blocked: list[dict[str, str]] | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Compute ready stages and blocked stages from route DAG + open blocking questions."""
+    route = snap.get("route") or {}
+    stages = list(route.get("stages", []))
+    stage_states = snap.get("stage_states") or {}
+    stale_set = set(snap.get("stale_checkpoints", []))
+    now = _now_utc(now_utc)
+
+    completed = {
+        sid for sid, st in stage_states.items() if st.get("status") == "completed" and sid not in stale_set
+    }
+
+    blocked_entries: list[dict[str, str]] = list(snap.get("blocked_nodes", []))
+    for q in questions:
+        st = q.get("status")
+        if st == "open":
+            if q.get("expiry") and _parse_utc(q["expiry"]) <= now:
+                st = "expired"
+            elif q.get("severity") in ("blocking", "critical"):
+                for bnode in q.get("blocked_nodes", []):
+                    entry = {"stage": bnode, "reason": "decision_required", "ref": q["question_id"]}
+                    if entry not in blocked_entries:
+                        blocked_entries.append(entry)
+    for eb in extra_blocked or []:
+        if eb not in blocked_entries:
+            blocked_entries.append(eb)
+
+    direct_blocked_refs = {b["stage"] for b in blocked_entries}
+    blocked_stage_ids = {
+        st["id"] for st in stages if any(_stage_matches_block(st["id"], bref) for bref in direct_blocked_refs)
+    }
+
+    # Propagate blocks transitively downstream in the DAG, leaving independent branches ready
+    transitive_blocked = set(blocked_stage_ids)
+    changed = True
+    while changed:
+        changed = False
+        for st in stages:
+            sid = st["id"]
+            if sid in transitive_blocked:
+                continue
+            if any(dep in transitive_blocked for dep in st.get("needs", [])):
+                transitive_blocked.add(sid)
+                changed = True
+
+    skipped_ids = {s.get("id") for s in route.get("skipped_stages", [])}
+    ready: list[str] = []
+    for st in stages:
+        sid = st["id"]
+        if sid in completed or sid in skipped_ids or sid in transitive_blocked:
+            continue
+        if all(dep in completed for dep in st.get("needs", [])):
+            ready.append(sid)
+
+    return ready, blocked_entries
+
+
+def _downstream_stages(route: dict[str, Any], root_stage: str) -> list[str]:
+    """Find root_stage and all transitively dependent stages in the route DAG."""
+    stages = list(route.get("stages", []))
+    matched_roots = {st["id"] for st in stages if _stage_matches_block(st["id"], root_stage)}
+    if not matched_roots:
+        return []
+    affected = set(matched_roots)
+    changed = True
+    while changed:
+        changed = False
+        for st in stages:
+            sid = st["id"]
+            if sid in affected:
+                continue
+            if any(dep in affected for dep in st.get("needs", [])):
+                affected.add(sid)
+                changed = True
+    return [st["id"] for st in stages if st["id"] in affected]
+
+
+def _invalidate_task_workflow_checkpoints(root: Path, task_id: str, stage_ids: list[str]) -> None:
+    """Remove invalidated stage steps from task_workflows/*.json under the workflow lock."""
+    if not stage_ids:
+        return
+    state_dir = runtime_subdir(root, "state", create=False)
+    tw_dir = state_dir / "task_workflows"
+    if not tw_dir.is_dir():
+        return
+    by_wf: dict[str, set[str]] = {}
+    for sid in stage_ids:
+        if ":" in sid:
+            wf_name, step_name = sid.split(":", 1)
+            by_wf.setdefault(wf_name, set()).add(step_name)
+    for wf_name, steps_to_drop in by_wf.items():
+        wf_path = tw_dir / f"{task_id}__{wf_name}.json"
+        if not wf_path.is_file() or wf_path.is_symlink():
+            continue
+        with wf_locked(tw_dir):
+            if not wf_path.is_file():
+                continue
+            data = json.loads(wf_path.read_text(encoding="utf-8"))
+            completed = data.get("completed")
+            if isinstance(completed, dict):
+                changed = False
+                for step_name in steps_to_drop:
+                    if step_name in completed:
+                        completed.pop(step_name, None)
+                        changed = True
+                if changed:
+                    wf_save(wf_path, data)
+
+
+def raise_question(
+    root: Path,
+    task_id: str,
+    *,
+    stage: str,
+    decision_key: str,
+    problem: str,
+    evidence_refs: list[str],
+    unknown: str,
+    options: list[dict[str, Any]],
+    recommendation: str | None,
+    recommendation_reason: str | None,
+    severity: str = "blocking",
+    blocked_nodes: list[str] | None = None,
+    required_authority: str = "user",
+    scope: str = "task",
+    expiry: str | None = None,
+    allow_custom_or_decline: bool = True,
+    sub_decisions: list[Any] | None = None,
+    block_task: bool | None = None,
+    actor: str = "agent",
+    request_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Raise a structured human decision question (indraloom.question/v1) under task storage."""
+    if severity not in VALID_SEVERITIES:
+        raise ValueError(f"Invalid question severity {severity!r}; expected {VALID_SEVERITIES}")
+    if required_authority not in VALID_AUTHORITIES:
+        raise ValueError(f"Invalid required_authority {required_authority!r}; expected {VALID_AUTHORITIES}")
+    if not isinstance(decision_key, str) or not decision_key.strip():
+        raise ValueError("decision_key must be a nonblank string")
+    if not isinstance(problem, str) or not problem.strip():
+        raise ValueError("problem must be a nonblank string")
+    if not isinstance(unknown, str) or not unknown.strip():
+        raise ValueError("unknown must be a nonblank string")
+    if not isinstance(options, list) or not options:
+        raise ValueError("options must be a non-empty list")
+
+    sub_names: list[str] = []
+    sub_specs: dict[str, dict[str, Any]] = {}
+    if sub_decisions:
+        for item in sub_decisions:
+            if isinstance(item, dict):
+                k = str(item.get("key") or item.get("name") or "").strip()
+                if not k:
+                    raise ValueError("Sub-decision spec dict must include non-empty 'key' or 'name'")
+                sub_names.append(k)
+                sub_specs[k] = dict(item)
+            else:
+                k = str(item).strip()
+                if not k:
+                    raise ValueError("Sub-decision name cannot be blank")
+                sub_names.append(k)
+
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+
+    req_dig = canon_digest(
+        "indraloom.raise_question.in.v1",
+        {
+            "stage": stage,
+            "decision_key": decision_key.strip(),
+            "problem": problem.strip(),
+            "evidence_refs": list(evidence_refs),
+            "unknown": unknown.strip(),
+            "options": options,
+            "recommendation": recommendation,
+            "severity": severity,
+            "blocked_nodes": blocked_nodes,
+            "required_authority": required_authority,
+            "scope": scope,
+            "expiry": expiry,
+            "sub_decisions": sub_names,
+            "sub_specs": sub_specs,
+        },
+    )
+
+    with locked_dir(tdir):
+        events = _read_events_unlocked(tdir)
+        proj = _project_from_events(events)
+        cur_snap = proj["snapshot"]
+        questions = (
+            list(proj["questions"])
+            if proj["saw_question_event"]
+            else _read_list_unlocked(_questions_path(tdir))
+        )
+
+        if request_id is not None:
+            for ev in events:
+                if ev.get("request_id") == request_id:
+                    if ev.get("event_type") != "question_raised" or ev.get("input_digest") != req_dig:
+                        raise ValueError(
+                            f"request_id_conflict: request_id {request_id!r} already committed with different payload"
+                        )
+                    rebuilt = _rebuild_projections_unlocked(tdir)
+                    qid_existing = ev.get("payload", {}).get("question_id")
+                    for existing in rebuilt["questions"]:
+                        if existing.get("question_id") == qid_existing:
+                            return existing
+                    raise ValueError(f"Committed question missing for request_id {request_id!r}")
+
+        q_num = len(questions) + 1
+        q_id = f"Q{q_num:03d}"
+        eff_blocked = (
+            list(blocked_nodes)
+            if blocked_nodes is not None
+            else ([stage] if severity in ("blocking", "critical") else [])
+        )
+        red_problem = redact_task_payload(problem.strip())
+        red_unknown = redact_task_payload(unknown.strip())
+        red_rec_reason = (
+            redact_task_payload(recommendation_reason.strip())
+            if isinstance(recommendation_reason, str)
+            else None
+        )
+        red_options = redact_task_payload(options)
+        ctx_rev = f"{cur_snap['context_digest'][:16]}:r{cur_snap['revision']}"
+
+        q_obj: dict[str, Any] = {
+            "schema": QUESTION_SCHEMA,
+            "question_id": q_id,
+            "task_id": task_id,
+            "stage": stage,
+            "decision_key": decision_key.strip(),
+            "problem": red_problem,
+            "evidence_refs": list(evidence_refs),
+            "unknown": red_unknown,
+            "options": red_options,
+            "recommendation": recommendation,
+            "recommendation_reason": red_rec_reason,
+            "allow_custom_or_decline": bool(allow_custom_or_decline),
+            "severity": severity,
+            "blocked_nodes": eff_blocked,
+            "required_authority": required_authority,
+            "scope": scope,
+            "context_revision": ctx_rev,
+            "expiry": expiry,
+            "status": "open",
+            "created_at": _fmt_utc(_now_utc(now_utc)),
+        }
+        if sub_names:
+            q_obj["sub_decisions"] = list(sub_names)
+            q_obj["remaining_unknowns"] = list(sub_names)
+            q_obj["answered_parts"] = {}
+            if sub_specs:
+                q_obj["sub_decision_specs"] = sub_specs
+        if request_id is not None:
+            q_obj["request_id"] = request_id
+        q_obj["question_digest"] = compute_question_digest(q_obj)
+
+        extra_blocks = [{"stage": b, "reason": "decision_required", "ref": q_id} for b in eff_blocked]
+        ready_after, _ = _compute_ready_and_blocked(
+            cur_snap, [*questions, q_obj], extra_blocked=extra_blocks, now_utc=now_utc
+        )
+        if block_task is True:
+            next_status = "awaiting_user"
+        elif block_task is False:
+            next_status = cur_snap["status"]
+        elif severity == "critical" or (severity == "blocking" and len(ready_after) == 0):
+            next_status = "awaiting_user"
+        else:
+            next_status = cur_snap["status"]
+
+        _append_event_unlocked(
+            tdir,
+            task_id=task_id,
+            event_type="question_raised",
+            actor=actor,
+            authority="agent",
+            payload={
+                "question_id": q_id,
+                "stage": stage,
+                "decision_key": decision_key,
+                "severity": severity,
+                "blocked_nodes": eff_blocked,
+                "new_status": next_status,
+                "question": q_obj,
+            },
+            reason=f"Raised {severity} question {q_id} ({decision_key})",
+            request_id=request_id,
+            request_payload_digest=req_dig,
+            now_utc=now_utc,
+        )
+    return q_obj
+
+
+def list_questions(
+    root: Path,
+    task_id: str,
+    *,
+    include_closed: bool = False,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only list of questions for task_id reconstructed from committed events (marks expired cleanly)."""
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    now = _now_utc(now_utc)
+    events = _read_events_unlocked(tdir)
+    proj = _project_from_events(events)
+    raw_rows = proj["questions"] if proj["saw_question_event"] else _read_list_unlocked(_questions_path(tdir))
+    rows: list[dict[str, Any]] = []
+    for q in raw_rows:
+        item = dict(q)
+        if item.get("status") == "open" and item.get("expiry"):
+            if _parse_utc(item["expiry"]) <= now:
+                item["status"] = "expired"
+        if not include_closed and item.get("status") != "open":
+            continue
+        rows.append(item)
+    return rows
+
+
+def get_question(root: Path, task_id: str, question_id: str) -> dict[str, Any]:
+    for q in list_questions(root, task_id, include_closed=True):
+        if q["question_id"] == question_id:
+            return q
+    raise ValueError(f"Unknown question {question_id!r} for task {task_id!r}")
+
+
+def summarize_question_packet(
+    root: Path,
+    task_id: str,
+    *,
+    max_questions: int = 3,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Group 1-3 related open decisions concisely in user language with trade-offs and custom/decline option."""
+    if type(max_questions) is not int or not 1 <= max_questions <= 3:
+        raise ValueError("max_questions must be an integer between 1 and 3")
+    snap = load_task(root, task_id)
+    open_qs = list_questions(root, task_id, include_closed=False, now_utc=now_utc)
+    route = snap.get("route") or {}
+    sev_rank = {"critical": 3, "blocking": 2, "info": 1}
+
+    def sort_key(q: dict[str, Any]) -> tuple[int, int, str]:
+        unblock_reach = sum(len(_downstream_stages(route, b)) for b in q.get("blocked_nodes", []))
+        return (-sev_rank.get(q["severity"], 0), -unblock_reach, q["question_id"])
+
+    ranked = sorted(open_qs, key=sort_key)
+    selected = ranked[:max_questions]
+    items: list[dict[str, Any]] = []
+    for q in selected:
+        items.append(
+            {
+                "question_id": q["question_id"],
+                "stage": q["stage"],
+                "decision_key": q["decision_key"],
+                "severity": q["severity"],
+                "required_authority": q["required_authority"],
+                "summary": q["problem"],
+                "unknown": q["unknown"],
+                "remaining_unknowns": q.get("remaining_unknowns", []),
+                "options": q["options"],
+                "recommendation": q["recommendation"],
+                "recommendation_reason": q["recommendation_reason"],
+                "allow_custom_or_decline": q["allow_custom_or_decline"],
+                "custom_or_decline_prompt": (
+                    "Choose one of the options, provide a custom rule/answer, or decline."
+                    if q["allow_custom_or_decline"]
+                    else "Select one of the valid options."
+                ),
+            }
+        )
+    return {
+        "schema": QUESTION_PACKET_SCHEMA,
+        "task_id": task_id,
+        "status": snap["status"],
+        "total_open": len(open_qs),
+        "included_count": len(items),
+        "remaining_open": max(0, len(open_qs) - len(items)),
+        "can_end_turn": True,
+        "questions": items,
+    }
+
+
+def list_decisions(root: Path, task_id: str) -> list[dict[str, Any]]:
+    """Read-only list of recorded decisions for task_id reconstructed from committed events."""
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    events = _read_events_unlocked(tdir)
+    proj = _project_from_events(events)
+    if proj["saw_decision_event"]:
+        return proj["decisions"]
+    return _read_list_unlocked(_decisions_path(tdir))
+
+
+def record_rule_provenance(
+    root: Path,
+    task_id: str,
+    rules: list[dict[str, Any]],
+    *,
+    actor: str = "agent",
+    demo_mode: bool = False,
+    request_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Record rule->source->authority->status provenance table via the task event log."""
+    if not isinstance(rules, list):
+        raise ValueError("rules must be a list of provenance entries")
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+
+    now = _now_utc(now_utc)
+    cleaned_rules = redact_task_payload(rules)
+    table = build_rule_provenance_table(
+        task_id=task_id,
+        recorded_at=_fmt_utc(now),
+        rules=cleaned_rules,
+    )
+    req_dig = canon_digest(
+        "indraloom.rule_provenance.in.v1",
+        {"rules": table["rules"], "demo_mode": bool(demo_mode)},
+    )
+    with locked_dir(tdir):
+        events = _read_events_unlocked(tdir)
+        if request_id is not None:
+            for ev in events:
+                if ev.get("request_id") == request_id:
+                    if (
+                        ev.get("event_type") != "rule_provenance_recorded"
+                        or ev.get("input_digest") != req_dig
+                    ):
+                        raise ValueError(
+                            f"request_id_conflict: request_id {request_id!r} already committed with different payload"
+                        )
+                    rebuilt = _rebuild_projections_unlocked(tdir)
+                    assert rebuilt["rule_provenance"] is not None
+                    return rebuilt["rule_provenance"]
+        _append_event_unlocked(
+            tdir,
+            task_id=task_id,
+            event_type="rule_provenance_recorded",
+            actor=actor,
+            authority="agent",
+            payload={
+                "table": table,
+                "table_digest": table["table_digest"],
+                "demo_mode": bool(demo_mode),
+            },
+            reason=f"Recorded rule provenance table ({len(table['rules'])} rules)",
+            request_id=request_id,
+            request_payload_digest=req_dig,
+            now_utc=now,
+        )
+    return table
+
+
+def get_rule_provenance(root: Path, task_id: str) -> dict[str, Any] | None:
+    """Read-only lookup of the latest rule provenance table for task_id."""
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    events = _read_events_unlocked(tdir)
+    proj = _project_from_events(events)
+    return proj["rule_provenance"]
+
+
+def check_rule_provenance_gate(
+    root: Path,
+    task_id: str,
+    *,
+    allow_demo: bool = False,
+) -> tuple[bool, list[str]]:
+    """Enforce that high-impact business rules are resolved/confirmed before lifecycle:scope passes."""
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    events = _read_events_unlocked(tdir)
+    proj = _project_from_events(events)
+    table = proj["rule_provenance"]
+    if table is None:
+        return True, []
+
+    demo_allowed = bool(allow_demo or proj["rule_provenance_demo_mode"])
+    questions_by_id = {q["question_id"]: q for q in proj["questions"]}
+    decisions_by_id = {d["decision_id"]: d for d in proj["decisions"]}
+    valid_decs_by_q: dict[str, list[dict[str, Any]]] = {}
+    for d in proj["decisions"]:
+        if d.get("validity") == "valid" and d.get("trust_level") != "proposal":
+            valid_decs_by_q.setdefault(str(d.get("question_ref")), []).append(d)
+
+    reasons: list[str] = []
+    for entry in table.get("rules", []):
+        if not entry.get("high_impact"):
+            continue
+        rname = str(entry.get("rule", ""))
+        status = str(entry.get("status", ""))
+        auth = str(entry.get("authority", "")).strip().lower()
+        q_ref = entry.get("question_ref")
+        d_ref = entry.get("decision_ref")
+
+        if status == "demo_assumption":
+            if not demo_allowed:
+                reasons.append(f"unapproved_demo_assumption:{rname}")
+            continue
+
+        if status in ("confirmed", "derived"):
+            if auth in ("agent", "coding-agent", "llm", "proposal", ""):
+                has_valid_dec = bool(
+                    d_ref
+                    and d_ref in decisions_by_id
+                    and decisions_by_id[d_ref].get("validity") == "valid"
+                    and decisions_by_id[d_ref].get("trust_level") != "proposal"
+                )
+                if not has_valid_dec:
+                    reasons.append(f"unverified_rule_authority:{rname}:{auth or 'missing'}")
+            continue
+
+        # status in ("unknown", "conflict", "proposal", "assumption")
+        resolved_by_dec = bool(
+            d_ref
+            and d_ref in decisions_by_id
+            and decisions_by_id[d_ref].get("validity") == "valid"
+            and decisions_by_id[d_ref].get("trust_level") != "proposal"
+        )
+        q_obj = questions_by_id.get(q_ref) if q_ref else None
+        resolved_by_q = bool(
+            q_obj is not None and q_obj.get("status") == "answered" and valid_decs_by_q.get(str(q_ref))
+        )
+        if resolved_by_dec or resolved_by_q:
+            continue
+        if (
+            q_obj is not None
+            and q_obj.get("status") == "open"
+            and q_obj.get("severity") in ("blocking", "critical")
+        ):
+            reasons.append(f"blocked_by_open_question:{q_ref}:{rname}")
+        else:
+            reasons.append(f"unresolved_high_impact_rule:{rname}:{status}")
+
+    return not reasons, reasons
+
+
+def get_task_readiness(root: Path, task_id: str, *, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Compute ready stages, blocked stages, open questions, and completion eligibility."""
+    snap = load_task(root, task_id)
+    questions = list_questions(root, task_id, include_closed=True, now_utc=now_utc)
+    ready, blocked = _compute_ready_and_blocked(snap, questions, now_utc=now_utc)
+    open_qs = [q for q in questions if q.get("status") == "open"]
+    open_blocking = [q for q in open_qs if q.get("severity") in ("blocking", "critical")]
+    return {
+        "schema": "indraloom.task.status/v1",
+        "task_id": task_id,
+        "status": snap["status"],
+        "workflow": "+".join(snap["route"]["workflows"]),
+        "ready": ready,
+        "blocked": blocked,
+        "open_questions": [q["question_id"] for q in open_qs],
+        "completion_allowed": False if (open_blocking or snap["status"] != "ready_to_finish") else True,
+        "next": (
+            {"kind": "ask_user", "question_id": open_blocking[0]["question_id"], "can_end_turn": True}
+            if open_blocking
+            else ({"kind": "work", "stage": ready[0]} if ready else {"kind": "finish"})
+        ),
+    }
+
+
+def _validate_sub_decision_values(
+    q: dict[str, Any],
+    red_answer: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    """Strictly validate typed/domain-valid sub-decision answers and reject strings/unknowns/blanks."""
+    sub_parts = [str(p) for p in q.get("sub_decisions", [])]
+    if not isinstance(red_answer, dict):
+        raise ValueError(
+            f"Question {q['question_id']!r} has sub_decisions {sub_parts}; expected dict mapping parts, got {type(red_answer).__name__}"
+        )
+    if not red_answer:
+        raise ValueError(f"Question {q['question_id']!r} requires non-empty sub_decision answer dict")
+    unknown_keys = set(red_answer.keys()) - set(sub_parts)
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown sub_decision key(s) {sorted(unknown_keys)} for question {q['question_id']!r}; allowed {sub_parts}"
+        )
+    specs = q.get("sub_decision_specs") if isinstance(q.get("sub_decision_specs"), dict) else {}
+    cleaned: dict[str, Any] = {}
+    for k, val in red_answer.items():
+        if val is None:
+            raise ValueError(f"Sub-decision {k!r} cannot be null")
+        if isinstance(val, str):
+            if not val.strip():
+                raise ValueError(f"Sub-decision {k!r} cannot be empty or whitespace-only")
+            val_clean: Any = val.strip()
+        elif isinstance(val, (list, dict)) and not val:
+            raise ValueError(f"Sub-decision {k!r} cannot be empty")
+        else:
+            val_clean = val
+
+        spec = specs.get(k)
+        if isinstance(spec, dict):
+            expected_type = spec.get("type")
+            if expected_type == "string" and not isinstance(val_clean, str):
+                raise ValueError(f"Sub-decision {k!r} must be string")
+            elif expected_type == "integer" and type(val_clean) is not int:
+                raise ValueError(f"Sub-decision {k!r} must be integer")
+            elif expected_type == "number" and (
+                type(val_clean) not in (int, float) or isinstance(val_clean, bool)
+            ):
+                raise ValueError(f"Sub-decision {k!r} must be number")
+            elif expected_type == "boolean" and not isinstance(val_clean, bool):
+                raise ValueError(f"Sub-decision {k!r} must be boolean")
+            allowed = spec.get("enum") if spec.get("enum") is not None else spec.get("allowed")
+            if isinstance(allowed, list) and val_clean not in allowed:
+                raise ValueError(f"Sub-decision {k!r} value {val_clean!r} not in allowed domain {allowed}")
+        cleaned[k] = val_clean
+
+    prev_parts = dict(q.get("answered_parts") or {})
+    merged_parts = {**prev_parts, **cleaned}
+    remaining = [part for part in sub_parts if part not in merged_parts]
+    return merged_parts, remaining
+
+
+def record_decision(
+    root: Path,
+    task_id: str,
+    *,
+    question_id: str,
+    answer: Any,
+    source: str,
+    actor: str,
+    role: str = "user",
+    trust_level: str = "interactive_user",
+    supersedes: str | None = None,
+    affected_requirements: list[str] | None = None,
+    affected_tests: list[str] | None = None,
+    affected_assumptions: list[str] | None = None,
+    require_trusted_authority: bool = True,
+    channel_verified: bool | None = None,
+    key_env: str | None = None,
+    signature: dict[str, Any] | None = None,
+    unresolved_parts: list[str] | None = None,
+    declined: bool = False,
+    decline_action: str | None = None,
+    now_utc: datetime | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Record a decision (indraloom.decision/v1) with channel trust, sub-decision validation, and event-first persistence."""
+    if trust_level not in VALID_TRUST_LEVELS:
+        raise ValueError(f"Invalid trust_level {trust_level!r}; expected {VALID_TRUST_LEVELS}")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("source must be a nonblank string")
+    if not isinstance(actor, str) or not actor.strip():
+        raise ValueError("actor must be a nonblank string")
+
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+
+    now = _now_utc(now_utc)
+    invalidated_stages_to_sync: list[str] = []
+    red_answer = redact_task_payload(answer)
+    req_dig = canon_digest(
+        "indraloom.record_decision.in.v1",
+        {
+            "question_id": question_id,
+            "answer": red_answer,
+            "source": source.strip(),
+            "actor": actor.strip(),
+            "role": role,
+            "trust_level": trust_level,
+            "supersedes": supersedes,
+            "affected_requirements": list(affected_requirements or []),
+            "affected_tests": list(affected_tests or []),
+            "affected_assumptions": list(affected_assumptions or []),
+            "unresolved_parts": list(unresolved_parts or []),
+            "declined": bool(declined),
+            "decline_action": decline_action,
+        },
+    )
+
+    with locked_dir(tdir):
+        events = _read_events_unlocked(tdir)
+        proj = _project_from_events(events)
+        cur_snap = proj["snapshot"]
+        questions = (
+            list(proj["questions"])
+            if proj["saw_question_event"]
+            else _read_list_unlocked(_questions_path(tdir))
+        )
+        decisions = (
+            list(proj["decisions"])
+            if proj["saw_decision_event"]
+            else _read_list_unlocked(_decisions_path(tdir))
+        )
+
+        if request_id is not None:
+            for ev in events:
+                if ev.get("request_id") == request_id:
+                    if ev.get("event_type") != "decision_recorded" or ev.get("input_digest") != req_dig:
+                        raise ValueError(
+                            f"request_id_conflict: request_id {request_id!r} already committed with different payload"
+                        )
+                    rebuilt = _rebuild_projections_unlocked(tdir)
+                    dec_id_existing = ev.get("payload", {}).get("decision_id")
+                    for existing in rebuilt["decisions"]:
+                        if existing.get("decision_id") == dec_id_existing:
+                            return existing
+                    raise ValueError(f"Committed decision missing for request_id {request_id!r}")
+
+        q_idx = next((i for i, q in enumerate(questions) if q["question_id"] == question_id), None)
+        if q_idx is None:
+            raise ValueError(f"Unknown question {question_id!r} for task {task_id!r}")
+        q = dict(questions[q_idx])
+        q_digest = q.get("question_digest") or compute_question_digest(q)
+
+        is_declined = bool(declined or (isinstance(red_answer, dict) and red_answer.get("declined") is True))
+        merged_sub_parts: dict[str, Any] = dict(q.get("answered_parts") or {})
+        computed_remaining: list[str] = []
+        if q.get("sub_decisions") and not is_declined:
+            merged_sub_parts, computed_remaining = _validate_sub_decision_values(q, red_answer)
+
+        src_low = source.strip().lower()
+        is_expired = bool(q.get("expiry") and _parse_utc(q["expiry"]) <= now)
+        is_spoof = src_low in _SPOOFED_SOURCES
+        is_agent_copy = src_low in _PROPOSAL_ONLY_SOURCES
+        is_cli_unverified = src_low in _CLI_UNVERIFIED_SOURCES
+        role_ok = _AUTH_RANK.get(role, 0) >= _AUTH_RANK.get(q["required_authority"], 1)
+
+        sig_required = trust_level == "signed_external" or signature is not None
+        sig_verified = False
+        sig_ok = True
+        if sig_required:
+            eff_key_env = (
+                key_env
+                or (signature.get("key_env") if isinstance(signature, dict) else None)
+                or "INDRALOOM_DECISION_SIGNING_KEY"
+            )
+            sig_payload = {
+                "task_id": task_id,
+                "question_ref": question_id,
+                "question_digest": q_digest,
+                "normalized_answer": red_answer,
+                "actor": actor,
+                "role": role,
+                "scope": q["scope"],
+            }
+            try:
+                verify_record_signature(sig_payload, signature, key_env=eff_key_env)
+                sig_verified = True
+            except (ValueError, TypeError):
+                sig_ok = False
+
+        # Channel trust verification: fail closed for raw host_ui/elevated roles/unverified CLI without signature or channel_verified=True
+        is_elevated_auth = role in ("domain_owner", "maintainer", "release_owner", "security_owner") or q.get(
+            "required_authority"
+        ) in ("domain_owner", "maintainer", "release_owner", "security_owner")
+        channel_untrusted = False
+        if not sig_verified:
+            if channel_verified is False:
+                channel_untrusted = True
+            elif trust_level == "trusted_ci" and channel_verified is not True:
+                channel_untrusted = True
+            elif src_low == "host_ui" and channel_verified is not True:
+                channel_untrusted = True
+            elif is_elevated_auth and not is_declined and channel_verified is not True:
+                channel_untrusted = True
+
+        # Determine effective trust_level and validity
+        remaining_unknowns: list[str] = []
+        if is_expired:
+            eff_trust = "proposal"
+            validity = "expired"
+        elif is_spoof or not sig_ok or not role_ok:
+            eff_trust = "proposal"
+            validity = "untrusted"
+        elif is_agent_copy or trust_level == "proposal":
+            eff_trust = "proposal"
+            validity = "needs_confirmation"
+        elif require_trusted_authority and (
+            is_cli_unverified
+            or channel_untrusted
+            or (trust_level == "interactive_user" and src_low not in _TRUSTED_INTERACTIVE_SOURCES)
+        ):
+            eff_trust = "proposal"
+            validity = "untrusted" if src_low == "cli_actor" else "needs_confirmation"
+        else:
+            eff_trust = trust_level
+            if is_declined:
+                validity = "declined"
+            else:
+                if unresolved_parts:
+                    remaining_unknowns = [str(p) for p in unresolved_parts if str(p).strip()]
+                elif q.get("sub_decisions"):
+                    remaining_unknowns = computed_remaining
+                validity = "partial" if remaining_unknowns else "valid"
+
+        # Handle supersession when a valid decision revises an earlier decision
+        eff_supersedes = supersedes
+        superseded_ids: list[str] = []
+        superseded_valid_ids: list[str] = []
+        if validity == "valid":
+            prior_active = [
+                d
+                for d in decisions
+                if d.get("question_ref") == question_id and d.get("validity") in ("valid", "partial")
+            ]
+            if eff_supersedes is None and prior_active:
+                eff_supersedes = prior_active[-1]["decision_id"]
+            if eff_supersedes is not None:
+                for d in decisions:
+                    if d["decision_id"] == eff_supersedes or (
+                        d.get("question_ref") == question_id and d.get("validity") in ("valid", "partial")
+                    ):
+                        if d.get("validity") == "valid":
+                            superseded_valid_ids.append(d["decision_id"])
+                        superseded_ids.append(d["decision_id"])
+
+        dec_num = len(decisions) + 1
+        dec_id = f"D{dec_num:03d}"
+        dec_obj: dict[str, Any] = {
+            "schema": DECISION_SCHEMA,
+            "decision_id": dec_id,
+            "task_id": task_id,
+            "question_ref": question_id,
+            "question_digest": q_digest,
+            "normalized_answer": red_answer,
+            "source": redact_task_payload(source.strip()),
+            "trust_level": eff_trust,
+            "actor": redact_task_payload(actor.strip()),
+            "role": role,
+            "scope": q["scope"],
+            "decided_at": _fmt_utc(now),
+            "validity": validity,
+            "supersedes": eff_supersedes,
+            "affected_requirements": list(affected_requirements or []),
+            "affected_tests": list(affected_tests or []),
+            "affected_assumptions": list(affected_assumptions or []),
+        }
+        if remaining_unknowns:
+            dec_obj["remaining_unknowns"] = remaining_unknowns
+        if request_id is not None:
+            dec_obj["request_id"] = request_id
+        dec_obj["decision_digest"] = _compute_decision_digest(dec_obj)
+
+        # Compute next question state & selective dependent checkpoint invalidation
+        unblock_q = False
+        inv_stages: list[str] = []
+        inv_receipts: list[dict[str, Any]] = []
+        next_status: str | None = None
+
+        route = cur_snap.get("route") or {}
+        downstream_for_q = _downstream_stages(route, q["stage"])
+        if not downstream_for_q:
+            downstream_for_q = [
+                st["id"] for st in route.get("stages", []) if st["step"] in ("verify", "review", "release")
+            ]
+
+        if validity == "expired":
+            q["status"] = "expired"
+            inv_stages = list(downstream_for_q)
+            invalidated_stages_to_sync = list(inv_stages)
+            if cur_snap.get("completion_receipt_id") or inv_stages:
+                inv_receipts.append(
+                    {
+                        "receipt_ref": f"decision-expired:{question_id}",
+                        "validity": "stale",
+                        "reason": f"Question {question_id} expired",
+                    }
+                )
+        elif validity == "partial":
+            q["status"] = "open"
+            q["remaining_unknowns"] = remaining_unknowns
+            if q.get("sub_decisions"):
+                q["answered_parts"] = merged_sub_parts
+            elif isinstance(red_answer, dict):
+                prev_parts = dict(q.get("answered_parts", {}))
+                prev_parts.update({k: v for k, v in red_answer.items() if v not in (None, "")})
+                q["answered_parts"] = prev_parts
+        elif validity == "declined":
+            q["status"] = "declined"
+            inv_stages = list(downstream_for_q)
+            invalidated_stages_to_sync = list(inv_stages)
+            if cur_snap.get("completion_receipt_id") or inv_stages:
+                inv_receipts.append(
+                    {
+                        "receipt_ref": f"decision-declined:{question_id}",
+                        "validity": "stale",
+                        "reason": f"Question {question_id} declined ({decline_action or 'blocked'})",
+                    }
+                )
+            if decline_action == "cancel":
+                next_status = "cancelled"
+            elif decline_action == "reduce_scope":
+                unblock_q = True
+                next_status = "active"
+            else:
+                next_status = "blocked"
+        elif validity == "valid":
+            q["status"] = "answered"
+            q["remaining_unknowns"] = []
+            if q.get("sub_decisions"):
+                q["answered_parts"] = merged_sub_parts
+            unblock_q = True
+            scope_changed = bool(affected_requirements or affected_tests or affected_assumptions)
+            if (
+                superseded_valid_ids
+                or supersedes is not None
+                or (
+                    scope_changed
+                    and any(
+                        cur_snap.get("stage_states", {}).get(sid, {}).get("status") == "completed"
+                        for sid in downstream_for_q
+                    )
+                )
+            ):
+                inv_stages = list(downstream_for_q)
+                invalidated_stages_to_sync = list(inv_stages)
+                inv_receipts.append(
+                    {
+                        "receipt_ref": f"decision-revision:{eff_supersedes or question_id}",
+                        "validity": "stale",
+                        "reason": f"Decision {dec_id} superseded {eff_supersedes or question_id}",
+                    }
+                )
+
+        if next_status is None and unblock_q:
+            other_open_blocking = [
+                other
+                for other in questions
+                if other["question_id"] != question_id
+                and other.get("status") == "open"
+                and other.get("severity") in ("blocking", "critical")
+                and not (other.get("expiry") and _parse_utc(other["expiry"]) <= now)
+            ]
+            if not other_open_blocking and cur_snap["status"] in ("awaiting_user", "blocked"):
+                next_status = "active"
+
+        # Event-first: commit to events.jsonl FIRST; _append_event_unlocked rebuilds snapshot/questions/decisions atomically
+        _append_event_unlocked(
+            tdir,
+            task_id=task_id,
+            event_type="decision_recorded",
+            actor=actor,
+            authority=role if validity in ("valid", "partial", "declined") else "proposal",
+            payload={
+                "decision_id": dec_id,
+                "question_id": question_id,
+                "validity": validity,
+                "trust_level": eff_trust,
+                "unblock_question": unblock_q,
+                "invalidated_stages": inv_stages,
+                "invalidated_receipts": inv_receipts,
+                "affected_requirements": dec_obj["affected_requirements"],
+                "affected_tests": dec_obj["affected_tests"],
+                "affected_assumptions": dec_obj["affected_assumptions"],
+                "new_status": next_status,
+                "decision": dec_obj,
+                "superseded_decision_ids": superseded_ids,
+                "question_state": {
+                    "status": q["status"],
+                    "remaining_unknowns": q.get("remaining_unknowns", []),
+                    "answered_parts": q.get("answered_parts", {}),
+                },
+            },
+            reason=f"Recorded decision {dec_id} ({validity}/{eff_trust}) for {question_id}",
+            request_id=request_id,
+            request_payload_digest=req_dig,
+            now_utc=now,
+        )
+
+    if invalidated_stages_to_sync:
+        _invalidate_task_workflow_checkpoints(root_res, task_id, invalidated_stages_to_sync)
+
+    return dec_obj

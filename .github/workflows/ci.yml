@@ -3,7 +3,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  runtime:
+  portable-smoke:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -20,15 +20,64 @@ jobs:
         with:
           node-version: 22.23.2
       - run: python -m pip install '.[property,visual,browser]' ruff==0.17.7
-      - run: playwright install chromium
+      - run: playwright install --with-deps chromium
       - run: ruff check --config pyproject.toml src tests examples scripts
       - run: ruff format --config pyproject.toml --check src tests examples scripts
+      - name: Report formal tool availability (portable mode allows missing formal binaries)
+        run: indraloom --json doctor
       - run: python -m unittest discover -s tests/compat -p 'test_*.py' -v
-      - run: indraloom verify -j 2
+      - name: Run full unit suite without skipping tests
+        run: python -m unittest discover -s tests -v
+      - name: Portable profile verify (explicitly reports unverified formal tools)
+        run: indraloom --json verify -j 2 --profile portable
       - run: indraloom bench examples/bench/manifest.json
+
+  release-formal-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Provision pinned Lean 4.16.0 via elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.16.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version | grep -F "4.16.0"
+      - name: Provision SHA-256 verified tla2tools.jar (v1.7.4)
+        run: |
+          mkdir -p "$HOME/.local/share/indraloom/tools"
+          curl -sSfL -o "$HOME/.local/share/indraloom/tools/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $HOME/.local/share/indraloom/tools/tla2tools.jar" | sha256sum -c -
+      - name: Provision Z3 SMT solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 --version
+      - run: python -m pip install '.[property,visual,browser]'
+      - run: playwright install --with-deps chromium
+      - run: indraloom --json doctor --deep
+      - name: Run full release gate (no signing secrets exposed to untrusted PRs)
+        env:
+          INDRALOOM_RELEASE_HMAC_KEY: ""
+        run: python scripts/release_verify.py
 
   packaging:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,3 +99,22 @@ jobs:
           cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --version
           cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --json inspect
           cd /tmp && /tmp/indraloom-sdist-smoke/bin/indraloom --json doctor
+
+  release-gate-summary:
+    needs: [portable-smoke, release-formal-gate, packaging]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Fail closed on any failed, cancelled, or skipped job
+        run: |
+          if [ "${{ needs.portable-smoke.result }}" != "success" ] || \
+             [ "${{ needs.release-formal-gate.result }}" != "success" ] || \
+             [ "${{ needs.packaging.result }}" != "success" ]; then
+            echo "Mandatory CI gate job did not succeed:"
+            echo "  portable-smoke=${{ needs.portable-smoke.result }}"
+            echo "  release-formal-gate=${{ needs.release-formal-gate.result }}"
+            echo "  packaging=${{ needs.packaging.result }}"
+            exit 1
+          fi

@@ -174,7 +174,7 @@ wheels = [
 
 [[package]]
 name = "indraloom"
-version = "2.2.0"
+version = "2.3.1"
 source = { editable = "." }
 
 [package.optional-dependencies]

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import sqlite3
+import sys
 
 
 class PollTimeoutError(TimeoutError):
@@ -129,7 +130,13 @@ def submit_initial(
         if not store.save_receipt(job_id, worker_id, lease, receipt):
             raise RuntimeError(f"Failed to persist receipt for {job_id}")
     finally:
-        store.release_execution(job_id, worker_id, lease)
+        if sys.exc_info()[1] is not None:
+            try:
+                store.release_execution(job_id, worker_id, lease)
+            except Exception:
+                pass
+        elif not store.release_execution(job_id, worker_id, lease):
+            raise RuntimeError(f"Failed to release execution for {job_id}")
     return lease
 
 
@@ -160,4 +167,10 @@ def reconcile(store: RecoveryStore, remote: FakeRemote, job_id: str, worker_id: 
         return "timeout_released"
     finally:
         if not released:
-            store.release_execution(job_id, worker_id, lease)
+            if sys.exc_info()[1] is not None:
+                try:
+                    store.release_execution(job_id, worker_id, lease)
+                except Exception:
+                    pass
+            elif not store.release_execution(job_id, worker_id, lease):
+                return "blocked"

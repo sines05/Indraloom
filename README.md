@@ -2,7 +2,7 @@
 
 **Let intelligence create. Let evidence decide.**
 
-Indraloom is a local-first engineering runtime for coding agents and humans covering the full SDLC, UI/design verification, 8-layer testing and formal verification (V1–V8), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.0.0.
+Indraloom is a local-first engineering runtime for coding agents and humans covering persistent SDLC task lifecycles (`task route|start|next|questions|ask|answer|rules|finish|audit`), external host supervision (`supervise`), external zero-repo-trace personal installation (`--scope external`), state migration (`migrate`), UI/design verification, 8-layer testing and formal verification (V1–V8, M0–M5), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.3.1.
 
 Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Intelligence stays dynamic and free while evidence at the boundary remains objective, replayable, and tamper-evident.
 
@@ -28,24 +28,26 @@ To install locally use `uv tool install .` or `python -m pip install .` (add `[p
 |---|---|
 | Detect stack, suggest guides, and load progressive guidance | `inspect`, `suggest`, `show --level native\|assisted\|guided` · [Capability packs](docs/packs.md) |
 | Run dynamic lab checks on-the-fly without a policy file | [On-the-fly lab](docs/lab.md) (`lab ui`, `lab mutate`, `lab fuzz`, `lab diff`) |
+| Evaluate M2 invariant coverage, M3 build provenance & M4 DRT | `coverage show\|diff`, `provenance build\|verify`, `drt replay\|crystallize\|replay-corpus` · [Assurance contracts](docs/assurance-spec-v2.md) |
 | Crystallize counterexamples into permanent executable regressions | [Regression corpus](docs/regressions.md) (`crystallize`, `kind = "regression"`) |
-| Track composable SDLC, design, or assurance workflows (`assurance`, `bugfix`, `refactor`, `feature`, `design-sprint`, `lifecycle`, `design`) | [Workflows](docs/workflow.md) · [SDLC handoff & scaffold](docs/sdlc.md) |
+| Install cleanly on company repos with zero Git/origin traces (`external` default, `local-files`, `shared`) | [Company repo external guide](docs/company-repo-guide.md) (`integrate --scope external`, `integration status\|audit\|uninstall\|purge`) |
+| Drive persistent SDLC task lifecycles, human decision gates & host supervision | [Workflows](docs/workflow.md) · [SDLC handoff & scaffold](docs/sdlc.md) (`task route\|start\|next\|questions\|ask\|answer\|rules\|finish\|audit`, `supervise`) |
 | Lint, test, run plugins, or isolate commands in a sandbox | [Process & JUnit](docs/process.md) · [Runtime policy](docs/runtime.md) |
 | Differential, golden, metamorphic, two-process alignment, Hypothesis & mutation | [Behavior](docs/behavior.md) · [Hypothesis](docs/hypothesis.md) · [Mutation](docs/mutation.md) · [Exploration](docs/exploration.md) |
 | Audit UI layout, overlap, AA contrast, design tokens, journeys & visual baselines | [Design & visual](docs/design.md) · [Browser journeys](docs/browser.md) · [Design system example](examples/design_system/README.md) |
 | Calibrate oracles, Z3 spec quality, TLC, Lean 4 receipts, or VStack anchors | [Calibration](docs/calibration.md) · [Formal methods](docs/formal.md) · [Formal tools eval](docs/formal-tools-eval.md) · [Upstream anchors](docs/upstream.md) |
 | Orchestrate parallel workers in snapshots or git worktrees | [Multi-agent delegation](docs/orchestrate.md) |
-| Wire anti-laziness hooks, 12 MCP tools, trust boundaries & CI attestations | [Agent integrations & hooks](docs/integrations.md) · [Governance & attestation](docs/governance.md) |
-| Migrate opt-in `version = 2` manifests & rollback cleanly | [v1 → v2 migration guide](docs/migration-v2.md) |
+| Wire anti-laziness hooks, 17 read-only MCP tools, trust boundaries & CI attestations | [Agent integrations & hooks](docs/integrations.md) · [Governance & attestation](docs/governance.md) |
+| Migrate opt-in `version = 2` / `v2.3.1` state & rollback cleanly | [Migration & rollback guide](docs/migration-v2.md) (`indraloom migrate`) |
 | Compare variants, strict B02 calibration & E02 paired ablation offline | [Paired benchmarks](docs/benchmark.md) · [Historical bug eval](docs/eval.md) |
 | Architecture and upstream attribution | [Architecture](docs/architecture.md) |
 
 ## Enforcement & anti-laziness gates
 
 - `plan` computes obligations and dependency impact (Python and JS/TS) without running checks.
-- `run --base REV` runs impact-scoped checks; `verify` runs the full configured policy (`0` = pass, `1` = fail, `2` = inconclusive).
-- `hook stop` / `pre-commit` / `pre-push` and `integrate <host>` prevent agents from claiming completion or committing without fresh evidence.
-- `--policy-pin`, `attest`, and `audit` protect policies and bind passing reports to immutable digests and optional HMAC signatures.
+- `run --base REV` runs impact-scoped checks; `verify` runs the full configured policy (`0` = pass, `1` = fail, `2` = inconclusive). Profiles: `--profile portable` (smoke without formal toolchains, explicitly marks unchecked external tools), `--profile project`, `--profile release` (requires pinned Lean/Lake `4.16.0`, TLC, Z3, Node `22.23.2`, Playwright Chromium, and verified provenance).
+- `hook stop` / `pre-commit` / `pre-push`, `supervise --task-id <id> --require-completion`, and `integrate <host>` prevent agents from claiming completion or committing without fresh evidence.
+- `--policy-pin`, `attest`, `provenance`, `obligations`, `migrate`, and `audit` protect policies and bind passing reports to immutable digests and optional HMAC signatures (external CI secrets required for release provenance; MCP remains strictly read-only). Note: external self-hosted or local runs without trusted remote CI secrets provide structural tamper-evidence rather than independent third-party release certification.
 
 **Use trusted projects only.** Check commands, drivers, browser pages, formal inputs, and benchmark variants execute with your privileges unless isolated externally (or via `sandbox = "bwrap"`/`"env"`).
 

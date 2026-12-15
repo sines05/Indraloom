@@ -24,17 +24,44 @@ APPROVED_SUBDIRS = frozenset(
 
 
 def _ensure_no_symlink(base: Path, target: Path) -> None:
-    cur = base.resolve(strict=True)
-    rel = target.relative_to(base.resolve())
+    base_res = base.resolve(strict=True)
+    cur = base_res
+    if target.is_relative_to(base):
+        rel = target.relative_to(base)
+    else:
+        rel = target.relative_to(base_res)
     for part in rel.parts:
         cur = cur / part
-        if cur.is_symlink():
+        if cur.exists() and cur.is_symlink():
             raise ValueError(f"Symlink prohibited in assurance store: {cur}")
 
 
 @contextmanager
-def _dir_lock(directory: Path):
-    lock_path = directory / ".store.lock"
+def _dir_lock(directory: Path, *, root: Path | None = None):
+    from ..storage import _canon_digest, external_roots, is_external_runtime, resolve_write_target
+
+    if root is not None and is_external_runtime(root):
+        lock_path = resolve_write_target(
+            root,
+            category="state",
+            rel_path=f"locks/store-{_canon_digest('indraloom.store_lock', str(directory.resolve()))[:16]}.lock",
+            write_class="internal",
+        )
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    elif os.environ.get("INDRALOOM_STORAGE_MODE", "").strip().lower() in ("external", "local-files"):
+        ext_state = external_roots()["state"]
+        dir_res = directory.resolve()
+        if ext_state.exists() and dir_res.is_relative_to(ext_state.resolve()):
+            lock_path = directory / ".store.lock"
+        else:
+            lock_path = (
+                ext_state / "locks" / f"store-{_canon_digest('indraloom.store_lock', str(dir_res))[:16]}.lock"
+            )
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        lock_path = directory / ".store.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing symlink lock file: {lock_path}")
     with lock_path.open("a+b") as lock_file:
         try:
             import fcntl
@@ -54,15 +81,24 @@ def _dir_lock(directory: Path):
 
 
 def safe_load_record(root: Path, path: Path, *, require_digest: bool = True) -> dict:
-    """Safely read and validate a single JSON assurance record inside root."""
+    """Safely read and validate a single JSON assurance record inside root or validated external store."""
+    from ..storage import is_external_runtime, worktree_storage_root
+
     root_res = root.resolve(strict=True)
     target = path if path.is_absolute() else (root_res / path)
     if target.is_symlink():
         raise ValueError(f"Refusing symlink record: {path}")
     resolved = target.resolve(strict=True)
-    if not resolved.is_relative_to(root_res):
+    if resolved.is_relative_to(root_res):
+        base = root_res
+    elif is_external_runtime(root_res):
+        wt_root = worktree_storage_root(root_res, create=False).resolve()
+        if not resolved.is_relative_to(wt_root):
+            raise ValueError(f"Record escapes project root: {path}")
+        base = wt_root
+    else:
         raise ValueError(f"Record escapes project root: {path}")
-    _ensure_no_symlink(root_res, resolved)
+    _ensure_no_symlink(base, target if target.is_relative_to(base) else resolved)
     raw = resolved.read_bytes()
     obj = loads_strict(raw)
     rec = validate_record(obj)
@@ -89,27 +125,48 @@ class AssuranceStore:
         return self.root / "assurance" / category
 
     def run_dir(self, run_id: str) -> Path:
+        from ..storage import runtime_subdir
+
         identifier(run_id)
-        runs_root = self.root / ".indraloom" / "runs"
-        if runs_root.exists() and runs_root.is_symlink():
-            raise ValueError("Refusing symlink in runs directory")
+        runs_root = runtime_subdir(self.root, "runs")
         return runs_root / run_id / "assurance"
 
-    def publish_approved(self, category: str, record: dict) -> Path:
-        return self._publish(self.approved_dir(category), record)
+    def publish_approved(self, category: str, record: dict, *, export_consent: bool = False) -> Path:
+        from ..storage import resolve_write_target
+
+        if category not in APPROVED_SUBDIRS:
+            raise ValueError(f"Unsupported approved category: {category!r}")
+        norm = validate_record(record)
+        dest = resolve_write_target(
+            self.root,
+            category="assurance",
+            rel_path=f"assurance/{category}/{norm['id']}--r{norm['revision']}.json",
+            write_class="explicit_deliverable",
+            export_consent=export_consent,
+        )
+        return self._publish(dest.parent, norm)
 
     def publish_run_record(self, run_id: str, record: dict) -> Path:
         return self._publish(self.run_dir(run_id), record)
 
     def _publish(self, target_dir: Path, record: dict) -> Path:
+        from ..storage import is_external_runtime, worktree_storage_root
+
         target_dir.mkdir(parents=True, exist_ok=True)
-        _ensure_no_symlink(self.root, target_dir)
+        resolved_target = target_dir.resolve()
+        if resolved_target.is_relative_to(self.root.resolve()):
+            base = self.root.resolve()
+        elif is_external_runtime(self.root):
+            base = worktree_storage_root(self.root, create=False).resolve()
+        else:
+            raise ValueError(f"Assurance target escapes project root: {target_dir}")
+        _ensure_no_symlink(base, target_dir if target_dir.is_relative_to(base) else resolved_target)
         norm = validate_record(record)
         dig = record_digest(norm)
         stored = {**norm, "digest": dig}
         text = dumps_strict(stored, indent=2)
         dest = target_dir / f"{norm['id']}--r{norm['revision']}.json"
-        with _dir_lock(target_dir):
+        with _dir_lock(target_dir, root=self.root):
             if dest.is_symlink():
                 raise ValueError(f"Refusing symlink destination: {dest}")
             fd, tmp_name = tempfile.mkstemp(prefix=".rec-", suffix=".tmp", dir=target_dir)
@@ -126,10 +183,21 @@ class AssuranceStore:
         return dest
 
     def load_run_records(self, run_id: str) -> list[dict]:
+        from ..storage import is_external_runtime, worktree_storage_root
+
         directory = self.run_dir(run_id)
         if not directory.is_dir():
             return []
-        _ensure_no_symlink(self.root, directory)
+        resolved_dir = directory.resolve(strict=True)
+        if resolved_dir.is_relative_to(self.root.resolve()):
+            base = self.root.resolve()
+        elif is_external_runtime(self.root):
+            base = worktree_storage_root(self.root, create=False).resolve(strict=True)
+            if not resolved_dir.is_relative_to(base):
+                raise ValueError(f"Run store escapes external worktree root: {directory}")
+        else:
+            raise ValueError(f"Run store escapes project root: {directory}")
+        _ensure_no_symlink(base, directory if directory.is_relative_to(base) else resolved_dir)
         records = []
         for entry in sorted(directory.iterdir()):
             if entry.name.startswith("."):
@@ -175,13 +243,10 @@ def build_reverse_index(records: list[dict]) -> dict[tuple[str, int], set[tuple[
                 continue
             tid = lnk["target_id"]
             trev = lnk["target_revision"]
-            if trev is not None:
+            if trev is not None and type(trev) is int:
                 tgt_key = (tid, trev)
                 if tgt_key in rev_adj:
                     rev_adj[tgt_key].add(src_key)
-            elif tid in by_id:
-                tgt_key = max(by_id[tid], key=lambda item: item[1])
-                rev_adj[tgt_key].add(src_key)
     return rev_adj
 
 
@@ -232,13 +297,10 @@ def compute_freshness(
             if lnk["edge"] not in DAG_EDGE_TYPES:
                 continue
             tid, trev = lnk["target_id"], lnk["target_revision"]
-            if trev is not None:
+            if trev is not None and type(trev) is int:
                 tgt = by_key.get((tid, trev))
-            else:
-                cands = by_id.get(tid, [])
-                tgt = max(cands, key=lambda c: c["revision"]) if cands else None
-            if tgt is not None:
-                adj[key].append((tgt["id"], tgt["revision"]))
+                if tgt is not None:
+                    adj[key].append((tgt["id"], tgt["revision"]))
 
     cycle_nodes: set[tuple[str, int]] = set()
     color: dict[tuple[str, int], int] = {}
@@ -272,12 +334,13 @@ def compute_freshness(
             reasons.append("cyclic_dependency")
         # 1. Check pinned source_refs against current files on disk
         for ref in rec["source_refs"]:
-            if ref["blob_sha256"] is not None:
-                cur_sha = _file_sha256_safe(root_res, ref["path"])
-                if cur_sha is None:
-                    reasons.append(f"Missing referenced file: {ref['path']}")
-                elif cur_sha != ref["blob_sha256"]:
-                    reasons.append(f"Modified referenced file: {ref['path']}")
+            cur_sha = _file_sha256_safe(root_res, ref["path"])
+            if cur_sha is None:
+                reasons.append(f"Missing referenced file: {ref['path']}")
+            elif ref["blob_sha256"] is None:
+                reasons.append(f"Unpinned source_ref missing blob_sha256: {ref['path']}")
+            elif cur_sha != ref["blob_sha256"]:
+                reasons.append(f"Modified referenced file: {ref['path']}")
 
         # 2. Check explicit file pins inside body (oracle, model, projection, trace, cfg)
         body = rec["body"]
@@ -307,13 +370,12 @@ def compute_freshness(
             if lnk["edge"] not in DAG_EDGE_TYPES:
                 continue
             tid, trev = lnk["target_id"], lnk["target_revision"]
-            if trev is not None:
-                tgt = by_key.get((tid, trev))
-            else:
-                cands = by_id.get(tid, [])
-                tgt = max(cands, key=lambda c: c["revision"]) if cands else None
+            if trev is None or type(trev) is not int:
+                reasons.append(f"Missing target_revision for upstream target: {tid}")
+                continue
+            tgt = by_key.get((tid, trev))
             if tgt is None:
-                reasons.append(f"Missing upstream target: {tid}")
+                reasons.append(f"Missing upstream target: {tid}@{trev}")
             else:
                 tkey = (tgt["id"], tgt["revision"])
                 if lnk["target_digest"] is not None and digests[tkey] != lnk["target_digest"]:

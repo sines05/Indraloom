@@ -1,7 +1,7 @@
 state_field	site	kind	status	model_operator	reason	quoted_code
-submit_attempts	examples/assurance/recovery/recovery.py:25@HEAD	write	modeled	SubmitInitial		self.submit_attempts += 1
-drop_next_ack	examples/assurance/recovery/recovery.py:29@HEAD	write	modeled	LoseResponse		self.drop_next_ack = False
-poll_calls	examples/assurance/recovery/recovery.py:34@HEAD	write	modeled	ReconcilePollComplete		self.poll_calls += 1
-fail_next_poll_timeout	examples/assurance/recovery/recovery.py:36@HEAD	write	modeled	ReconcileTimeoutRelease		self.fail_next_poll_timeout = False
-db_path	examples/assurance/recovery/recovery.py:48@HEAD	write	assumed_env		SQLite file location fixed per temporary workspace; modeled abstractly via dbWritable	self.db_path = db_path
-row_factory	examples/assurance/recovery/recovery.py:63@HEAD	write	out_of_scope		SQLite cursor row formatting adapter; no protocol effect	conn.row_factory = sqlite3.Row
+submit_attempts	examples/assurance/recovery/recovery.py:26@HEAD	write	modeled	SubmitInitial		self.submit_attempts += 1
+drop_next_ack	examples/assurance/recovery/recovery.py:30@HEAD	write	modeled	LoseResponse		self.drop_next_ack = False
+poll_calls	examples/assurance/recovery/recovery.py:35@HEAD	write	modeled	ReconcilePollComplete		self.poll_calls += 1
+fail_next_poll_timeout	examples/assurance/recovery/recovery.py:37@HEAD	write	modeled	ReconcileTimeoutRelease		self.fail_next_poll_timeout = False
+db_path	examples/assurance/recovery/recovery.py:49@HEAD	write	assumed_env		SQLite file location fixed per temporary workspace; modeled abstractly via dbWritable	self.db_path = db_path
+row_factory	examples/assurance/recovery/recovery.py:64@HEAD	write	out_of_scope		SQLite cursor row formatting adapter; no protocol effect	conn.row_factory = sqlite3.Row

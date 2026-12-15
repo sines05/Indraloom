@@ -55,12 +55,15 @@ def _copy_includes(root: Path, include: list[str], dest: Path) -> None:
 def _run_control(
     argv_tpl: list[str], target_rel: str, root: Path, include: list[str], out: Path, timeout: float
 ):
+    from .storage import current_isolated_env
+
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="indraloom-cal-") as tmp:
         work = Path(tmp)
         _copy_includes(root, [target_rel, *include], work)
         argv = [part.replace("{target}", target_rel) for part in argv_tpl]
-        return execute(argv, work, out, timeout=timeout, env={"PYTHONPATH": tmp})
+        env = {**(current_isolated_env() or {}), "PYTHONPATH": tmp}
+        return execute(argv, work, out, timeout=timeout, env=env)
 
 
 def calibration(check: dict, root: Path, out: Path) -> dict:
@@ -323,6 +326,7 @@ def run_red_team_challenge(
     dissents: list[dict] | None = None,
     persist_dir: Path | None = None,
     challenge_id: str = "latest",
+    export_consent: bool = False,
 ) -> dict:
     """Execute red-team mutation challenge under packet budget and persist survivors/dissents."""
     root = root.resolve()
@@ -356,11 +360,38 @@ def run_red_team_challenge(
         "blocking_dissents": blocking_dissents,
         "packet": packet,
     }
-    target_dir = (
-        persist_dir.resolve() if persist_dir is not None else root / ".indraloom/assurance/challenges"
-    )
-    target_dir.mkdir(parents=True, exist_ok=True)
-    report_path = target_dir / f"{challenge_id}.json"
-    report_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    from .storage import ExternalArtifactStore, active_storage_mode, is_external_runtime, resolve_write_target
+
+    if persist_dir is None:
+        report_path = resolve_write_target(
+            root, category="challenges", rel_path=f"{challenge_id}.json", write_class="internal"
+        )
+    else:
+        p_res = persist_dir.resolve()
+        if is_external_runtime(root) and p_res.is_relative_to(root):
+            rel_p = p_res.relative_to(root)
+            report_path = resolve_write_target(
+                root,
+                category="deliverable",
+                rel_path=(rel_p / f"{challenge_id}.json"),
+                write_class="explicit_deliverable",
+                export_consent=export_consent,
+            )
+        else:
+            report_path = p_res / f"{challenge_id}.json"
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_text = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    report_path.write_text(report_text, encoding="utf-8")
     result["report_path"] = str(report_path)
+    if (
+        active_storage_mode(root) == "external" or is_external_runtime(root)
+    ) and not report_path.is_relative_to(root):
+        stored = ExternalArtifactStore(root).put(
+            task_id=f"challenge-{challenge_id}",
+            kind="challenge",
+            name=f"{challenge_id}.json",
+            data=report_text,
+        )
+        result["report_ref"] = stored["ref"]
     return result

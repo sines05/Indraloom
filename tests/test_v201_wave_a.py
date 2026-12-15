@@ -239,10 +239,49 @@ class WaveACorrectnessAndSafetyTests(unittest.TestCase):
         )
         (app_dir / "inv1.json").write_text(json.dumps(approved_inv), encoding="utf-8")
         (app_dir / "inv1.approval.json").write_text(json.dumps(rev_rec), encoding="utf-8")
+        (proj / "cal_chk.py").write_text(
+            "import sys\ntxt = open(sys.argv[1]).read()\n"
+            "if 'DEFECT' in txt:\n    print('DEFECT_FOUND')\n    raise SystemExit(1)\nprint('OK')\n",
+            encoding="utf-8",
+        )
+        (proj / "good.txt").write_text("OK\n", encoding="utf-8")
+        (proj / "bad.txt").write_text("DEFECT\n", encoding="utf-8")
+        (proj / "drv.py").write_text(
+            "import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({'ok': True, 'witness': req}))\n",
+            encoding="utf-8",
+        )
+        (proj / "logic_target.py").write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+        (proj / "test_logic_target.py").write_text(
+            "from logic_target import inc\nassert inc(1) == 2\n", encoding="utf-8"
+        )
         (proj / "indraloom.toml").write_text(
-            (proj / "indraloom.toml")
-            .read_text(encoding="utf-8")
-            .replace("nonexistent-approvals", "approvals"),
+            "version = 2\n"
+            "[assurance]\n"
+            'mode = "enforce"\n'
+            'manifest = "assurance.json"\n'
+            'approvals_dir = "approvals"\n'
+            "[[checks]]\n"
+            'id = "simple"\n'
+            'kind = "command"\n'
+            f"argv = {json.dumps([sys.executable, '-c', 'print(1)'])}\n"
+            "[[checks]]\n"
+            'id = "prop_chk"\nkind = "property"\n'
+            'driver = "drv.py"\nseed = 1\ncases = 2\ndomains = {x = [1, 2]}\n'
+            "[[checks]]\n"
+            'id = "cal_chk"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal_chk.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal_chk.py"]\n'
+            "[[checks]]\n"
+            'id = "cal_neg"\nkind = "calibration"\n'
+            f"argv = {json.dumps([sys.executable, 'cal_chk.py', '{target}'])}\n"
+            'positive = "good.txt"\nnegative = "bad.txt"\nfingerprint = "DEFECT_FOUND"\n'
+            'include = ["cal_chk.py"]\n'
+            "[[checks]]\n"
+            'id = "mut_chk"\nkind = "python_mutation"\n'
+            'source = "logic_target.py"\ninclude = ["test_logic_target.py"]\n'
+            'fingerprint = "AssertionError"\nlimit = 5\n'
+            f"argv = {json.dumps([sys.executable, 'test_logic_target.py'])}\n",
             encoding="utf-8",
         )
         (proj / "assurance.json").write_text(
@@ -257,7 +296,9 @@ class WaveACorrectnessAndSafetyTests(unittest.TestCase):
                             "requirement_id": "REQ-1",
                             "invariant_id": "INV-1",
                             "method": "command",
-                            "checks": ["simple"],
+                            "checks": ["simple", "prop_chk", "cal_chk", "mut_chk"],
+                            "negative_controls": ["cal_neg"],
+                            "covers": ["OBL-LOGIC-CORE", "OBL-VERIFIER-CHALLENGE", "OBL-RESOLVE-UNRESOLVED"],
                             "critical": True,
                         }
                     ],

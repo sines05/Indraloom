@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indraloom Obligation Binding Plan v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "plan_digest",
+    "items",
+    "unbound_count"
+  ],
+  "properties": {
+    "schema": { "const": "indraloom.binding_plan/v1" },
+    "plan_digest": { "type": "string" },
+    "unbound_count": { "type": "integer", "minimum": 0 },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "obligation_id",
+          "rule",
+          "source_refs",
+          "target",
+          "scope",
+          "compatible_methods",
+          "candidate_checks",
+          "required_tools",
+          "positive_controls",
+          "negative_controls",
+          "owner",
+          "dependencies",
+          "status",
+          "gap_reason",
+          "next_command"
+        ]
+      }
+    }
+  }
+}

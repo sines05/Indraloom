@@ -46,17 +46,38 @@ def _tlc(text):
     )
 
 
-def _lean(text, theorem, forbid_trivial=False):
+def _lean(text, theorem, forbid_trivial=False, required_terms=None, source_text=None):
     name = re.escape(theorem)
+    if source_text is not None and re.search(
+        r"Deterministic Lean 4 scaffold[^\n]*requires human/agent proof", source_text
+    ):
+        return _result(
+            "inconclusive",
+            f"Unapproved Lean scaffold cannot satisfy theorem {theorem}",
+            theorem=theorem,
+        )
     audit = re.findall(
         rf"^'{name}' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])$", text, re.M
     )
     if re.search(r"(?im)\b(?:error:|sorryAx\b|uses 'sorry')", text):
         return _result("fail", "Lean reported an error or unfinished proof")
-    if len(audit) != 1 or not re.search(rf"(?m)^theorem {name}(?:\s|:)", text):
+    thm_match = re.search(rf"(?ms)^theorem {name}\b([^\n]*(?:\n(?![^\s]).*)*)", text)
+    if len(audit) != 1 or not thm_match:
         return _result("inconclusive", "Missing unique theorem and axiom evidence")
-    if forbid_trivial and re.search(rf"(?m)^theorem {name}\s*:\s*True\b", text):
+    stmt_line = thm_match.group(0).split(":=", 1)[0]
+    if forbid_trivial and re.search(rf"(?m)^theorem {name}\s*:\s*True\b", stmt_line):
         return _result("fail", f"Trivial Lean theorem {theorem} (: True) forbidden")
+    if required_terms:
+        missing_terms = [
+            term for term in required_terms if not re.search(rf"\b{re.escape(term)}\b", stmt_line)
+        ]
+        if missing_terms:
+            return _result(
+                "fail",
+                f"Lean theorem {theorem} does not bind required declarations: {', '.join(missing_terms)}",
+                theorem=theorem,
+                missing_terms=missing_terms,
+            )
     axioms = [a.strip() for a in audit[0].split(",")] if audit[0] else []
     extra = set(axioms) - _STANDARD_AXIOMS
     if extra:
@@ -101,23 +122,47 @@ def _command(check, root, out):
             raise ValueError("TLC cfg requires SPECIFICATION or INIT and NEXT")
         if not directives.intersection({"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}):
             raise ValueError("TLC cfg requires an invariant or property")
-        argv = [executable]
         if "jar" in check:
-            argv.extend(["-cp", str(_file(check, "jar", root, ".jar")), "tlc2.TLC"])
-        argv.extend(["-metadir", str(out.resolve() / "states"), "-config", str(cfg), str(model)])
+            argv = [executable, "-cp", str(_file(check, "jar", root, ".jar")), "tlc2.TLC"]
+        elif "executable" in check:
+            argv = [executable]
+        else:
+            argv = resolve_tlc_command() or [executable]
+        argv = [*argv, "-metadir", str(out.resolve() / "states"), "-config", str(cfg), str(model)]
         return argv, None, _tlc
     if kind == "lean":
         theorem = check.get("theorem")
         forbid_trivial = check.get("forbid_trivial", False)
         if type(forbid_trivial) is not bool:
             raise ValueError("forbid_trivial must be boolean")
+        required_terms = check.get("required_terms")
+        if required_terms is not None:
+            if not isinstance(required_terms, list) or not all(
+                isinstance(t, str) and t.strip() for t in required_terms
+            ):
+                raise ValueError("required_terms must be a list of nonblank strings")
         if not isinstance(theorem, str) or not re.fullmatch(
             r"[A-Za-z_][\w']*(?:\.[A-Za-z_][\w']*)*", theorem
         ):
             raise ValueError("Expected a simple qualified Lean theorem name")
         source = _file(check, "file", root, ".lean").read_text(encoding="utf-8")
-        stdin = source + f"\n#print {theorem}\n#print axioms {theorem}\n"
-        return [executable, "--stdin"], stdin, lambda text: _lean(text, theorem, forbid_trivial)
+        cleaned_lines = [
+            ln
+            for ln in source.splitlines()
+            if ln.strip() not in (f"#print {theorem}", f"#print axioms {theorem}")
+        ]
+        stdin = "\n".join(cleaned_lines) + f"\n#print {theorem}\n#print axioms {theorem}\n"
+        return (
+            [executable, "--stdin"],
+            stdin,
+            lambda text: _lean(
+                text,
+                theorem,
+                forbid_trivial,
+                required_terms=required_terms,
+                source_text=source,
+            ),
+        )
     if kind == "z3":
         expected = check.get("expected")
         if expected not in ("sat", "unsat"):
@@ -133,11 +178,20 @@ def _command(check, root, out):
 
 
 def formal(check: dict, root: Path, out: Path) -> dict:
+    from .storage import current_isolated_env, isolated_env_context, isolated_subprocess_env
+
     try:
         argv, stdin, classify = _command(check, root, out)
     except (OSError, ValueError) as exc:
         return _result("inconclusive", str(exc))
-    run = execute(argv, root, out, timeout=check.get("timeout", 60), stdin=stdin)
+    active_env = current_isolated_env()
+    if active_env is not None:
+        run = execute(argv, root, out, timeout=check.get("timeout", 60), env=active_env, stdin=stdin)
+    else:
+        with tempfile.TemporaryDirectory(prefix="indraloom-formal-env-") as tmp_env:
+            iso_env = isolated_subprocess_env(Path(tmp_env))
+            with isolated_env_context(iso_env):
+                run = execute(argv, root, out, timeout=check.get("timeout", 60), env=iso_env, stdin=stdin)
     if run["timed_out"] or run["error"] or run["truncated"] or run["code"] is None:
         return _result("inconclusive", run["error"] or "Incomplete formal tool execution")
     if run["code"] != 0:
@@ -153,6 +207,24 @@ _BOOL_NARY_OPS = frozenset({"and", "or"})
 _BOOL_BIN_OPS = frozenset({"implies", "iff"})
 _CMP_INT_OPS = frozenset({"<", "<=", ">", ">="})
 _ARITH_OPS = frozenset({"+", "-", "*"})
+
+
+def resolve_tlc_command() -> list[str] | None:
+    """Resolve TLC command prefix from PATH (`tlc`), INDRALOOM_TLC_JAR, or user data dir + java."""
+    tlc_bin = shutil.which("tlc")
+    if tlc_bin:
+        return [tlc_bin]
+    java_bin = shutil.which("java")
+    if not java_bin:
+        return None
+    env_jar = os.environ.get("INDRALOOM_TLC_JAR", "").strip()
+    candidates = ([Path(env_jar)] if env_jar else []) + [
+        Path.home() / ".local" / "share" / "indraloom" / "tools" / "tla2tools.jar"
+    ]
+    for jar in candidates:
+        if jar.is_file():
+            return [java_bin, "-cp", str(jar), "tlc2.TLC"]
+    return None
 
 
 def resolve_z3_executable(executable: str | None = None) -> str | None:
@@ -529,12 +601,22 @@ def evaluate_spec_quality(
 
     out.mkdir(parents=True, exist_ok=True)
     queries: list[dict] = []
+    from .storage import current_isolated_env, isolated_env_context, isolated_subprocess_env
 
     def run_query(label: str, lines: list[str]) -> str:
         script = "\n".join([*lines, "(check-sat)", ""])
         qdir = out / label
         qdir.mkdir(parents=True, exist_ok=True)
-        run = execute([z3_bin, "-smt2", "-in"], root, qdir, timeout=timeout, stdin=script)
+        active_env = current_isolated_env()
+        if active_env is not None:
+            run = execute([z3_bin, "-smt2", "-in"], root, qdir, timeout=timeout, env=active_env, stdin=script)
+        else:
+            with tempfile.TemporaryDirectory(prefix="indraloom-z3-env-") as tmp_env:
+                iso_env = isolated_subprocess_env(Path(tmp_env))
+                with isolated_env_context(iso_env):
+                    run = execute(
+                        [z3_bin, "-smt2", "-in"], root, qdir, timeout=timeout, env=iso_env, stdin=script
+                    )
         answer = "inconclusive"
         if not (
             run["timed_out"] or run["error"] or run["truncated"] or run["code"] != 0 or run["stderr"].strip()
@@ -751,7 +833,7 @@ def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None)
     return f"theorem {short_name} {' '.join(normalized.split())}"
 
 
-def verify_lean_proof_receipt(
+def _verify_lean_transcript_core(
     root: Path,
     *,
     toolchain_file: str,
@@ -763,9 +845,10 @@ def verify_lean_proof_receipt(
     allowed_axioms: set[str] | None = None,
     diagnostics: str = "",
     transcript_closure_sha256: str | None = None,
-    _live_execution: bool = False,
+    certified_live: bool = False,
+    actual_lean_version: str | None = None,
 ) -> dict:
-    """Verify Lean proof receipt against source closure, approved signatures, and allowed axioms."""
+    """Core transcript & closure verification shared by live issuer and offline parser."""
     root = root.resolve()
     allowed = set(_STANDARD_AXIOMS if allowed_axioms is None else allowed_axioms)
     if not isinstance(expected_theorems, dict) or not expected_theorems:
@@ -798,6 +881,13 @@ def verify_lean_proof_receipt(
     stripped_sources: dict[str, str] = {}
     for mod_rel in module_files:
         raw_text = (root / mod_rel).read_text(encoding="utf-8")
+        if re.search(r"Deterministic Lean 4 scaffold[^\n]*requires human/agent proof", raw_text):
+            return {
+                "status": "inconclusive",
+                "reason": "unapproved_lean_scaffold",
+                "file": mod_rel,
+                "model_only": True,
+            }
         cleaned = _strip_lean_comments(raw_text)
         stripped_sources[mod_rel] = cleaned
         if re.search(r"\b(?:sorry|admit)\b", cleaned) or re.search(r"(?m)^\s*axiom\b", cleaned):
@@ -891,7 +981,7 @@ def verify_lean_proof_receipt(
             }
         verified[thm_name] = {"declaration": exp_norm, "axioms": dep_axioms}
 
-    return {
+    out = {
         "status": "pass",
         "reason": "lean_proof_receipt_verified",
         "toolchain": actual_tc,
@@ -900,12 +990,72 @@ def verify_lean_proof_receipt(
         "files": closure["files"],
         "theorems_verified": verified,
         "diagnostics": diagnostics,
-        "certified_execution": bool(_live_execution),
-        "receipt_kind": "live_lean_execution" if _live_execution else "offline_parsed_transcript",
-        "transcript_closure_sha256": closure["closure_sha256"] if _live_execution else None,
+        "certified_execution": bool(certified_live),
+        "receipt_kind": "live_lean_execution" if certified_live else "offline_parsed_transcript",
+        "transcript_closure_sha256": closure["closure_sha256"] if certified_live else None,
         "model_only": True,
         "implementation_proved": False,
     }
+    if actual_lean_version is not None:
+        out["actual_lean_version"] = actual_lean_version
+    return out
+
+
+def parse_lean_transcript_offline(
+    root: Path,
+    *,
+    toolchain_file: str,
+    expected_toolchain: str,
+    module_files: list[str],
+    primary_module: str,
+    expected_theorems: dict[str, str],
+    transcript: str,
+    allowed_axioms: set[str] | None = None,
+    diagnostics: str = "",
+    transcript_closure_sha256: str | None = None,
+) -> dict:
+    """Parse an offline Lean transcript; never grants certified_execution=True."""
+    return _verify_lean_transcript_core(
+        root,
+        toolchain_file=toolchain_file,
+        expected_toolchain=expected_toolchain,
+        module_files=module_files,
+        primary_module=primary_module,
+        expected_theorems=expected_theorems,
+        transcript=transcript,
+        allowed_axioms=allowed_axioms,
+        diagnostics=diagnostics,
+        transcript_closure_sha256=transcript_closure_sha256,
+        certified_live=False,
+    )
+
+
+def verify_lean_proof_receipt(
+    root: Path,
+    *,
+    toolchain_file: str,
+    expected_toolchain: str,
+    module_files: list[str],
+    primary_module: str,
+    expected_theorems: dict[str, str],
+    transcript: str,
+    allowed_axioms: set[str] | None = None,
+    diagnostics: str = "",
+    transcript_closure_sha256: str | None = None,
+) -> dict:
+    """Verify an offline transcript against source closure & axioms (never grants live certification)."""
+    return parse_lean_transcript_offline(
+        root,
+        toolchain_file=toolchain_file,
+        expected_toolchain=expected_toolchain,
+        module_files=module_files,
+        primary_module=primary_module,
+        expected_theorems=expected_theorems,
+        transcript=transcript,
+        allowed_axioms=allowed_axioms,
+        diagnostics=diagnostics,
+        transcript_closure_sha256=transcript_closure_sha256,
+    )
 
 
 def build_lean_proof_receipt(
@@ -939,29 +1089,41 @@ def build_lean_proof_receipt(
     root = root.resolve()
     pre_closure = hash_file_closure(root, [toolchain_file, *module_files])
     source = (root / primary_module).read_text(encoding="utf-8")
+    existing_prints = {f"#print {thm}" for thm in expected_theorems} | {
+        f"#print axioms {thm}" for thm in expected_theorems
+    }
+    cleaned_source = "\n".join(ln for ln in source.splitlines() if ln.strip() not in existing_prints)
     queries = "\n".join(f"#print {thm}\n#print axioms {thm}" for thm in expected_theorems)
-    stdin_payload = source + "\n" + queries + "\n"
+    stdin_payload = cleaned_source + "\n" + queries + "\n"
+    from .storage import current_isolated_env, isolated_env_context, isolated_subprocess_env
+
     with tempfile.TemporaryDirectory(prefix="indraloom-lean-build-") as tmp_dir:
-        out_dir = Path(tmp_dir)
-        ver_run = execute([lean_bin, "--version"], root, out_dir, timeout=min(timeout, 15.0))
-        if ver_run["timed_out"] or ver_run["error"] or ver_run["code"] != 0:
-            return {
-                "status": "inconclusive",
-                "reason": ver_run["error"] or "lean_version_check_failed",
-                "diagnostics": ver_run.get("stderr", ""),
-                "model_only": True,
-            }
-        m_exp = re.search(r"v?(\d+\.\d+\.\d+)", expected_toolchain)
-        m_act = re.search(r"version\s+(\d+\.\d+\.\d+)", ver_run.get("stdout", ""))
-        if not m_exp or not m_act or m_exp.group(1) != m_act.group(1):
-            return {
-                "status": "fail",
-                "reason": "lean_binary_version_mismatch",
-                "expected_toolchain": expected_toolchain,
-                "actual_lean_version": m_act.group(1) if m_act else ver_run.get("stdout", "").strip(),
-                "model_only": True,
-            }
-        run = execute([lean_bin, "--stdin"], root, out_dir, timeout=timeout, stdin=stdin_payload)
+        tmp_path = Path(tmp_dir)
+        out_dir = tmp_path / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        iso_env = current_isolated_env() or isolated_subprocess_env(tmp_path / "env")
+        with isolated_env_context(iso_env):
+            ver_run = execute([lean_bin, "--version"], root, out_dir, timeout=min(timeout, 15.0), env=iso_env)
+            if ver_run["timed_out"] or ver_run["error"] or ver_run["code"] != 0:
+                return {
+                    "status": "inconclusive",
+                    "reason": ver_run["error"] or "lean_version_check_failed",
+                    "diagnostics": ver_run.get("stderr", ""),
+                    "model_only": True,
+                }
+            m_exp = re.search(r"v?(\d+\.\d+\.\d+)", expected_toolchain)
+            m_act = re.search(r"version\s+(\d+\.\d+\.\d+)", ver_run.get("stdout", ""))
+            if not m_exp or not m_act or m_exp.group(1) != m_act.group(1):
+                return {
+                    "status": "fail",
+                    "reason": "lean_binary_version_mismatch",
+                    "expected_toolchain": expected_toolchain,
+                    "actual_lean_version": m_act.group(1) if m_act else ver_run.get("stdout", "").strip(),
+                    "model_only": True,
+                }
+            run = execute(
+                [lean_bin, "--stdin"], root, out_dir, timeout=timeout, env=iso_env, stdin=stdin_payload
+            )
     if run["timed_out"] or run["error"] or run["truncated"] or run["code"] != 0:
         return {
             "status": "fail" if run["code"] not in (None, 0) else "inconclusive",
@@ -969,7 +1131,8 @@ def build_lean_proof_receipt(
             "diagnostics": run.get("stderr", ""),
             "model_only": True,
         }
-    return verify_lean_proof_receipt(
+    actual_ver = m_act.group(1) if m_act else None
+    return _verify_lean_transcript_core(
         root,
         toolchain_file=toolchain_file,
         expected_toolchain=expected_toolchain,
@@ -980,7 +1143,8 @@ def build_lean_proof_receipt(
         allowed_axioms=allowed_axioms,
         diagnostics=run.get("stderr", ""),
         transcript_closure_sha256=pre_closure["closure_sha256"],
-        _live_execution=True,
+        certified_live=True,
+        actual_lean_version=actual_ver,
     )
 
 
@@ -1117,8 +1281,13 @@ def classify_spurious_trace(
     cause: str | None = None,
     real_defect_preserved: bool = False,
     expected_invariant: str | None = None,
+    expected_job_id: str | None = None,
+    expected_action: str | None = None,
+    expected_prefix: list | None = None,
+    expected_divergence_class: str | None = None,
+    strict: bool = False,
 ) -> dict:
-    """Classify counterexample replay outcome without accepting empty or mismatched traces."""
+    """Classify counterexample replay outcome, requiring exact invariant/job/action/prefix/divergence match."""
     if not isinstance(counterexample, list) or not counterexample:
         return {
             "status": "inconclusive",
@@ -1130,20 +1299,150 @@ def classify_spurious_trace(
             "replay": replay_result,
             "summary": "Empty model counterexample cannot reproduce a failure.",
         }
-    replayed_inv = replay_result.get("invariant") or replay_result.get("violated_invariant")
-    if expected_invariant is not None and replayed_inv is not None and replayed_inv != expected_invariant:
+    if not isinstance(replay_result, dict):
         return {
             "status": "inconclusive",
-            "spurious": True,
-            "reason": "mismatched_invariant_replay",
+            "spurious": False,
+            "reason": "malformed_replay_result",
             "cause": cause or "unclassified",
             "refinement_allowed": False,
             "counterexample": counterexample,
             "replay": replay_result,
-            "summary": f"Replay invariant {replayed_inv!r} does not match expected {expected_invariant!r}.",
+            "summary": "Malformed replay result.",
         }
-    if replay_result.get("status") == "fail":
+
+    # Infer structured expectations from counterexample steps when explicitly tagged
+    inferred_job = expected_job_id
+    inferred_action = expected_action
+    inferred_prefix = expected_prefix
+    inferred_div = expected_divergence_class
+    inferred_inv = expected_invariant
+    for step in counterexample:
+        if not isinstance(step, dict):
+            continue
+        if inferred_job is None and step.get("job_id") is not None:
+            inferred_job = str(step["job_id"])
+        if inferred_action is None and step.get("action") is not None:
+            act_s = str(step["action"]).strip()
+            if act_s and act_s != "Initial predicate":
+                inferred_action = act_s
+        if inferred_div is None and step.get("divergence_class") is not None:
+            inferred_div = str(step["divergence_class"])
+        if inferred_inv is None and step.get("invariant") is not None:
+            inferred_inv = str(step["invariant"])
+    if inferred_prefix is None:
+        tagged_actions = [
+            s.get("action")
+            for s in counterexample
+            if isinstance(s, dict)
+            and isinstance(s.get("action"), str)
+            and s.get("action") != "Initial predicate"
+        ]
+        if any("prefix" in s for s in counterexample if isinstance(s, dict)):
+            last_p = next(
+                (s["prefix"] for s in reversed(counterexample) if isinstance(s, dict) and "prefix" in s),
+                None,
+            )
+            inferred_prefix = last_p
+        elif strict and tagged_actions:
+            inferred_prefix = tagged_actions
+
+    enforce_strict = bool(
+        strict
+        or expected_invariant is not None
+        or expected_job_id is not None
+        or expected_action is not None
+        or expected_prefix is not None
+        or expected_divergence_class is not None
+    )
+
+    replayed_inv = replay_result.get("invariant") or replay_result.get("violated_invariant")
+    replayed_job = replay_result.get("job_id")
+    replayed_action = replay_result.get("action")
+    replayed_prefix = replay_result.get("prefix")
+    replayed_div = replay_result.get("divergence_class")
+
+    def _mismatch(reason: str, summary: str, *, spurious_flag: bool = False) -> dict:
         return {
+            "status": "inconclusive",
+            "spurious": spurious_flag,
+            "reason": reason,
+            "cause": cause or "unclassified",
+            "refinement_allowed": False,
+            "counterexample": counterexample,
+            "replay": replay_result,
+            "summary": summary,
+        }
+
+    # Check any supplied or expected dimensions strictly
+    if inferred_inv is not None:
+        if replayed_inv is None and enforce_strict:
+            return _mismatch(
+                "missing_replay_invariant",
+                f"Replay output omitted invariant (expected {inferred_inv!r}).",
+            )
+        if replayed_inv is not None and replayed_inv != inferred_inv:
+            return _mismatch(
+                "mismatched_invariant_replay",
+                f"Replay invariant {replayed_inv!r} does not match expected {inferred_inv!r}.",
+                spurious_flag=True,
+            )
+
+    if inferred_job is not None:
+        if replayed_job is None and enforce_strict:
+            return _mismatch(
+                "missing_replay_job_id",
+                f"Replay output omitted job_id (expected {inferred_job!r}).",
+            )
+        if replayed_job is not None and str(replayed_job) != str(inferred_job):
+            return _mismatch(
+                "mismatched_job_id_replay",
+                f"Replay job_id {replayed_job!r} does not match expected {inferred_job!r}.",
+            )
+
+    if inferred_action is not None and enforce_strict:
+        if replayed_action is None:
+            return _mismatch(
+                "missing_replay_action",
+                f"Replay output omitted action (expected {inferred_action!r}).",
+            )
+        if str(replayed_action) != str(inferred_action):
+            return _mismatch(
+                "mismatched_action_replay",
+                f"Replay action {replayed_action!r} does not match expected {inferred_action!r}.",
+            )
+
+    if inferred_prefix is not None:
+        if replayed_prefix is None and enforce_strict:
+            return _mismatch(
+                "missing_replay_prefix",
+                "Replay output omitted prefix.",
+            )
+        if replayed_prefix is not None and list(replayed_prefix) != list(inferred_prefix):
+            return _mismatch(
+                "mismatched_prefix_replay",
+                f"Replay prefix {replayed_prefix!r} does not match expected {inferred_prefix!r}.",
+            )
+
+    if inferred_div is not None:
+        if replayed_div is None and enforce_strict:
+            return _mismatch(
+                "missing_replay_divergence_class",
+                f"Replay output omitted divergence_class (expected {inferred_div!r}).",
+            )
+        if replayed_div is not None and str(replayed_div) != str(inferred_div):
+            return _mismatch(
+                "mismatched_divergence_class",
+                f"Replay divergence_class {replayed_div!r} does not match {inferred_div!r}.",
+            )
+
+    status = replay_result.get("status")
+    if status == "fail":
+        if replayed_div is not None and expected_divergence_class is not None:
+            preserved_div = str(replayed_div)
+        else:
+            preserved_div = replayed_div or inferred_div
+        out_repro = {
             "status": "reproduced",
             "spurious": False,
             "cause": None,
@@ -1151,8 +1450,26 @@ def classify_spurious_trace(
             "counterexample": counterexample,
             "replay": replay_result,
         }
+        if preserved_div is not None:
+            out_repro["divergence_class"] = preserved_div
+        return out_repro
+
     if cause is not None and cause not in _SPURIOUS_CAUSES:
         raise ValueError(f"Unsupported spurious trace cause: {cause!r}")
+
+    # Do not mark inconclusive/errored replay attempts as confirmed spurious model traces
+    if status != "pass":
+        return {
+            "status": "inconclusive",
+            "spurious": False,
+            "reason": replay_result.get("reason") or "incomplete_or_inconclusive_replay",
+            "cause": cause or "unclassified",
+            "refinement_allowed": False,
+            "counterexample": counterexample,
+            "replay": replay_result,
+            "summary": "Replay did not produce a clean execution result; cannot classify as spurious.",
+        }
+
     return {
         "status": "inconclusive",
         "spurious": True,

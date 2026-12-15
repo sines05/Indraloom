@@ -30,10 +30,10 @@
       "authority": "spec/recovery",
       "variables": ["submit_attempts", "remote_accepted", "receipt"],
       "transitions": ["reconcile"],
-      "text": "Reconcile never submits new work (delta_submit_attempts == 0), even after lost ACK/response or missing receipt.",
+      "text": "Reconcile never submits new work (delta_submit_attempts == 0), even after lost ACK/response, poll timeout, or missing receipt.",
       "constraint": "delta_submit_attempts == 0 during reconcile",
       "harm": "Duplicate external submission or unintended side effects",
-      "witness_ids": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active"],
+      "witness_ids": ["remote-accepted", "response-lost", "reconcile-entered", "observer-active", "observer-liveness-verified"],
       "acceptance_examples": [
         {"setup": "submit_lost_ack", "action": "reconcile", "expected_delta_submit_attempts": 0}
       ],
@@ -53,6 +53,51 @@
       "constraint": "at_most_one_owner and fenced_by_lease",
       "harm": "Dual execution or clobbered completion results",
       "witness_ids": ["single-winner", "stale-write-rejected"]
+    },
+    {
+      "id": "REQ-R4",
+      "invariant_id": "INV-R4",
+      "scope": "recovery.durability",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["committed", "receipt", "status"],
+      "transitions": ["save_receipt", "complete_job", "rollback"],
+      "text": "SQLite writes are durable only on commit; rollbacks and interrupted commits leave zero phantom persisted state.",
+      "constraint": "persisted_iff_committed",
+      "harm": "Phantom state or lost committed job outcome",
+      "witness_ids": ["tx-committed", "tx-rolled-back"]
+    },
+    {
+      "id": "REQ-R5",
+      "invariant_id": "INV-R5",
+      "scope": "recovery.crash",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["alive", "owner", "status"],
+      "transitions": ["claim", "crash_sigkill"],
+      "text": "SIGKILL after claim skips finally cleanup, preserves owner lease, and blocks unsafe auto-reclaim.",
+      "constraint": "sigkill_after_claim -> owner_preserved and unsafe_reclaim_blocked",
+      "harm": "Concurrent split-brain execution after silent worker death",
+      "witness_ids": ["sigkill-lock-preserved"]
+    },
+    {
+      "id": "REQ-R6",
+      "invariant_id": "INV-R6",
+      "scope": "recovery.fail_closed",
+      "category": "safety",
+      "severity": "critical",
+      "owner": "recovery-maintainers",
+      "authority": "spec/recovery",
+      "variables": ["db_writable", "outcome"],
+      "transitions": ["reconcile", "submit_initial"],
+      "text": "DB refusal (save_receipt, complete_job, or release_execution returning False, including inside finally) fails closed as blocked without swallowing active exceptions.",
+      "constraint": "db_write_false -> blocked_or_raise_without_swallowing",
+      "harm": "Silent lease leak or false completion when persistence fails",
+      "witness_ids": ["db-refusal-blocked"]
     }
   ]
 }

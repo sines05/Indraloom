@@ -15,6 +15,36 @@ kind = "plugin"
 argv = ["python", "checks/verify_recovery.py", "r2"]
 
 [[checks]]
+id = "r3-exclusive-lease"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r3"]
+
+[[checks]]
+id = "r4-db-durability"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r4"]
+
+[[checks]]
+id = "r5-sigkill-recovery"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r5"]
+
+[[checks]]
+id = "r6-db-fail-closed"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "r6"]
+
+[[checks]]
+id = "observer-liveness"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "liveness"]
+
+[[checks]]
+id = "recovery-m2-coverage"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "m2"]
+
+[[checks]]
 id = "neg-r1-no-release"
 kind = "plugin"
 argv = ["python", "checks/verify_recovery.py", "neg-r1"]
@@ -23,3 +53,37 @@ argv = ["python", "checks/verify_recovery.py", "neg-r1"]
 id = "neg-r2-retry-post"
 kind = "plugin"
 argv = ["python", "checks/verify_recovery.py", "neg-r2"]
+
+[[checks]]
+id = "neg-r2-timeout-post"
+kind = "plugin"
+argv = ["python", "checks/verify_recovery.py", "neg-r2-timeout"]
+
+[[checks]]
+id = "recovery-tlc"
+kind = "tlc"
+file = "model/Recovery.tla"
+cfg = "model/Recovery.cfg"
+
+[[checks]]
+id = "recovery-mutation"
+kind = "python_mutation"
+source = "recovery.py"
+include = ["checks/test_recovery_mutants.py"]
+fingerprint = "AssertionError"
+limit = 10
+argv = ["python3", "checks/test_recovery_mutants.py"]
+
+[[checks]]
+id = "recovery-calibration"
+kind = "calibration"
+argv = ["python3", "checks/calibrate_recovery.py", "{target}"]
+positive = "checks/good.json"
+negative = "checks/bad.json"
+fingerprint = "DEFECT_FOUND"
+include = ["checks/calibrate_recovery.py"]
+
+[[checks]]
+id = "recovery-review"
+kind = "plugin"
+argv = ["python3", "checks/verify_recovery.py", "review"]

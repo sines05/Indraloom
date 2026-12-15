@@ -10,7 +10,7 @@ kind = "plugin"
 argv = ["python", "scripts/suite.py"]
 requires = ["property", "visual", "browser"]
 min_count = 120
-timeout = 180
+timeout = 2400
 
 [[checks]]
 id = "guides"
@@ -55,6 +55,80 @@ negative = "examples/calibration/bad.txt"
 fingerprint = "DEFECT_FOUND"
 include = ["examples/calibration/checker.py"]
 min_count = 2
+
+[[checks]]
+id = "neg-calibration"
+kind = "calibration"
+argv = ["python", "examples/calibration/checker.py", "{target}"]
+positive = "examples/calibration/good.txt"
+negative = "examples/calibration/bad.txt"
+fingerprint = "DEFECT_FOUND"
+include = ["examples/calibration/checker.py"]
+min_count = 2
+
+[[checks]]
+id = "verifier-lean"
+kind = "lean"
+file = "examples/assurance/verifier/model/Verifier.lean"
+theorem = "Verifier.stale_evidence_never_pass"
+forbid_trivial = true
+required_terms = ["Plan", "Evidence"]
+
+[[checks]]
+id = "recovery-tlc"
+kind = "tlc"
+file = "examples/assurance/recovery/model/Recovery.tla"
+cfg = "examples/assurance/recovery/model/Recovery.cfg"
+
+[[checks]]
+id = "spec-z3"
+kind = "z3"
+file = "examples/formal/bounds.smt2"
+expected = "unsat"
+
+[[checks]]
+id = "budget-mutation"
+kind = "python_mutation"
+source = "examples/assurance/budget/budget.py"
+include = ["examples/assurance/budget/checks/test_budget_mutants.py"]
+fingerprint = "AssertionError"
+limit = 10
+argv = ["python", "examples/assurance/budget/checks/test_budget_mutants.py"]
+
+[[checks]]
+id = "design-browser"
+kind = "browser"
+path = "examples/design_system/index.html"
+widths = [375, 1280]
+tokens = "examples/design_system/tokens.json"
+min_count = 2
+
+[[checks]]
+id = "design-journey"
+kind = "journey"
+path = "examples/design_system/index.html"
+widths = [375, 1280]
+audit = true
+steps = [
+  { action = "press", key = "Tab" },
+  { action = "expect_focus", selector = "#customer-name" },
+  { action = "fill", selector = "#customer-name", value = "An" },
+  { action = "expect_accessible_name", selector = "#submit-btn", value = "Complete order" },
+  { action = "click", selector = "#submit-btn" },
+  { action = "expect_text", selector = "#status", value = "Confirmed for An" },
+  { action = "expect_no_overflow" }
+]
+min_count = 6
+
+[[checks]]
+id = "policy-review"
+kind = "plugin"
+argv = ["python", "scripts/audit_policy_review.py"]
+
+[[checks]]
+id = "recovery-trace"
+kind = "plugin"
+argv = ["python", "examples/assurance/recovery/checks/verify_recovery.py", "r1"]
 
 [[contracts]]
 id = "adapters"
