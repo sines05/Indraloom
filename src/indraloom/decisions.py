@@ -683,6 +683,123 @@ def check_rule_provenance_gate(
     return not reasons, reasons
 
 
+DELEGATION_SCHEMA = "indraloom.delegation/v1"
+DELEGATION_SCOPES = ("all", "stages")
+# Steps that a broad delegation never covers; they must be listed explicitly in --stages.
+_EXPLICIT_ONLY_STEPS = frozenset({"release", "operator_approval"})
+
+
+def _stage_ref_matches(stage_id: str, refs: list[str]) -> bool:
+    return any(_stage_matches_block(stage_id, ref) for ref in refs)
+
+
+def record_delegation(
+    root: Path,
+    task_id: str,
+    *,
+    statement: str,
+    scope: str = "all",
+    stages: list[str] | None = None,
+    exclude_stages: list[str] | None = None,
+    actor: str = "agent",
+    request_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Record the user's verbatim approval delegation as a task event (indraloom.delegation/v1)."""
+    if not isinstance(statement, str) or len(statement.strip()) < 3:
+        raise ValueError("Delegation requires the user's verbatim --statement")
+    if scope not in DELEGATION_SCOPES:
+        raise ValueError(f"Invalid delegation scope {scope!r}; expected {DELEGATION_SCOPES}")
+    stages_l = [s.strip() for s in (stages or []) if s.strip()]
+    excl_l = [s.strip() for s in (exclude_stages or []) if s.strip()]
+    if scope == "stages" and not stages_l:
+        raise ValueError("Delegation scope 'stages' requires --stages")
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    route_ids = {st["id"] for st in load_task(root_res, task_id)["route"]["stages"]}
+    route_steps = {sid.split(":", 1)[-1] for sid in route_ids}
+    unknown = [s for s in stages_l + excl_l if s not in route_ids and s not in route_steps]
+    if unknown:
+        raise ValueError(f"Unknown delegation stages for task {task_id!r}: {unknown}")
+
+    now = _now_utc(now_utc)
+    with locked_dir(tdir):
+        snap = _project_from_events(_read_events_unlocked(tdir))["snapshot"]
+        dlg: dict[str, Any] = {
+            "schema": DELEGATION_SCHEMA,
+            "delegation_id": f"DLG{len(snap.get('delegations', [])) + 1:03d}",
+            "task_id": task_id,
+            "statement": redact_task_payload(statement.strip()),
+            "scope": scope,
+            "stages": stages_l,
+            "exclude_stages": excl_l,
+            "actor": redact_task_payload(actor.strip() or "agent"),
+            "recorded_at": _fmt_utc(now),
+            "status": "active",
+        }
+        dlg["delegation_digest"] = _canon_digest(DELEGATION_SCHEMA, dlg)
+        _append_event_unlocked(
+            tdir,
+            task_id=task_id,
+            event_type="delegation_recorded",
+            actor=actor,
+            authority="user_delegation",
+            payload={"delegation": dlg},
+            reason=f"Recorded approval delegation {dlg['delegation_id']} ({scope})",
+            request_id=request_id,
+            now_utc=now,
+        )
+    return dlg
+
+
+def revoke_delegation(
+    root: Path, task_id: str, *, delegation_id: str | None = None, actor: str = "user"
+) -> dict[str, Any]:
+    """Revoke one (or all active) approval delegations; future approvals need the user again."""
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    if not (tdir / "events.jsonl").is_file():
+        raise ValueError(f"Unknown task: {task_id!r}")
+    with locked_dir(tdir):
+        snap = _project_from_events(_read_events_unlocked(tdir))["snapshot"]
+        active = [d["delegation_id"] for d in snap.get("delegations", []) if d.get("status") == "active"]
+        ids = [delegation_id] if delegation_id else active
+        if not ids or any(i not in active for i in ids):
+            raise ValueError(f"No active delegation to revoke for task {task_id!r}: {delegation_id or 'all'}")
+        new_snap, _, _ = _append_event_unlocked(
+            tdir,
+            task_id=task_id,
+            event_type="delegation_revoked",
+            actor=actor,
+            authority="user_delegation",
+            payload={"delegation_ids": ids},
+            reason=f"Revoked approval delegation(s) {', '.join(ids)}",
+        )
+    return {"task_id": task_id, "revoked": ids, "delegations": new_snap.get("delegations", [])}
+
+
+def list_delegations(task: dict[str, Any], *, active_only: bool = False) -> list[dict[str, Any]]:
+    out = list(task.get("delegations") or [])
+    return [d for d in out if d.get("status") == "active"] if active_only else out
+
+
+def delegation_covering(task: dict[str, Any], stage_spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the newest active delegation covering this approval stage, or None."""
+    sid = str(stage_spec.get("id") or "")
+    step = str(stage_spec.get("step") or sid.split(":", 1)[-1])
+    for dlg in reversed(list_delegations(task, active_only=True)):
+        listed = _stage_ref_matches(sid, dlg.get("stages") or [])
+        if _stage_ref_matches(sid, dlg.get("exclude_stages") or []):
+            continue
+        if step in _EXPLICIT_ONLY_STEPS and not listed:
+            continue
+        if dlg.get("scope") == "all" or listed:
+            return dlg
+    return None
+
+
 def get_task_readiness(root: Path, task_id: str, *, now_utc: datetime | None = None) -> dict[str, Any]:
     """Compute ready stages, blocked stages, open questions, and completion eligibility."""
     snap = load_task(root, task_id)

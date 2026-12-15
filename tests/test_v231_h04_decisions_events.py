@@ -37,7 +37,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.fixtures_v231 import make_v1_v2_green_repo  # noqa: E402
+from tests.fixtures_v231 import make_v1_v2_green_repo, spec_discovery_record  # noqa: E402
 
 
 class H04DecisionsEventsTests(unittest.TestCase):
@@ -141,7 +141,12 @@ class H04DecisionsEventsTests(unittest.TestCase):
             kind="artifact",
             name="scope.json",
             data=json.dumps(
-                {"sources": ["app.py"], "scope": "daily fee cap", "acceptance_criteria": ["fee >= 0"]}
+                {
+                    "sources": ["app.py"],
+                    "scope": "daily fee cap",
+                    "acceptance_criteria": ["fee >= 0"],
+                    **spec_discovery_record(),
+                }
             ),
         )["ref"]
 
@@ -409,7 +414,14 @@ class H04DecisionsEventsTests(unittest.TestCase):
             task_id=tid,
             kind="artifact",
             name="scope.json",
-            data=json.dumps({"sources": ["app.py"], "scope": "cutoff", "acceptance_criteria": ["ok"]}),
+            data=json.dumps(
+                {
+                    "sources": ["app.py"],
+                    "scope": "cutoff",
+                    "acceptance_criteria": ["ok"],
+                    **spec_discovery_record(),
+                }
+            ),
         )["ref"]
         submit_checkpoint(
             repo, tid, stage="lifecycle:scope", artifact=scope_ref, approve=True, actor="rel_owner"

@@ -168,8 +168,27 @@ def make_stage_artifact(
             "scope": f"Structured stage output for {sid} ({tag})",
             "acceptance_criteria": ["unit tests pass"],
         }
+        if step == "scope":
+            payload.update(spec_discovery_record())
     ref = store.put(task_id=tid, kind="artifact", name=f"{sid}-{tag}.json", data=json.dumps(payload))["ref"]  # type: ignore[attr-defined]
     return ref, None, actor
+
+
+def spec_discovery_record() -> dict:
+    """Minimal dynamic spec-discovery record required on high-risk scope artifacts."""
+    return {
+        "coverage": [
+            {"dimension": "behaviour & rules", "status": "applies", "ref": "acceptance_criteria"},
+            {"dimension": "accessibility", "status": "not_applicable", "reason": "no user interface"},
+        ],
+        "gap_challenge": {
+            "by": "subagent",
+            "findings": [{"finding": "negative amounts unspecified", "disposition": "fixed"}],
+        },
+        "open_questions": [
+            {"question": "Rounding mode?", "default": "floor", "status": "default_accepted"},
+        ],
+    }
 
 
 def make_v1_v2_green_repo(base: Path, name: str = "green", *, v2: bool = False) -> Path:

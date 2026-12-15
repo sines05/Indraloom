@@ -496,6 +496,14 @@ def merge_configs_monotone(repo_data: dict | None, ext_data: dict | None) -> dic
     if all_wfs:
         merged["workflows"] = all_wfs
 
+    repo_rev = repo_data.get("review")
+    ext_rev = ext_data.get("review")
+    if isinstance(repo_rev, dict) or isinstance(ext_rev, dict):
+        # Monotone: the stricter review mode wins (human > auto > off).
+        rank = {"off": 0, "auto": 1, "human": 2}
+        cands = [r for r in (repo_rev, ext_rev) if isinstance(r, dict)]
+        merged["review"] = max(cands, key=lambda r: rank.get(r.get("mode", "auto"), 1))
+
     repo_ass = repo_data.get("assurance")
     ext_ass = ext_data.get("assurance")
     if isinstance(repo_ass, dict) or isinstance(ext_ass, dict):

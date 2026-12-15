@@ -1,7 +1,16 @@
 # Changelog
 
 All notable changes to Indraloom are documented here.
-Release `2.3.1` is verified locally on Linux (Python 3.13, Lean 4.16.0, Java 21 TLC, Z3 4.16.0, Node 22.23.2, Playwright Chrome/Chromium). Non-Linux CI runners (`macOS`/`Windows`) remain unverified locally.
+Release `2.3.2` is verified locally on Linux (Python 3.13, Lean 4.16.0, Java 21 TLC). Non-Linux CI runners (`macOS`/`Windows`) remain unverified locally.
+
+## [2.3.2] - 2026-12-15
+
+### Changed — lower-effort SDLC flow for agents
+- **Approval delegation:** `indraloom task delegate <id> --statement "<user words>"` records the user's verbatim delegation (revocable with `--revoke`). Agents may self-approve covered approval stages; checkpoints record `approval_basis` (`user` or `delegation:<id>`) and completion receipts list them. Release and operator-approval steps are never covered unless listed in `--stages`. Without a delegation, `task next` tells the agent to stop and present one consolidated summary.
+- **Dynamic spec discovery:** new capability guide `requirements.spec-discovery` — a broad menu of core, non-functional and domain dimensions that the agent selects from, extends, or marks not applicable. High/critical-risk scope artifacts must record agent-chosen coverage, a gap challenge with dispositions, and no unresolved questions; it never judges business correctness.
+- **Non-blocking code review:** `[review] mode = "auto" | "human" | "off"` (default `auto`). `auto` accepts a separate reviewer agent (`review record --level agent_independent`) or a signed human review, with a labelled `self_review` fallback; `off` records a waiver; `human` keeps signed reviews. Open blocking findings become repair work items. Receipts state the review level honestly.
+- **Bootstrap:** an empty `obligations` list after `indraloom init` no longer blocks `task route` / `task start`; `verify` stays `INCONCLUSIVE` until checks are bound.
+- **Skill:** spec-first flow, ask once with defaults, delegation rule, reviewer subagent, and "no task, no edits".
 
 ## [2.3.1] - 2026-12-15
 

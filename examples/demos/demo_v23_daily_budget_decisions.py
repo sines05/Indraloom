@@ -17,10 +17,23 @@ from indraloom.checkpoints import (
 )
 from indraloom.completion import audit_completion_receipt, evaluate_completion, finish_task
 from indraloom.core import _inputs, digest as core_digest, run
-from indraloom.decisions import raise_question, record_decision, record_rule_provenance
+from indraloom.decisions import raise_question, record_decision, record_delegation, record_rule_provenance
 from indraloom.integrate import hook_run
 from indraloom.storage import ExternalArtifactStore
 from indraloom.tasks import load_task, start_task
+
+# Dynamic spec-discovery record required on high-risk scope artifacts.
+_SPEC_DISCOVERY = {
+    "coverage": [
+        {"dimension": "money & time zones", "status": "applies", "ref": "decision on reset_timezone"},
+        {"dimension": "accessibility", "status": "not_applicable", "reason": "no user interface"},
+    ],
+    "gap_challenge": {
+        "by": "self",
+        "findings": [{"finding": "pending holds unspecified", "disposition": "question"}],
+    },
+    "open_questions": [{"question": "pending_hold_policy", "status": "answered"}],
+}
 
 
 def run_demo(workspace: Path | None = None) -> dict:
@@ -178,6 +191,15 @@ def _execute_demo(repo: Path) -> dict:
                 "decision_ref": dec1["decision_id"],
             }
         ],
+    )
+
+    # The product owner delegates stage approvals; the agent self-approves and the basis is recorded.
+    record_delegation(
+        repo,
+        tid,
+        statement="Approve everything appropriate for this task, including the release step.",
+        stages=["lifecycle:release"],
+        actor="coding-agent",
     )
 
     store = ExternalArtifactStore(repo)
@@ -344,6 +366,7 @@ def _execute_demo(repo: Path) -> dict:
                         "sources": ["budget.py", "test_budget.py"],
                         "scope": f"Daily budget transfer limits stage {sid}",
                         "acceptance_criteria": ["remaining_daily_budget(100, 50, 20) == 30"],
+                        **_SPEC_DISCOVERY,
                     }
                 ),
             )["ref"]
@@ -531,6 +554,7 @@ def _execute_demo(repo: Path) -> dict:
                         "sources": ["budget.py", "test_budget.py"],
                         "scope": f"Updated {sid} for revised pending_hold_policy=ignore_pending_holds",
                         "acceptance_criteria": ["remaining_daily_budget(100, 50, 20) == 50"],
+                        **_SPEC_DISCOVERY,
                     }
                 ),
             )["ref"]

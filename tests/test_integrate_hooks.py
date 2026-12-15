@@ -288,9 +288,9 @@ class IntegrateAndHookTests(unittest.TestCase):
         ag = integrate(self.root, "antigravity", write=True)
         self.assertTrue(ag["written"])
         gh = integrate(self.root, "github-actions", write=False)
-        self.assertIn("<POLICY_SHA256>", gh["files"][0]["content"])
+        self.assertRegex(gh["files"][0]["content"], r"--policy-pin [0-9a-f]{64}")
 
         code, res = self._run_antigravity_stop_cli({"terminationReason": "NO_TOOL_CALL", "executionNum": 0})
         self.assertEqual(code, 0)
         self.assertEqual(res["decision"], "continue")
-        self.assertIn("manifest.obligations", res["reason"])
+        self.assertIn("No checks configured", res["reason"])

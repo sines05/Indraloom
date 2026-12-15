@@ -486,6 +486,19 @@ class V231H01InstallerTests(unittest.TestCase):
         self.assertEqual(upd_res["installation"]["sidecar_path"], custom_sc)
         self.assertFalse((repo / "CLAUDE.local.md").exists())
 
+        # Update keeps installer ownership of files it created, so uninstall still removes them.
+        created = {mf["abs_path"] for mf in res["installation"]["managed_files"] if not mf["existed_before"]}
+        after = {
+            mf["abs_path"] for mf in upd_res["installation"]["managed_files"] if not mf["existed_before"]
+        }
+        self.assertTrue(created)
+        self.assertEqual(created, after)
+        un_prev = uninstall_integration(repo, install_id=res["install_id"])
+        self.assertEqual(un_prev["conflicts"], [])
+        un = uninstall_integration(repo, install_id=res["install_id"], preview_only=False)
+        self.assertEqual(un["conflicts"], [])
+        self.assertFalse(any(Path(p).exists() for p in created))
+
         # 2. Whole-file edit blocks update_integration, uninstall preserves file, and purge aborts on conflict
         repo_cur = self.td / "cursor_purge_abort"
         _init_repo(repo_cur)

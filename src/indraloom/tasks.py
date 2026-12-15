@@ -378,6 +378,26 @@ def _apply_event(state: dict[str, Any] | None, ev: dict[str, Any]) -> dict[str, 
         }
         snap["stage_states"] = stage_states
         snap["stale_checkpoints"] = [s for s in snap.get("stale_checkpoints", []) if s != stage]
+        if stage in (snap.get("review_blockers") or {}):
+            snap["review_blockers"] = {k: v for k, v in snap["review_blockers"].items() if k != stage}
+    elif etype == "delegation_recorded":
+        snap["delegations"] = [*snap.get("delegations", []), dict(payload["delegation"])]
+    elif etype == "delegation_revoked":
+        revoked = set(payload.get("delegation_ids") or [])
+        snap["delegations"] = [
+            {**d, "status": "revoked", "revoked_at": ev["timestamp"]}
+            if d.get("delegation_id") in revoked
+            else d
+            for d in snap.get("delegations", [])
+        ]
+    elif etype == "review_findings_blocked":
+        blockers = dict(snap.get("review_blockers") or {})
+        blockers[payload["stage"]] = {
+            "findings": list(payload.get("findings") or []),
+            "reviewers": list(payload.get("reviewers") or []),
+            "recorded_at": ev["timestamp"],
+        }
+        snap["review_blockers"] = blockers
     elif etype == "checkpoints_invalidated":
         inv_stages = list(payload.get("stages", []))
         stale = list(dict.fromkeys(list(snap.get("stale_checkpoints", [])) + inv_stages))

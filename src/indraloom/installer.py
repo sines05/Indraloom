@@ -3689,7 +3689,7 @@ def apply_integration(
                         "abs_path": str(ep),
                         "kind": ef["kind"],
                         "location": "external",
-                        "existed_before": existed,
+                        "existed_before": prev_existed_map.get(str(ep), existed),
                         "sha256": _sha256_bytes(out_bytes),
                         "mode": mode,
                     }

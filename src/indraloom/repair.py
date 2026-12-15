@@ -9,10 +9,10 @@ import shlex
 from typing import Any, Callable
 
 from .assurance.loop import run_cegis_loop
-from .config import load as load_config
+from .config import load as load_config, review_settings
 from .contracts import build_work_item, canon_digest
 from .core import _inputs, digest as core_digest
-from .decisions import check_rule_provenance_gate, list_questions
+from .decisions import check_rule_provenance_gate, delegation_covering, list_questions
 from .storage import locked_dir
 from .tasks import (
     _fmt_utc,
@@ -1194,6 +1194,43 @@ def build_repair_work_items(
             unlocks_count=max(1, _downstream_stage_count(stages, sid)),
         )
 
+    # 7. Open blocking review findings -> agent repair work (never a wait for a human)
+    for sid, blk in sorted((task.get("review_blockers") or {}).items()):
+        if sid in done_cps:
+            continue
+        n_open = len(blk.get("findings") or [])
+        _add_item(
+            work_item_id=f"wi-review-{sid}",
+            reason_code="failed_check",
+            failure_fingerprint=None,
+            source=sid,
+            blocker=f"Review of {sid!r} has {n_open} open blocking finding(s).",
+            stage=sid,
+            required_authority="agent",
+            next_action=(
+                f"Fix each open blocking finding, re-run `indraloom verify --task-id {task_id}`, then have the "
+                f"reviewer re-check and resubmit {sid!r} with every finding dispositioned."
+            ),
+            command=f"indraloom task next {task_id}",
+            failure_classification="review_finding",
+            evidence={
+                "findings": list(blk.get("findings") or [])[:10],
+                "reviewers": blk.get("reviewers") or [],
+            },
+            exit_criteria=[f"Review checkpoint for {sid!r} recorded with no open blocking findings"],
+            budget={
+                "fingerprint_attempts": 0,
+                "fingerprint_max": max_attempts_per_fingerprint,
+                "total_attempts": total_repair_count,
+                "total_max": max_total_repair_attempts,
+            },
+            unlocks_count=max(1, _downstream_stage_count(stages, sid)),
+        )
+
+    try:
+        review_mode = review_settings(root_res)["mode"]
+    except ValueError:
+        review_mode = "auto"
     has_verify_findings = any(
         isinstance(w.get("stage"), str)
         and w["stage"] == verify_stage
@@ -1210,6 +1247,10 @@ def build_repair_work_items(
             continue
         is_review = st.get("step") == "review" or st.get("capability") in ("review.diff", "design.review")
         is_approval = bool(st.get("approval"))
+        if is_approval and delegation_covering(task, st) is not None:
+            is_approval = False
+        if is_review and review_mode != "human":
+            is_review = False
         reason_code = "authority_gap" if (is_review or is_approval) else "pending_stage"
         req_auth = "maintainer" if is_review else ("human_user" if is_approval else "agent")
         _add_item(

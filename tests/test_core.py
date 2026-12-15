@@ -39,7 +39,7 @@ class Runtime(unittest.TestCase):
         self.assertTrue((self.root / "assurance/manifest.json").is_file())
         ins_code, ins_res = self.cli("inspect")
         self.assertEqual(ins_code, 0, ins_res)
-        self.assertIn("policy_error", ins_res)
+        self.assertNotIn("policy_error", ins_res)
         self.assertEqual(self.cli("init")[0], 2)
         self.assertEqual(self.cli("verify")[0], 2)
         self.configure(cmd(program="raise SystemExit(1)"))

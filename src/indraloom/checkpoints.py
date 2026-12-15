@@ -15,8 +15,10 @@ from typing import Any
 from .assurance.context import build_verification_context
 from .contracts import canon_digest, normalize_review_policy
 from .core import _inputs, changes, digest as core_digest, require_pass
+from .config import review_settings
 from .decisions import (
     check_rule_provenance_gate,
+    delegation_covering,
     get_rule_provenance,
     get_task_readiness,
     list_decisions,
@@ -31,6 +33,7 @@ from .storage import (
 from .tasks import (
     _read_events_unlocked,
     _task_dir,
+    append_task_event,
     check_rebind,
     completed_checkpoints,
     invalidate_task_checkpoints,
@@ -43,7 +46,7 @@ from .workflow import workflow as run_workflow, workflow_preview
 CHECKPOINT_SCHEMA = "indraloom.checkpoint/v1"
 REVIEW_APPROVAL_SCHEMA = "indraloom.review_approval/v1"
 DEFAULT_REVIEW_KEY_ENV = "INDRALOOM_REVIEW_SIGNING_KEY"
-RULE_VERSION = "2.3.1"
+RULE_VERSION = "2.3.2"
 
 _APPROVE_DECISIONS = frozenset({"approve", "approved"})
 _REJECT_DECISIONS = frozenset({"reject", "rejected", "changes_requested", "block", "blocked"})
@@ -98,6 +101,38 @@ _GENERIC_REVIEWER_NAMES = frozenset(
         "independent reviewer",
         "auto",
         "system",
+    }
+)
+
+# Actor names that identify a coding agent rather than a human user.
+_AGENT_ACTORS = frozenset(
+    {
+        "",
+        "agent",
+        "coding-agent",
+        "coding_agent",
+        "assistant",
+        "ai",
+        "llm",
+        "bot",
+        "model",
+        "self",
+        "auto",
+        "unknown",
+    }
+)
+AGENT_REVIEW_LEVELS = ("agent_independent", "self_review")
+_REVIEW_SCOPES = ("spec_review", "code_review", "no_change_implementation")
+_SETTLED_QUESTION_STATES = frozenset({"answered", "default_accepted"})
+_BLOCKING_SEVERITIES = frozenset({"blocking", "critical", "blocker", "high"})
+_OPEN_DISPOSITIONS = frozenset({"open", "unresolved", "pending", ""})
+# Reason codes that only mean "no review was supplied"; review mode 'off' waives exactly these.
+_REVIEW_ABSENCE_CODES = frozenset(
+    {
+        "missing_structured_review_findings",
+        "missing_independent_reviewer_identity",
+        "missing_explicit_review_approval",
+        "no_change_requires_independent_review",
     }
 )
 
@@ -746,12 +781,7 @@ def validate_independent_review(
                 disp = str(f.get("disposition") or f.get("status") or "").lower()
                 if not disp:
                     _add_fail("unaddressed_review_finding")
-                elif sev in ("blocking", "critical", "blocker", "high") and disp in (
-                    "open",
-                    "unresolved",
-                    "pending",
-                    "",
-                ):
+                elif sev in _BLOCKING_SEVERITIES and disp in _OPEN_DISPOSITIONS:
                     _add_fail("open_blocking_review_finding")
 
     # Also check declared author / decision / generic reviewer in caller-supplied review_identity
@@ -797,8 +827,42 @@ def validate_independent_review(
             if not has_art_dec:
                 _add_fail("missing_explicit_review_approval")
 
+    review_cfg = review_settings(root_res)
+    level = str((review_identity or {}).get("review_level") or "").strip()
+    if level and level not in ("human_signed", "waived", *AGENT_REVIEW_LEVELS):
+        _add_fail("invalid_review_level")
+    if review_cfg["mode"] == "off" and (not review_identity or level == "waived"):
+        # Waiver only excuses the absence of a review; spoofing, rejections and open findings still fail.
+        real_fails = [c for c in fail_reasons if c not in _REVIEW_ABSENCE_CODES]
+        if real_fails:
+            return "fail", real_fails, None
+        return (
+            "pass",
+            [],
+            {
+                "schema": REVIEW_APPROVAL_SCHEMA,
+                "review_level": "waived",
+                "review_scope": review_scope,
+                "waiver_reason": review_cfg["reason"],
+                "author": trusted_author,
+                "verified_reviewers": [],
+            },
+        )
     if fail_reasons:
         return "fail", fail_reasons, None
+    if level == "waived":
+        return "fail", ["review_waiver_not_permitted"], None
+    if level in AGENT_REVIEW_LEVELS:
+        return _validate_agent_review(
+            root_res,
+            task,
+            stage_spec,
+            review_identity=review_identity or {},
+            review_scope=review_scope,
+            review_mode=review_cfg["mode"],
+            trusted_author=trusted_author,
+            dependency_checkpoints=dependency_checkpoints,
+        )
 
     # 2. Require trusted reviewer channel (artifact metadata alone is NEVER sufficient for approval).
     if not isinstance(review_identity, dict) or not review_identity:
@@ -940,7 +1004,135 @@ def validate_independent_review(
     canon_rev_id["artifact_digest"] = primary_sha
     canon_rev_id["policy_digest"] = str(task.get("policy_digest") or "")
     canon_rev_id["verified_reviewers"] = verified_reviewers
+    canon_rev_id["review_level"] = "human_signed"
     return "pass", [], canon_rev_id
+
+
+def _validate_agent_review(
+    root_res: Path,
+    task: dict[str, Any],
+    stage_spec: dict[str, Any],
+    *,
+    review_identity: dict[str, Any],
+    review_scope: str,
+    review_mode: str,
+    trusted_author: str,
+    dependency_checkpoints: dict[str, Any] | None,
+) -> tuple[str, list[str], dict[str, Any] | None]:
+    """Validate an unsigned agent review (agent_independent or self_review) bound to the live target digest."""
+    level = str(review_identity["review_level"])
+    if review_mode == "human":
+        return "fail", ["agent_review_not_accepted_in_human_mode"], None
+    revs = _extract_reviewers(review_identity)
+    if level == "agent_independent" and not revs:
+        return "fail", ["missing_independent_reviewer_identity"], None
+    if level == "self_review":
+        if revs:
+            return "fail", ["self_review_must_not_name_independent_reviewer"], None
+        reason = review_identity.get("self_review_reason")
+        if task.get("risk") in ("high", "critical") and not (isinstance(reason, str) and reason.strip()):
+            return "fail", ["self_review_requires_no_subagent_reason"], None
+    if not isinstance(review_identity.get("findings"), list):
+        return "fail", ["missing_structured_review_findings"], None
+
+    stage_id = str(stage_spec.get("id") or stage_spec.get("step") or "")
+    r_tgt = review_identity.get("target_digest")
+    if not all(
+        isinstance(review_identity.get(k), str) and review_identity[k].strip()
+        for k in ("task_id", "stage", "review_scope", "target_digest")
+    ):
+        return "fail", ["missing_review_binding_fields"], None
+    if review_identity["task_id"] != task["task_id"]:
+        return "fail", ["review_task_mismatch"], None
+    if int(review_identity.get("attempt", task.get("attempt", 1))) != int(task.get("attempt", 1)):
+        return "fail", ["review_attempt_mismatch"], None
+    if review_identity["stage"] != stage_id:
+        return "fail", ["review_stage_mismatch"], None
+    if review_identity["review_scope"] != review_scope:
+        return "fail", ["review_scope_mismatch"], None
+    _, _, allowed_tgts = _compute_review_targets(
+        root_res,
+        task,
+        stage_spec,
+        review_scope,
+        dependency_checkpoints=dependency_checkpoints,
+        rev_meta={"spec_ref": review_identity["spec_ref"]} if review_identity.get("spec_ref") else None,
+    )
+    if r_tgt not in allowed_tgts:
+        code = (
+            "review_target_digest_mismatch"
+            if review_scope == "spec_review"
+            else "review_diff_digest_mismatch"
+        )
+        return "stale", [code], None
+
+    canon = dict(review_identity)
+    canon.setdefault("schema", REVIEW_APPROVAL_SCHEMA)
+    canon["author"] = str(review_identity.get("author") or trusted_author)
+    canon["verified_reviewers"] = [{"id": r["id"], "authority": "agent_reviewer"} for r in revs]
+    return "pass", [], canon
+
+
+def build_agent_review(
+    root: Path,
+    task_id: str,
+    *,
+    stage: str,
+    findings: list[dict[str, Any]],
+    level: str = "agent_independent",
+    reviewer: str | None = None,
+    decision: str = "approve",
+    self_review_reason: str | None = None,
+    review_scope: str | None = None,
+    spec_ref: str | None = None,
+    workflow_name: str | None = None,
+) -> dict[str, Any]:
+    """Build an unsigned agent review record bound to the current review target digest."""
+    if level not in AGENT_REVIEW_LEVELS:
+        raise ValueError(f"Invalid agent review level {level!r}; expected {AGENT_REVIEW_LEVELS}")
+    root_res = Path(root).resolve()
+    task = load_task(root_res, task_id)
+    stage_id, stage_spec = _resolve_stage_spec(task, stage, workflow=workflow_name)
+    role = _stage_role(stage_spec)
+    eff_scope = review_scope or ("no_change_implementation" if role == "implementation" else role)
+    if eff_scope not in _REVIEW_SCOPES:
+        raise ValueError(f"Unsupported review_scope {eff_scope!r}")
+    _, target, _ = _compute_review_targets(
+        root_res, task, stage_spec, eff_scope, rev_meta={"spec_ref": spec_ref} if spec_ref else None
+    )
+    rec: dict[str, Any] = {
+        "schema": REVIEW_APPROVAL_SCHEMA,
+        "review_level": level,
+        "task_id": task_id,
+        "attempt": int(task.get("attempt", 1)),
+        "stage": stage_id,
+        "review_scope": eff_scope,
+        "target_digest": target,
+        "decision": decision,
+        "findings": list(findings),
+    }
+    if level == "agent_independent":
+        rec["reviewer"] = str(reviewer or "").strip()
+    if self_review_reason:
+        rec["self_review_reason"] = self_review_reason
+    if spec_ref:
+        rec["spec_ref"] = spec_ref
+    return rec
+
+
+def _open_blocking_findings(*sources: dict[str, Any] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for src in sources:
+        if not isinstance(src, dict) or not isinstance(src.get("findings"), list):
+            continue
+        for f in src["findings"]:
+            if not isinstance(f, dict):
+                continue
+            sev = str(f.get("severity") or "").lower()
+            disp = str(f.get("disposition") or f.get("status") or "").lower()
+            if sev in _BLOCKING_SEVERITIES and disp in _OPEN_DISPOSITIONS and f not in out:
+                out.append(f)
+    return out
 
 
 def _validate_review_metadata(
@@ -1183,6 +1375,128 @@ def compile_stage_inputs(
     }
 
 
+def approval_basis(
+    task: dict[str, Any], stage_spec: dict[str, Any], *, approve: bool, actor: str | None
+) -> tuple[str | None, str | None]:
+    """Return (approval_basis, failure_code) for an approval stage.
+
+    Basis is `user` for an explicit approval by a named (non-agent) actor, or `delegation:<id>`
+    when an active user delegation covers the stage.
+    """
+    if not approve:
+        return None, "stage_requires_approval"
+    if str(actor or "").strip().lower() not in _AGENT_ACTORS:
+        return "user", None
+    dlg = delegation_covering(task, stage_spec)
+    if dlg is None:
+        return None, "stage_requires_user_approval_or_delegation"
+    return f"delegation:{dlg['delegation_id']}", None
+
+
+_DIMENSION_STATUS_RE = re.compile(
+    r"^[-*]\s*(?P<dim>[^:]+?)\s*:\s*(?P<status>applies|not[_ -]applicable)\b\s*[-:(]*\s*(?P<detail>.*?)\)?\s*$",
+    re.I,
+)
+
+
+def _markdown_heading_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m_head = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if m_head:
+            current = re.sub(r"[^a-z0-9]+", "_", m_head.group(1).lower()).strip("_")
+            sections.setdefault(current, [])
+        elif line and current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def _section(sections: dict[str, list[str]], *words: str) -> list[str] | None:
+    for key, body in sections.items():
+        if any(w in key for w in words):
+            return body
+    return None
+
+
+def spec_discovery_gaps(primary_text: str, primary_json: dict[str, Any] | None) -> list[str]:
+    """Check the scope artifact records dynamic coverage, a gap challenge, and settled questions.
+
+    The dimension list is chosen by the agent (see `indraloom show requirements.spec-discovery`);
+    this only checks the record is complete, never business correctness.
+    """
+    gaps: list[str] = []
+    coverage: list[dict[str, str]] = []
+    challenge_by: str | None = None
+    findings: list[dict[str, Any]] = []
+    questions: list[dict[str, Any]] = []
+    if primary_json is not None:
+        for item in primary_json.get("coverage") or []:
+            if isinstance(item, dict):
+                coverage.append(
+                    {
+                        "dimension": str(item.get("dimension") or "").strip(),
+                        "status": str(item.get("status") or "").strip().lower(),
+                        "detail": str(
+                            item.get("ref") or item.get("detail") or item.get("reason") or ""
+                        ).strip(),
+                    }
+                )
+        chal = primary_json.get("gap_challenge")
+        if isinstance(chal, dict):
+            challenge_by = str(chal.get("by") or "").strip().lower()
+            findings = [f for f in chal.get("findings") or [] if isinstance(f, dict)]
+            if not isinstance(chal.get("findings"), list):
+                gaps.append("spec_gap_challenge_missing_findings")
+        questions = [q for q in primary_json.get("open_questions") or [] if isinstance(q, dict)]
+    else:
+        sections = _markdown_heading_sections(primary_text)
+        for line in _section(sections, "coverage") or []:
+            m = _DIMENSION_STATUS_RE.match(line)
+            if m:
+                coverage.append(
+                    {
+                        "dimension": m["dim"].strip(),
+                        "status": "applies" if m["status"].lower() == "applies" else "not_applicable",
+                        "detail": m["detail"].strip(),
+                    }
+                )
+        chal_lines = _section(sections, "gap_challenge")
+        if chal_lines is not None:
+            for line in chal_lines:
+                m_by = re.match(r"^(?:[-*]\s*)?by\s*:\s*(\S+)", line, re.I)
+                if m_by:
+                    challenge_by = m_by.group(1).lower()
+                elif line.startswith(("-", "*")):
+                    m_disp = re.search(r"disposition\s*:\s*(\S+)", line, re.I)
+                    findings.append({"finding": line, "disposition": m_disp.group(1) if m_disp else ""})
+        for line in _section(sections, "open_question") or []:
+            if line.startswith(("-", "*")):
+                m_st = re.search(r"status\s*:\s*(\S+)", line, re.I)
+                questions.append({"question": line, "status": m_st.group(1) if m_st else ""})
+
+    if not coverage:
+        gaps.append("spec_coverage_missing")
+    else:
+        for c in coverage:
+            if not c["dimension"] or c["status"] not in ("applies", "not_applicable") or not c["detail"]:
+                gaps.append(f"spec_coverage_incomplete:{c['dimension'] or '?'}")
+        if not any(c["status"] == "applies" for c in coverage):
+            gaps.append("spec_coverage_no_applicable_dimension")
+    if challenge_by not in ("subagent", "self"):
+        gaps.append("spec_gap_challenge_missing")
+    for f in findings:
+        if not str(f.get("disposition") or "").strip():
+            gaps.append("spec_gap_finding_without_disposition")
+            break
+    for q in questions:
+        if str(q.get("status") or "").strip().lower().rstrip(".,;") not in _SETTLED_QUESTION_STATES:
+            gaps.append("spec_open_question_unresolved")
+            break
+    return gaps
+
+
 def _has_distinct_role_binding(
     raw: bytes, primary_json: dict[str, Any] | None, stage_id: str, stage_role: str
 ) -> bool:
@@ -1415,6 +1729,10 @@ def _validate_stage_quality_with_review(
             ok_prov, prov_reasons = check_rule_provenance_gate(root_res, task_id)
             if not ok_prov:
                 return "fail", prov_reasons, None, None
+            if task.get("risk") in ("high", "critical"):
+                spec_gaps = spec_discovery_gaps(primary_text, primary_json)
+                if spec_gaps:
+                    return "fail", spec_gaps, None, None
 
     # Implementation stage
     elif role == "implementation":
@@ -1483,8 +1801,9 @@ def _validate_stage_quality_with_review(
 
     # Delivery / Approval checks
     if stage_spec.get("approval"):
-        if not approve:
-            return "fail", ["stage_requires_approval"], verified_rev_scope, None
+        _, basis_fail = approval_basis(task, stage_spec, approve=approve, actor=actor)
+        if basis_fail:
+            return "fail", [basis_fail], verified_rev_scope, None
         risk = task.get("risk", "low")
         deliv = task.get("route", {}).get("deliverable", "patch_ready")
         if (
@@ -1633,8 +1952,27 @@ def submit_checkpoint(
         actor=actor,
     )
     if verdict != "pass":
+        if "open_blocking_review_finding" in reason_codes:
+            _record_review_blockers(root_res, task, stage, review_identity, all_refs, actor)
         raise ValueError(f"Checkpoint rejected for {stage!r} ({verdict}: {', '.join(reason_codes)})")
     eff_review_identity = canon_review_id if canon_review_id is not None else review_identity
+    basis = (
+        approval_basis(task, stage_spec, approve=approve, actor=actor)[0]
+        if stage_spec.get("approval")
+        else None
+    )
+    advisories: list[str] = []
+    if (stage_spec.get("step") == "scope" or stage == "lifecycle:scope") and task.get("risk") not in (
+        "high",
+        "critical",
+    ):
+        _, _, raw_scope, _ = _resolve_artifact_content(root_res, task_id, all_refs[0])
+        advisories = [
+            f"advisory:{g}"
+            for g in spec_discovery_gaps(
+                raw_scope.decode("utf-8", errors="replace"), _try_parse_json(raw_scope)
+            )
+        ]
 
     art_digests: dict[str, str] = {}
     for ref in all_refs:
@@ -1707,6 +2045,12 @@ def submit_checkpoint(
         "verdict": verdict,
         "reason_codes": reason_codes,
     }
+    if basis is not None:
+        cp_body["approval_basis"] = basis
+    if isinstance(eff_review_identity, dict) and eff_review_identity.get("review_level"):
+        cp_body["review_level"] = eff_review_identity["review_level"]
+    if advisories:
+        cp_body["advisories"] = advisories
     cp_record = {**cp_body, "checkpoint_digest": _canon_digest(CHECKPOINT_SCHEMA, cp_body)}
 
     # Event-first persistence: commit checkpoint_recorded to events.jsonl & rebuild projections atomically
@@ -1744,6 +2088,34 @@ def submit_checkpoint(
     if post_reclass["escalated"]:
         updated = reclassify_task_session(root_res, task_id)
     return {"checkpoint": cp_record, "task": updated}
+
+
+def _record_review_blockers(
+    root_res: Path,
+    task: dict[str, Any],
+    stage: str,
+    review_identity: dict[str, Any] | None,
+    artifact_refs: list[str],
+    actor: str,
+) -> None:
+    """Persist open blocking review findings so they surface as repair work items, not a human wait."""
+    primary_json: dict[str, Any] | None = None
+    try:
+        _, _, raw, _ = _resolve_artifact_content(root_res, task["task_id"], artifact_refs[0])
+        primary_json = _try_parse_json(raw)
+    except (OSError, ValueError):
+        pass
+    findings = _open_blocking_findings(review_identity, primary_json)
+    reviewers = [r["id"] for r in _extract_reviewers(review_identity or {})]
+    append_task_event(
+        root_res,
+        task["task_id"],
+        event_type="review_findings_blocked",
+        actor=actor,
+        authority="agent",
+        payload={"stage": stage, "findings": findings, "reviewers": reviewers},
+        reason=f"Review of {stage!r} has {len(findings)} open blocking finding(s)",
+    )
 
 
 def load_stage_checkpoint(root: Path, task_id: str, stage: str) -> dict[str, Any] | None:

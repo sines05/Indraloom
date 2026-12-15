@@ -564,11 +564,24 @@ def finish_task(
 
         if ev is not None and ev["completion"] == "granted":
             stage_digests: dict[str, str] = {}
+            approvals: list[dict[str, str]] = []
+            reviews: list[dict[str, Any]] = []
             done_cps = completed_checkpoints(task)
             for st_id in task["route"]["required_stages"]:
                 cp_rec = load_stage_checkpoint(root_res, task_id, st_id)
                 if cp_rec is not None:
                     stage_digests[st_id] = str(cp_rec["checkpoint_digest"])
+                    if cp_rec.get("approval_basis"):
+                        approvals.append({"stage": st_id, "basis": str(cp_rec["approval_basis"])})
+                    if cp_rec.get("review_level"):
+                        rev_entry: dict[str, Any] = {"stage": st_id, "level": str(cp_rec["review_level"])}
+                        rid = cp_rec.get("review_identity") or {}
+                        if rid.get("waiver_reason"):
+                            rev_entry["waiver_reason"] = rid["waiver_reason"]
+                        reviewers = [r.get("id") for r in rid.get("verified_reviewers") or []]
+                        if reviewers:
+                            rev_entry["reviewers"] = reviewers
+                        reviews.append(rev_entry)
                 elif st_id in done_cps:
                     stage_digests[st_id] = str(done_cps[st_id]["sha256"])
 
@@ -619,6 +632,9 @@ def finish_task(
                 "stage_digests": stage_digests,
                 "evidence_digests": dict(ev.get("_evidence_digests") or {}),
                 "decision_refs": dec_refs,
+                "approvals": approvals,
+                "auto_approved_stages": [a for a in approvals if a["basis"].startswith("delegation:")],
+                "reviews": reviews,
                 "technical_verdict": ev["technical_verdict"],
                 "workflow_status": "completed",
                 "completion": "granted",

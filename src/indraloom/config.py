@@ -150,6 +150,34 @@ def validate_check(name: str, c: dict) -> list[str]:
     return strings(c.get("needs", []), name + ".needs", True)
 
 
+REVIEW_MODES = ("auto", "human", "off")
+
+
+def _validate_review(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("[review] must be a TOML table")
+    extra = set(raw) - {"mode", "reason"}
+    if extra:
+        raise ValueError(f"Unknown [review] fields: {sorted(extra)}")
+    mode = raw.get("mode", "auto")
+    if mode not in REVIEW_MODES:
+        raise ValueError(f"[review].mode must be one of {REVIEW_MODES}, got {mode!r}")
+    reason = raw.get("reason")
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise ValueError("[review].reason must be a nonblank string")
+    if mode == "off" and reason is None:
+        reason = "Code review disabled by [review] mode = 'off' in indraloom.toml"
+    return {"mode": mode, "reason": reason}
+
+
+def review_settings(root: Path) -> dict:
+    """Return the validated [review] settings; default mode is 'auto' when unset or unconfigured."""
+    from .workflow import _read_workflow_config
+
+    raw = _read_workflow_config(Path(root).resolve()).get("review")
+    return _validate_review(raw) if raw is not None else {"mode": "auto", "reason": None}
+
+
 def load(root: Path) -> dict:
     from .storage import external_config_file, is_external_runtime, merge_configs_monotone
 
@@ -166,7 +194,9 @@ def load(root: Path) -> dict:
     ver = data.get("version")
     if type(ver) is not int or ver not in (1, 2):
         raise ValueError(f"Expected version = 1 or 2, got {ver!r}")
-    allowed_top = {"version", "checks", "contracts", "workflows"} | ({"assurance"} if ver == 2 else set())
+    allowed_top = {"version", "checks", "contracts", "workflows", "review"} | (
+        {"assurance"} if ver == 2 else set()
+    )
     unexpected = set(data) - allowed_top
     if unexpected:
         raise ValueError(f"Unknown top-level keys for version = {ver}: {sorted(unexpected)}")
@@ -199,6 +229,9 @@ def load(root: Path) -> dict:
         missing = set(strings(c.get("require"), name + ".require")) - checks.keys()
         if missing:
             raise ValueError(f"{name}: missing checks {sorted(missing)}")
+
+    if "review" in data:
+        groups["review"] = _validate_review(data["review"])
 
     if ver == 2 and "assurance" in data:
         ass_raw = data["assurance"]

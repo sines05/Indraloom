@@ -175,6 +175,19 @@ def parser():
     rev_sign.add_argument("--target-digest", default=None)
     rev_sign.add_argument("--spec-ref", default=None)
     rev_sign.add_argument("--workflow", default=None)
+    rev_rec = rev_sub.add_parser(
+        "record", help="build an unsigned agent review record (agent_independent or self_review)"
+    )
+    rev_rec.add_argument("--task-id", required=True)
+    rev_rec.add_argument("--stage", required=True)
+    rev_rec.add_argument("--level", choices=["agent_independent", "self_review"], default="agent_independent")
+    rev_rec.add_argument("--reviewer", default=None, help="reviewer subagent id (agent_independent)")
+    rev_rec.add_argument("--findings", required=True, help="JSON array string or path to findings JSON")
+    rev_rec.add_argument("--decision", default="approve")
+    rev_rec.add_argument("--self-review-reason", default=None)
+    rev_rec.add_argument("--review-scope", default=None)
+    rev_rec.add_argument("--spec-ref", default=None)
+    rev_rec.add_argument("--workflow", default=None)
     commands.add_parser("bench", help="evaluate command variants with an offline oracle").add_argument(
         "manifest", type=Path
     )
@@ -382,6 +395,18 @@ def parser():
     task_rules.add_argument("--actor", default="agent")
     task_rules.add_argument("--demo-mode", action="store_true")
     task_rules.add_argument("--request-id", default=None)
+    tdl = tsk_sub.add_parser(
+        "delegate", help="record (or --revoke) the user's delegation of stage approvals to the agent"
+    )
+    tdl.add_argument("task_id", nargs="?", default=None)
+    tdl.add_argument("--statement", default=None, help="the user's verbatim delegation words")
+    tdl.add_argument("--scope", choices=["all", "stages"], default="all")
+    tdl.add_argument("--stages", default="", help="comma-separated stage ids (scope=stages or release)")
+    tdl.add_argument("--exclude-stages", default="", help="comma-separated stage ids never delegated")
+    tdl.add_argument("--revoke", action="store_true")
+    tdl.add_argument("--delegation-id", default=None, help="revoke only this delegation")
+    tdl.add_argument("--actor", default="agent")
+    tdl.add_argument("--request-id", default=None)
     tp = tsk_sub.add_parser("pause", help="pause a task session")
     tp.add_argument("task_id")
     tp.add_argument("--reason", default="")
@@ -971,6 +996,27 @@ def dispatch(a):
                 spec_ref=a.spec_ref,
                 workflow_name=a.workflow,
             )
+        if a.review_action == "record":
+            from .checkpoints import build_agent_review
+
+            raw_f = a.findings
+            f_path = Path(raw_f) if Path(raw_f).is_absolute() else (root / raw_f)
+            findings = json.loads(f_path.read_text(encoding="utf-8") if f_path.is_file() else raw_f)
+            if not isinstance(findings, list):
+                raise ValueError("--findings must decode to a JSON array")
+            return build_agent_review(
+                root,
+                a.task_id,
+                stage=a.stage,
+                findings=findings,
+                level=a.level,
+                reviewer=a.reviewer,
+                decision=a.decision,
+                self_review_reason=a.self_review_reason,
+                review_scope=a.review_scope,
+                spec_ref=a.spec_ref,
+                workflow_name=a.workflow,
+            )
     if cmd == "workflow":
         if a.action == "list":
             return {"workflows": list_workflows(root)}
@@ -1202,6 +1248,7 @@ def dispatch(a):
                 "failure_classifications": ev.get("failure_classifications", []),
                 "repair_budget": task_obj.get("repair_budget_state") or {},
                 "repair_work_items": rep_items,
+                "delegations": task_obj.get("delegations", []),
                 "task": task_obj,
             }
         if act == "next":
@@ -1327,6 +1374,26 @@ def dispatch(a):
                 unresolved_parts=a.unresolved_part or None,
                 affected_requirements=a.affected_req or None,
                 affected_tests=a.affected_test or None,
+                request_id=a.request_id,
+            )
+        if act == "delegate":
+            from .decisions import record_delegation, revoke_delegation
+
+            task_obj = resolve_task(root, a.task_id)
+            if a.revoke:
+                return revoke_delegation(
+                    root, task_obj["task_id"], delegation_id=a.delegation_id, actor=a.actor
+                )
+            if not a.statement:
+                raise ValueError("--statement with the user's verbatim words is required")
+            return record_delegation(
+                root,
+                task_obj["task_id"],
+                statement=a.statement,
+                scope=a.scope,
+                stages=[s for s in a.stages.split(",") if s.strip()],
+                exclude_stages=[s for s in a.exclude_stages.split(",") if s.strip()],
+                actor=a.actor,
                 request_id=a.request_id,
             )
         if act == "pause":

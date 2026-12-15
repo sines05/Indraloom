@@ -249,7 +249,9 @@ def task_handoff(
     if level is not None and level not in _GUIDANCE_LEVELS:
         raise ValueError(f"Expected guidance level in {_GUIDANCE_LEVELS}")
 
-    from .decisions import get_task_readiness, list_questions
+    from .checkpoints import _stage_role
+    from .config import review_settings
+    from .decisions import delegation_covering, get_task_readiness, list_delegations, list_questions
     from .repair import build_repair_work_items
     from .tasks import check_rebind, completed_checkpoints, resolve_task
 
@@ -312,18 +314,42 @@ def task_handoff(
             required_artifacts = list(guide.get("outputs", []))
             acceptance = list(guide.get("checks", []))
             skill_refs.append(f"capability:{guide['id']}")
-        if stage_spec.get("approval"):
+        complete_cmd = (
+            f"indraloom workflow complete {stage_spec['workflow']} --step {stage_spec['step']} "
+            f"--task-id {tid} --artifact <ref>"
+        )
+        dlg = delegation_covering(task, stage_spec) if stage_spec.get("approval") else None
+        if dlg is not None:
+            complete_cmd += " --approve"
+            gates.append(
+                f"Approval delegated by the user ({dlg['delegation_id']}: {dlg['statement']!r}). "
+                f"Self-approve with `{complete_cmd}`; the checkpoint records approval_basis "
+                f"delegation:{dlg['delegation_id']}."
+            )
+        elif stage_spec.get("approval"):
             authority = "human_user"
-            gates.append("Explicit human/independent approval required to complete this stage.")
+            gates.append(
+                "User approval required. Stop and present ONE consolidated summary (scope, settled rules, "
+                "defaults chosen, open questions); ask the user to approve, or to delegate approvals "
+                f'(`indraloom task delegate {tid} --statement "<user\'s words>"`). Do not write code first.'
+            )
+        if _stage_role(stage_spec) in ("code_review", "spec_review"):
+            mode = review_settings(root_res)["mode"]
+            if mode == "human":
+                gates.append(
+                    "Review mode 'human': requires a signed independent review (`indraloom review sign`)."
+                )
+            elif mode == "auto":
+                gates.append(
+                    "Spawn a separate read-only reviewer subagent; record its findings with dispositions as "
+                    "review_level agent_independent (or self_review, labelled, if subagents are unavailable)."
+                )
         if stage_spec.get("verified") or stage_spec.get("capability") == "verification.evidence":
             gates.append(f"Requires fresh full-run passing report via `indraloom verify --task-id {tid}`.")
             missing_evidence.append("fresh_full_verification_report")
             next_command = f"indraloom verify --task-id {tid}"
         else:
-            next_command = (
-                f"indraloom workflow complete {stage_spec['workflow']} --step {stage_spec['step']} "
-                f"--task-id {tid} --artifact <ref>"
-            )
+            next_command = complete_cmd
 
     work_items = build_repair_work_items(root_res, tid)
     repair_budget = work_items[0]["budget"] if work_items else (task.get("repair_budget_state") or {})
@@ -333,7 +359,8 @@ def task_handoff(
         and not any(q.get("severity") in ("blocking", "critical") for q in open_qs)
     ):
         top_item = work_items[0]
-        if top_item.get("command"):
+        # A work item that just points back to `task next` must not replace the stage command.
+        if top_item.get("command") and not str(top_item["command"]).startswith("indraloom task next"):
             next_command = str(top_item["command"])
         if task.get("status") in ("repair_required", "blocked"):
             why = top_item.get("blocker") or why
@@ -401,6 +428,10 @@ def task_handoff(
                 "remaining_unknowns": q.get("remaining_unknowns", []),
             }
             for q in open_qs
+        ],
+        "delegations": [
+            {k: d[k] for k in ("delegation_id", "statement", "scope", "stages", "exclude_stages")}
+            for d in list_delegations(task, active_only=True)
         ],
         "skill_refs": skill_refs,
         "next_command": next_command,

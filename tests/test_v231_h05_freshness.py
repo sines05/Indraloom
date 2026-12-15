@@ -26,7 +26,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.fixtures_v231 import make_v1_v2_green_repo  # noqa: E402
+from tests.fixtures_v231 import make_v1_v2_green_repo, spec_discovery_record  # noqa: E402
 
 
 class H05StageRoleFreshnessTests(unittest.TestCase):
@@ -204,6 +204,7 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
                     "sources": ["docs/invariants.md"],
                     "scope": "Clamp negative amounts to 0 in compute_fee",
                     "acceptance_criteria": ["compute_fee(-5) == 0", "compute_fee(1000) == 50"],
+                    **spec_discovery_record(),
                 }
             ),
         )["ref"]
