@@ -575,17 +575,42 @@ class V23InstallerHostsTests(unittest.TestCase):
         self.assertNotIn("? CLAUDE.local.md", _porcelain(repo2))
 
     def test_real_host_cli_probe_and_launcher_smoke_plus_mock_uninstalled(self) -> None:
+        # Check real host detection, including missing clients on clean CI runners.
+        real = probe_host_capabilities()
+        self.assertEqual(real["schema"], "indraloom.host_capabilities/v1")
+        cli_dir = self.td / "host-clis"
+        cli_dir.mkdir()
+        for host, binary, flags in (
+            ("claude-code", "claude", "--append-system-prompt-file --mcp-config --settings"),
+            ("gemini-cli", "gemini", "--help"),
+            ("prime-agent", "prime-agent", "--skill --cwd"),
+        ):
+            if shutil.which(binary):
+                self.assertTrue(real["hosts"][host]["installed"])
+                continue
+            self.assertFalse(real["hosts"][host]["installed"])
+            self.assertEqual(real["hosts"][host]["capability_level"], "manual_required")
+            # Exercise launcher argument forwarding without installing third-party clients.
+            path = cli_dir / binary
+            path.write_text(
+                '#!/bin/sh\ncase " $* " in\n'
+                f'  *" --help "*) echo "{flags}" ;;\n'
+                '  *" --version "*) echo "fixture 1.0.0" ;;\n'
+                "  *) exit 64 ;;\nesac\n"
+            )
+            path.chmod(0o700)
+        old_path = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        os.environ["PATH"] = os.pathsep.join([str(cli_dir), old_path])
         caps = probe_host_capabilities()
-        self.assertEqual(caps["schema"], "indraloom.host_capabilities/v1")
 
-        # Real binaries expected in PATH for this environment: claude, gemini, prime-agent
         for host_name, binary in (
             ("claude-code", "claude"),
             ("gemini-cli", "gemini"),
             ("prime-agent", "prime-agent"),
         ):
             found = shutil.which(binary)
-            self.assertIsNotNone(found, f"Expected real {binary} binary in PATH")
+            self.assertIsNotNone(found, f"Missing host or launcher fixture: {binary}")
             hc = caps["hosts"][host_name]
             self.assertTrue(hc["installed"])
             self.assertTrue(hc["version"])

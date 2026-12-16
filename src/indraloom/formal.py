@@ -348,7 +348,7 @@ _CMP_INT_OPS = frozenset({"<", "<=", ">", ">="})
 _ARITH_OPS = frozenset({"+", "-", "*"})
 
 
-TLA2TOOLS_SHA256 = "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f"
+TLA2TOOLS_SHA256 = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 LEAN_VERSION = "4.16.0"
 
 

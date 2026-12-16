@@ -314,7 +314,7 @@ def capability_matrix() -> list[dict]:
             "capability": "formal-tlc",
             "adapters": ["tlc"],
             "tools": ["tlc", "java", "tla2tools.jar"],
-            "pinned_version": "2.19",
+            "pinned_version": "2026.12.16.022133",
             "supported_os": ["linux", "macos", "windows"],
             "supported_stacks": ["formal", "any"],
             "install_command": "indraloom setup --full --apply (installs SHA-256 verified tla2tools.jar to user data dir; requires Java 11+)",

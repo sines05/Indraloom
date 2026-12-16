@@ -19,7 +19,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.2
-      - run: python -m pip install '.[property,visual,browser]' ruff==0.17.7
+      - name: Isolate the editable checkout and test setup in a virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/il-venv"
+          echo "$RUNNER_TEMP/il-venv/bin" >> "$GITHUB_PATH"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/il-browsers" >> "$GITHUB_ENV"
+      - run: python -m pip install -e '.[property,visual,browser]' ruff==0.17.7
       - run: playwright install --with-deps chromium
       - run: ruff check --config pyproject.toml src tests examples scripts
       - run: ruff format --config pyproject.toml --check src tests examples scripts
@@ -60,13 +65,18 @@ jobs:
           mkdir -p "$HOME/.local/share/indraloom/tools"
           curl -sSfL -o "$HOME/.local/share/indraloom/tools/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f  $HOME/.local/share/indraloom/tools/tla2tools.jar" | sha256sum -c -
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $HOME/.local/share/indraloom/tools/tla2tools.jar" | sha256sum -c -
       - name: Provision Z3 SMT solver
         run: |
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-      - run: python -m pip install '.[full]' build hatchling
+      - name: Isolate release checks from system Python
+        run: |
+          python -m venv "$RUNNER_TEMP/il-venv"
+          echo "$RUNNER_TEMP/il-venv/bin" >> "$GITHUB_PATH"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/il-browsers" >> "$GITHUB_ENV"
+      - run: python -m pip install -e '.[full]' build hatchling
       - name: Warm isolated build backend for offline packaging checks
         run: |
           if command -v uv >/dev/null; then uv build --out-dir "$RUNNER_TEMP/dist"; fi

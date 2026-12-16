@@ -45,7 +45,7 @@ _FORBIDDEN_ELEVATION = frozenset({"sudo", "su", "doas", "pkexec"})
 
 PINNED_ARTIFACTS: dict[str, dict[str, str]] = {
     "tla2tools": {
-        "version": "2.19",
+        "version": "2026.12.16.022133",
         "filename": "tla2tools.jar",
         "url": "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
         "sha256": TLA2TOOLS_SHA256,
