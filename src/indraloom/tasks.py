@@ -887,7 +887,9 @@ def create_task(
             if enf_rank[policy["enforcement"]] > enf_rank[mode]:
                 mode = policy["enforcement"]
 
-    inputs_digest = core_digest(dict(_inputs(root_res)))
+    raw_inputs = dict(_inputs(root_res))
+    baseline_inputs = {k: v for k, v in raw_inputs.items() if not k.startswith(".indraloom/")}
+    inputs_digest = core_digest(raw_inputs)
     target_ref = ident["head"] or f"snapshot:{inputs_digest[:16]}"
     pol_digest = _policy_digest(root_res, policy)
     ctx_digest = route["context_digest"]
@@ -904,6 +906,8 @@ def create_task(
         "branch": branch,
         "head": ident["head"],
         "baseline_head": ident["head"],
+        "baseline_inputs": baseline_inputs,
+        "baseline_inputs_digest": core_digest(baseline_inputs),
         "intent": red_intent,
         "intent_revision": 1,
         "intent_digest": intent_digest,

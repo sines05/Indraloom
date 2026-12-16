@@ -1,0 +1,83 @@
+{
+  "state": {
+    "escrow": "escrow_minor",
+    "refunded": "refunded_minor",
+    "released": "released_minor",
+    "ship": "shipping_state",
+    "ret": "return_state",
+    "disp": "dispute_state",
+    "status": "status"
+  },
+  "actions": {
+    "Ship": {
+      "api": "MarketplaceService.shipOrder",
+      "action": "Ship"
+    },
+    "RequestReturn": {
+      "api": "MarketplaceService.requestReturn",
+      "action": "RequestReturn"
+    },
+    "OpenDispute": {
+      "api": "MarketplaceService.openDispute",
+      "action": "OpenDispute"
+    },
+    "RejectReturn": {
+      "api": "MarketplaceService.rejectReturn",
+      "action": "RejectReturn"
+    },
+    "ConfirmDelivery": {
+      "api": "MarketplaceService.confirmDelivery",
+      "action": "ConfirmDelivery"
+    },
+    "RefundReturn(60)": {
+      "api": "MarketplaceService.refundOrder",
+      "action": "RefundReturn",
+      "amount": 60
+    },
+    "RefundDispute(60)": {
+      "api": "MarketplaceService.refundOrder",
+      "action": "RefundDispute",
+      "amount": 60
+    },
+    "RefundDispute(40)": {
+      "api": "MarketplaceService.refundOrder",
+      "action": "RefundDispute",
+      "amount": 40
+    }
+  },
+  "traces": [
+    [
+      "Ship",
+      "RequestReturn",
+      "OpenDispute",
+      "RejectReturn",
+      "ConfirmDelivery",
+      "RefundReturn(60)",
+      "RefundDispute(60)"
+    ],
+    [
+      "RequestReturn",
+      "OpenDispute",
+      "RefundReturn(60)",
+      "RefundDispute(60)",
+      "RefundDispute(40)"
+    ],
+    [
+      "Ship",
+      "ConfirmDelivery",
+      "RequestReturn",
+      "OpenDispute"
+    ],
+    [
+      "RejectReturn",
+      "RefundDispute(60)",
+      "ConfirmDelivery",
+      "Ship",
+      "Ship",
+      "RequestReturn",
+      "RequestReturn",
+      "OpenDispute",
+      "OpenDispute"
+    ]
+  ]
+}

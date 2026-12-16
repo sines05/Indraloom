@@ -66,11 +66,8 @@ from indraloom.tasks import (
     resume_task,
     start_task,
 )
-from tests.fixtures_v231 import make_stage_artifact, make_v1_v2_green_repo
+from tests.fixtures_v231 import delegate_test_stages, make_stage_artifact, make_v1_v2_green_repo
 
-MAPPING_REPORT_PATH = Path(
-    "/home/son/.gemini/antigravity/brain/78c2faf3-9f62-4d6f-ad3d-ed76aae908b3/scratch/t01_t16_mapping.json"
-)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -106,8 +103,10 @@ class V231AcceptanceMatrixT01T16Tests(unittest.TestCase):
             "all_passed": len(entries) == 16 and all(e["status"] == "pass" for e in entries),
             "matrix": entries,
         }
-        MAPPING_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        MAPPING_REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if destination := os.environ.get("INDRALOOM_MATRIX_REPORT_PATH"):
+            path = Path(destination)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="indraloom-t01-t16-")
@@ -222,6 +221,7 @@ class V231AcceptanceMatrixT01T16Tests(unittest.TestCase):
             marker = f"# {task_id}:implemented\n"
             if marker not in cur:
                 app_p.write_text(cur + marker, encoding="utf-8")
+        delegate_test_stages(repo, task_id)
         for st in task["route"]["stages"]:
             if not st.get("required", True):
                 continue

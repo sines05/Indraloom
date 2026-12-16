@@ -2,14 +2,15 @@
 
 **Let intelligence create. Let evidence decide.**
 
-Indraloom is a local-first engineering runtime for coding agents and humans covering persistent SDLC task lifecycles (`task route|start|next|questions|ask|answer|rules|finish|audit`), external host supervision (`supervise`), external zero-repo-trace personal installation (`--scope external`), state migration (`migrate`), UI/design verification, 8-layer testing and formal verification (V1–V8, M0–M5), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.3.1.
+Indraloom is a local-first engineering runtime for coding agents and humans covering persistent SDLC task lifecycles (`task route|start|next|questions|ask|answer|rules|finish|audit`), external host supervision (`supervise`), external zero-repo-trace personal installation (`--scope external`), state migration (`migrate`), UI/design verification, 8-layer testing and formal verification (V1–V8, M0–M5), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.3.3.
 
 Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Intelligence stays dynamic and free while evidence at the boundary remains objective, replayable, and tamper-evident.
 
 ## Quick start
 
 ```sh
-uv sync --locked --all-extras   # omit --all-extras for stdlib core only
+uv sync --locked --all-extras
+uv run --no-sync indraloom setup --apply   # full; installs missing user-scoped tools
 uv run --no-sync indraloom doctor --deep
 uv run --no-sync indraloom inspect
 uv run --no-sync indraloom suggest
@@ -20,7 +21,17 @@ uv run --no-sync indraloom verify -j 2
 
 For ad-hoc experimentation without an `indraloom.toml` policy, use `indraloom lab` (`ui`, `mutate`, `fuzz`, `diff`, `check`) and lock discovered failures into `.indraloom/regressions/` with `indraloom crystallize`. For project-wide enforcement, configure `indraloom.toml` via `indraloom init` and run `indraloom verify`. Checks that depend on optional extras inside custom plugins can declare `requires = ["property", "visual", "browser"]` so `indraloom doctor` and `indraloom verify` agree on readiness.
 
-To install locally use `uv tool install .` or `python -m pip install .` (add `[property,visual,browser]` extras for Hypothesis, Pillow, and Playwright, or run `indraloom doctor` and `indraloom setup --for-project --apply` to inspect and install missing extras into the active environment). Core uses the Python standard library exclusively; coding agents still remain responsible for authoring domain invariants, test oracles, drivers, and formal models.
+To install the **full** verification toolchain (recommended default):
+
+```sh
+python -m pip install '.[full]'          # or: uv tool install '.[full]'
+indraloom setup --full --apply           # idempotent user-scoped bootstrap (Playwright Chromium, SHA-256 TLC, etc.)
+indraloom doctor --deep                  # read-only executable probes across all 24 adapters
+```
+
+See [full setup and recovery](docs/setup.md) and [benchmarks and test scope](docs/benchmark-and-acceptance.md).
+
+For restricted/offline environments, use explicit minimal mode (`python -m pip install '.[minimal]'` or `indraloom setup --minimal`; `indraloom setup --full --offline --cache-dir <dir>` uses a local cache without silently downgrading). Core uses the Python standard library exclusively; coding agents remain responsible for authoring domain invariants, test oracles, drivers, and formal models.
 
 ## Choose a surface
 
@@ -54,9 +65,13 @@ To install locally use `uv tool install .` or `python -m pip install .` (add `[p
 ## Develop
 
 ```sh
-uv run --no-sync python -m unittest discover -s tests -v
-uvx ruff check --config pyproject.toml src tests scripts examples
-uvx ruff format --config pyproject.toml --check src tests scripts examples
+make test-fast                           # offline core logic & P0 regressions (<=30s, 8 workers)
+make test                                # standard suite with explicit exclusion report (<=120s)
+make test-full                           # complete suite incl. formal, browser & E2E (zero skips)
+make test-changed                        # git-diff affected test modules
+make bench-test                          # warm median fast + full + runtime CLI latency benchmark
+uvx ruff@0.17.7 check --config pyproject.toml src tests scripts examples
+uvx ruff@0.17.7 format --config pyproject.toml --check src tests scripts examples
 uv build
 ```
 

@@ -8,8 +8,10 @@ import re
 import shutil
 
 from ..config import identifier, strings
+from ..verification_plan import format_evidence_mismatch_guidance, validate_runner_provenance
 from .coverage import _INFRA_ERROR_TYPES, classify_mutant_challenge, evaluate_coverage
 from .evidence_types import (
+    METHOD_REGISTRY,
     OBLIGATION_FAMILIES,
     canonical_obligation_id,
     check_satisfies_method_token,
@@ -335,17 +337,6 @@ def load_assurance_manifest(root: Path, rel_path: str) -> dict:
     }
 
 
-def _observed_witnesses(evidence: dict) -> set[str]:
-    details = evidence.get("details")
-    if not isinstance(details, dict):
-        return set()
-    found: set[str] = set()
-    raw_list = details.get("witnesses")
-    if isinstance(raw_list, list):
-        found.update(str(item) for item in raw_list if isinstance(item, str))
-    return found
-
-
 def get_obligation_contract(oid: str) -> dict | None:
     """Return domain-neutral guidance and evidence contract for an obligation family ID."""
     canon = canonical_obligation_id(oid)
@@ -485,6 +476,11 @@ def evaluate_obligations(
     eff_context = dict(context or {"plan_digest": plan_digest, "profile": profile})
     eff_context.setdefault("plan_digest", plan_digest)
     eff_context.setdefault("profile", profile)
+    for key in ("subject_digest", "policy_digest"):
+        if not eff_context.get(key) and assurance_cfg.get(key):
+            eff_context[key] = assurance_cfg[key]
+    if assurance_cfg.get("require_strict_provenance"):
+        eff_context["require_strict_provenance"] = True
 
     unmet: list[str] = []
     failed: list[str] = []
@@ -605,11 +601,6 @@ def evaluate_obligations(
             unverified_tools.update(sat.get("unverified_tools", []))
             observed_w.update(sat.get("observed_witnesses", []))
 
-            for cid in sat.get("passing_check_ids", []):
-                ev_p = evidence_by_id.get(cid)
-                if ev_p:
-                    observed_w.update(_observed_witnesses(ev_p))
-
             for diag in sat.get("check_diagnostics", []):
                 if diag not in ob_reasons:
                     ob_reasons.append(diag)
@@ -643,6 +634,7 @@ def evaluate_obligations(
                 )
                 if not only_portable:
                     ob_unmet = True
+
         except ValueError as exc:
             ob_unmet = True
             msg = str(exc)
@@ -685,6 +677,16 @@ def evaluate_obligations(
                 ob_unmet = True
                 ob_reasons.append(f"inconclusive_negative_control:{ncid}")
             else:
+                control = validate_runner_provenance(
+                    str(ev.get("kind", "unknown")),
+                    ev,
+                    expected_subject=eff_context.get("subject_digest"),
+                    expected_policy=eff_context.get("policy_digest"),
+                    require_full_provenance=bool(eff_context.get("require_strict_provenance")),
+                )
+                if not control["valid"]:
+                    ob_unmet = True
+                    ob_reasons.extend(control["reasons"])
                 ok_neg, neg_reason = _negative_control_valid(ev, require_mutant_evidence=requires_neg_control)
                 if not ok_neg and neg_reason:
                     ob_unmet = True
@@ -718,6 +720,26 @@ def evaluate_obligations(
             row["guidance"] = family_contract["guidance"]
         if cov_summary is not None:
             row["coverage_summary"] = cov_summary
+        mismatch_reasons = [
+            r for r in ob_reasons if r.startswith(("method_evidence_mismatch", "missing_check:"))
+        ]
+        if mismatch_reasons:
+            eff_stack = str(eff_context.get("stack") or assurance_cfg.get("stack") or "python")
+            primary_method = (
+                split_method_tokens(str(ob.get("method", "verify")))[0]
+                if split_method_tokens(str(ob.get("method", "verify")))
+                else "verify"
+            )
+            row["mismatch_guidance"] = []
+            for reason in mismatch_reasons:
+                # Typed mismatch headers identify the failed leaf, including in a nested tree.
+                prefix, _, leaf = reason.partition(":")
+                token, _, _ = leaf.partition(":")
+                if prefix == "method_evidence_mismatch" and token in METHOD_REGISTRY:
+                    primary_method = token
+                row["mismatch_guidance"].append(
+                    format_evidence_mismatch_guidance(oid, primary_method, reason, stack=eff_stack)
+                )
         rows.append(row)
 
     covered_ids = {str(ob["id"]) for ob in obligations}
@@ -770,6 +792,17 @@ def evaluate_obligations(
         }
         if u_contract is not None:
             u_row["guidance"] = u_contract["guidance"]
+        eff_stack = str(eff_context.get("stack") or assurance_cfg.get("stack") or "python")
+        u_method = (
+            utokens[0]
+            if utokens
+            else (u_contract["default_method"].split("+")[0] if u_contract else "verify")
+        )
+        u_row["mismatch_guidance"] = [
+            format_evidence_mismatch_guidance(
+                uoid_s, u_method, "unbound_required_obligation", stack=eff_stack
+            )
+        ]
         rows.append(u_row)
 
     overall = "fail" if failed else "inconclusive" if unmet else "pass"

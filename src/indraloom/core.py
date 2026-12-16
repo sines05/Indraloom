@@ -28,7 +28,7 @@ def digest(obj):
 
 
 def _inputs(root):
-    """Include local untracked source files too; skip dotenv files and do not follow links."""
+    """Include local untracked source files too; skip dotenv, build outputs, DBs, caches, and do not follow links."""
     root_path = Path(root)
     always_ignored = {
         ".git",
@@ -38,16 +38,36 @@ def _inputs(root):
         ".mypy_cache",
         ".hypothesis",
         ".lake",
+        "node_modules",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".parcel-cache",
+        ".svelte-kit",
+        ".venv",
     }
     root_only_ignored = {
-        ".venv",
-        "node_modules",
         "dist",
         "build",
         ".tox",
         ".nox",
         ".cache",
     }
+    ignored_file_suffixes = (
+        ".pyc",
+        ".pyo",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+        ".sqlite",
+        ".sqlite3",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".tsbuildinfo",
+    )
 
     def onerror(err):
         raise err
@@ -64,7 +84,7 @@ def _inputs(root):
             if (
                 name == ".env"
                 or name.startswith(".env.")
-                or name.endswith((".pyc", ".pyo"))
+                or name.endswith(ignored_file_suffixes)
                 or name in (".coverage", ".lifecycle.lock")
             ):
                 continue
@@ -82,18 +102,169 @@ def _inputs(root):
                 raise ValueError(f"Cannot snapshot special file: {rel}")
 
 
+def git_empty_tree(root: Path) -> str:
+    """Compute the empty tree OID dynamically for the repository's actual object format (SHA-1 or SHA-256)."""
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "hash-object", "-t", "tree", "--stdin"],
+        cwd=root,
+        input=b"",
+        capture_output=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise ValueError(proc.stderr.decode(errors="replace").strip() or "git hash-object -t tree failed")
+    oid = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not oid:
+        raise ValueError("git hash-object -t tree returned empty OID")
+    return oid
+
+
+def git_repo_state(root: Path) -> dict[str, object]:
+    """Classify a directory as 'non_git', 'has_head', 'unborn', or 'error' without confusing errors with unborn."""
+    root_path = Path(root)
+    if not (root_path / ".git").exists():
+        return {
+            "is_git": False,
+            "state": "non_git",
+            "head": None,
+            "branch": None,
+            "empty_tree": None,
+            "error": None,
+        }
+    try:
+        head_proc = subprocess.run(
+            ["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            cwd=root_path,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "is_git": True,
+            "state": "error",
+            "head": None,
+            "branch": None,
+            "empty_tree": None,
+            "error": str(exc),
+        }
+    if head_proc.returncode == 0:
+        head_oid = head_proc.stdout.decode("utf-8", errors="replace").strip()
+        sym = subprocess.run(
+            ["git", "--no-optional-locks", "symbolic-ref", "--short", "--quiet", "HEAD"],
+            cwd=root_path,
+            capture_output=True,
+            timeout=10,
+        )
+        branch = sym.stdout.decode("utf-8", errors="replace").strip() if sym.returncode == 0 else None
+        return {
+            "is_git": True,
+            "state": "has_head",
+            "head": head_oid or None,
+            "branch": branch or None,
+            "empty_tree": None,
+            "error": None,
+        }
+    # HEAD does not resolve to a commit. Verify it is genuinely a healthy unborn branch, not a corrupt repo.
+    try:
+        sym_proc = subprocess.run(
+            ["git", "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=root_path,
+            capture_output=True,
+            timeout=10,
+        )
+        wt_proc = subprocess.run(
+            ["git", "--no-optional-locks", "rev-parse", "--is-inside-work-tree"],
+            cwd=root_path,
+            capture_output=True,
+            timeout=10,
+        )
+        status_proc = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain"],
+            cwd=root_path,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "is_git": True,
+            "state": "error",
+            "head": None,
+            "branch": None,
+            "empty_tree": None,
+            "error": str(exc),
+        }
+    symref = sym_proc.stdout.decode("utf-8", errors="replace").strip()
+    in_wt = wt_proc.stdout.decode("utf-8", errors="replace").strip() == "true"
+    if (
+        sym_proc.returncode == 0
+        and symref.startswith("refs/heads/")
+        and in_wt
+        and status_proc.returncode == 0
+    ):
+        try:
+            empty_tree = git_empty_tree(root_path)
+        except ValueError as exc:
+            return {
+                "is_git": True,
+                "state": "error",
+                "head": None,
+                "branch": None,
+                "empty_tree": None,
+                "error": str(exc),
+            }
+        return {
+            "is_git": True,
+            "state": "unborn",
+            "head": None,
+            "branch": symref.removeprefix("refs/heads/"),
+            "empty_tree": empty_tree,
+            "error": None,
+        }
+    err_msg = (
+        head_proc.stderr.decode("utf-8", errors="replace").strip()
+        or status_proc.stderr.decode("utf-8", errors="replace").strip()
+        or "Git HEAD could not be resolved"
+    )
+    return {
+        "is_git": True,
+        "state": "error",
+        "head": None,
+        "branch": None,
+        "empty_tree": None,
+        "error": err_msg,
+    }
+
+
 def changes(root, base):
     if not base or base.startswith("-"):
         raise ValueError("Invalid base revision")
 
     def git(*args):
-        result = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=30)
+        result = subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=root, capture_output=True, timeout=30
+        )
         if result.returncode:
             raise ValueError(result.stderr.decode(errors="replace").strip())
         return result.stdout
 
-    base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
-    data = git("diff", "--no-renames", "--name-only", "-z", base, "--") + git(
+    try:
+        resolved_base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+    except ValueError:
+        # Only fall back to dynamic empty tree when base is HEAD on a genuine unborn branch.
+        # Never confuse missing refs, shallow repos, or corrupted Git state with unborn.
+        if base == "HEAD":
+            repo_st = git_repo_state(Path(root))
+            if repo_st["state"] == "unborn" and isinstance(repo_st.get("empty_tree"), str):
+                empty_tree = repo_st["empty_tree"]
+                data = (
+                    git("diff", "--no-renames", "--name-only", "-z", empty_tree, "--")
+                    + git("diff", "--cached", "--no-renames", "--name-only", "-z", empty_tree, "--")
+                    + git("ls-files", "--others", "--exclude-standard", "-z")
+                )
+                return sorted({os.fsdecode(p) for p in data.split(b"\0") if p})
+        raise
+
+    data = git("diff", "--no-renames", "--name-only", "-z", resolved_base, "--") + git(
         "ls-files", "--others", "--exclude-standard", "-z"
     )
     return sorted({os.fsdecode(p) for p in data.split(b"\0") if p})
@@ -366,6 +537,8 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
             profile=profile,
             context={
                 "subject": p.get("subject"),
+                "subject_digest": p.get("subject"),
+                "policy_digest": p.get("policy"),
                 "plan_digest": p.get("digest"),
                 "profile": profile,
             },
@@ -394,18 +567,50 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
     return decision
 
 
-def _execute(c, root, out, p, iso_env=None):
+def _execute(
+    c,
+    root,
+    out,
+    p,
+    iso_env=None,
+    *,
+    use_cache: bool | None = None,
+    lockfile_digest: str | None = None,
+):
+    from .check_cache import (
+        cache_enabled,
+        compute_check_cache_key,
+        lookup_cached_result,
+        store_cached_result,
+    )
     from .storage import current_isolated_env, isolated_env_context, strong_isolation_available
 
     start = time.monotonic()
     name = c["id"]
     kind = c["kind"]
+    cache_key: str | None = None
     try:
         if c.get("sandbox") == "bwrap" and not strong_isolation_available():
             raise ValueError("inconclusive: strong_isolation_unavailable")
         out.mkdir()
         module, fn = KINDS[kind]
         adapter = getattr(importlib.import_module("." + module, __package__), fn)
+        profile = str(p.get("profile", "project"))
+        if cache_enabled(use_cache=use_cache, profile=profile):
+            cache_key = compute_check_cache_key(
+                subject=str(p.get("subject") or ""),
+                policy=str(p.get("policy") or ""),
+                scope=str(p.get("scope") or ""),
+                profile=profile,
+                check_cfg=c,
+                lockfile_digest=lockfile_digest,
+                adapter_fn=adapter,
+            )
+            if cache_key is not None:
+                cached = lookup_cached_result(cache_key, plan_digest=p["digest"])
+                if cached is not None and _valid(cached, c.get("min_count", 1)):
+                    cached["seconds"] = round(time.monotonic() - start, 4)
+                    return cached
         eff_env = iso_env if iso_env is not None else current_isolated_env()
         eff_check = c
         if eff_env and kind in ("command", "junit"):
@@ -429,13 +634,16 @@ def _execute(c, root, out, p, iso_env=None):
             "summary": f"{type(exc).__name__}: {exc}"[:1000],
             "details": {},
         }
-    return {
+    evidence_out = {
         **result,
         "id": name,
         "plan": p["digest"],
         "kind": kind,
         "seconds": round(time.monotonic() - start, 4),
     }
+    if cache_key is not None and evidence_out["status"] in ("pass", "fail"):
+        store_cached_result(cache_key, evidence_out)
+    return evidence_out
 
 
 def _runs(root):
@@ -587,6 +795,8 @@ def run(
     compiled_plan: dict | None = None,
     task_id: str | None = None,
     require_strong_isolation: bool = False,
+    use_cache: bool | None = None,
+    review_runners: dict | None = None,
 ) -> dict:
     from .storage import (
         is_external_runtime,
@@ -618,7 +828,10 @@ def run(
     runs.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ-"), dir=runs))
 
+    from .process import _compute_lockfile_digest
+
     def _run_checks(exec_root: Path, iso_env: dict[str, str] | None = None) -> dict[str, dict]:
+        exec_lockfile_digest = _compute_lockfile_digest(exec_root)
         res_map: dict[str, dict] = {}
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             while len(res_map) < len(p["checks"]):
@@ -640,7 +853,15 @@ def run(
                     else:
                         ctx = contextvars.copy_context()
                         wave[n] = pool.submit(
-                            ctx.run, _execute, config["checks"][n], exec_root, folder / n, p, iso_env
+                            ctx.run,
+                            _execute,
+                            config["checks"][n],
+                            exec_root,
+                            folder / n,
+                            p,
+                            iso_env,
+                            use_cache=use_cache,
+                            lockfile_digest=exec_lockfile_digest,
                         )
                 res_map.update({n: f.result() for n, f in wave.items()})
         return res_map
@@ -657,8 +878,6 @@ def run(
             iso_env = isolated_subprocess_env(Path(tmp_env))
             with isolated_env_context(iso_env):
                 results = _run_checks(root, iso_env)
-
-    from .process import _compute_lockfile_digest
 
     evidence = [results[c["id"]] for c in p["checks"]]
     decision = decide(p, evidence, digest(dict(_inputs(root))), root=root)
@@ -704,13 +923,19 @@ def run(
         )
         out_report = {**report, "report_ref": stored["ref"]}
         if task_exists(root, task_id):
-            from .repair import reconcile_verification_with_repair
+            from .repair import reconcile_verification_with_repair, review_verified_changes
 
             record_verification_run(root, task_id, out_report)
             out_report = {
                 **out_report,
                 "repair": reconcile_verification_with_repair(root, task_id, out_report),
             }
+            if (
+                review_runners
+                and report["decision"]["status"] == "pass"
+                and report["plan"]["scope"] == "full"
+            ):
+                out_report["review"] = review_verified_changes(root, task_id, review_runners)
         return out_report
     return report
 

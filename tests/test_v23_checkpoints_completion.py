@@ -90,8 +90,9 @@ class V23CheckpointsCompletionTests(unittest.TestCase):
                 submit_checkpoint(repo, tid, stage=first, artifact=ref, actor="alice")
 
         # Complete pre-verify stages properly
-        from tests.fixtures_v231 import make_stage_artifact
+        from tests.fixtures_v231 import delegate_test_stages, make_stage_artifact
 
+        delegate_test_stages(repo, tid)
         good_ref, _, _ = make_stage_artifact(repo, task, task["route"]["stages"][0], store, actor="alice")
         submit_checkpoint(repo, tid, stage=first, artifact=good_ref, actor="alice")
 
@@ -296,10 +297,55 @@ class V23CheckpointsCompletionTests(unittest.TestCase):
         ts_payload = json.loads(mcp_rows[1]["result"]["content"][0]["text"])
         self.assertEqual(ts_payload["completion"]["completion"], "pending_user")
 
-        # Answer via CLI
-        ans_code, ans_res = self._cli(repo, "task", "answer", tid, "--question", qid, "--answer", "trunc")
-        self.assertEqual(ans_code, 0)
-        self.assertEqual(ans_res["validity"], "valid")
+        # Unsigned CLI answer is fail-closed (needs_confirmation); signed CLI answer is valid
+        from indraloom.contracts import canon_digest
+        from indraloom.decisions import list_questions
+        from indraloom.governance import sign_record_payload
+
+        unauth_code, unauth_res = self._cli(
+            repo, "task", "answer", tid, "--question", qid, "--answer", "trunc"
+        )
+        self.assertEqual(unauth_code, 0)
+        self.assertEqual(unauth_res["validity"], "needs_confirmation")
+
+        q_obj = next(q for q in list_questions(repo, tid) if q["question_id"] == qid)
+        q_dig = q_obj.get("question_digest") or canon_digest("indraloom.question.v1", q_obj)
+        prev_key = os.environ.get("INDRALOOM_DECISION_SIGNING_KEY")
+        os.environ["INDRALOOM_DECISION_SIGNING_KEY"] = "test-cli-decision-key"
+        try:
+            sig_obj = sign_record_payload(
+                {
+                    "task_id": tid,
+                    "question_ref": qid,
+                    "question_digest": q_dig,
+                    "normalized_answer": "trunc",
+                    "actor": "user",
+                    "role": "user",
+                    "scope": q_obj["scope"],
+                },
+                "INDRALOOM_DECISION_SIGNING_KEY",
+            )
+            ans_code, ans_res = self._cli(
+                repo,
+                "task",
+                "answer",
+                tid,
+                "--question",
+                qid,
+                "--answer",
+                "trunc",
+                "--signature",
+                json.dumps(sig_obj),
+                "--key-env",
+                "INDRALOOM_DECISION_SIGNING_KEY",
+            )
+            self.assertEqual(ans_code, 0)
+            self.assertEqual(ans_res["validity"], "valid")
+        finally:
+            if prev_key is None:
+                os.environ.pop("INDRALOOM_DECISION_SIGNING_KEY", None)
+            else:
+                os.environ["INDRALOOM_DECISION_SIGNING_KEY"] = prev_key
 
         # Finish must fail while workflow incomplete
         fin_blocked_code, fin_blocked = self._cli(repo, "task", "finish", tid)

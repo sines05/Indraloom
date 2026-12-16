@@ -81,6 +81,14 @@ file = "examples/assurance/recovery/model/Recovery.tla"
 cfg = "examples/assurance/recovery/model/Recovery.cfg"
 
 [[checks]]
+id = "marketplace-replay"
+kind = "tlc"
+file = "examples/acceptance/ts_sqlite_marketplace/formal/MarketplaceLifecycle.tla"
+cfg = "examples/acceptance/ts_sqlite_marketplace/formal/MarketplaceLifecycle.cfg"
+replay = "examples/acceptance/ts_sqlite_marketplace/formal/MarketplaceReplay.json"
+replay_argv = ["node", "examples/acceptance/ts_sqlite_marketplace/cli.ts", "model-replay"]
+
+[[checks]]
 id = "spec-z3"
 kind = "z3"
 file = "examples/formal/bounds.smt2"

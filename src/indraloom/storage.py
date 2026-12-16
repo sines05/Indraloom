@@ -180,6 +180,71 @@ def _looks_like_git_location(resolved: Path) -> bool:
     return False
 
 
+def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.lstat()
+        return (st.st_mode, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_git_head_fast(git_dir: Path, git_common_dir: Path | None) -> tuple[str | None, bool, bool]:
+    """Read HEAD commit hash and detached state directly from git_dir without spawning git.
+
+    Returns (head_hash_or_none, is_detached_head, ok). If ok is False, caller falls back to git.
+    """
+    head_file = git_dir / "HEAD"
+    try:
+        raw = head_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, False, False
+    if not raw:
+        return None, False, False
+    if raw.startswith("ref:"):
+        ref_name = raw[4:].strip()
+        if not ref_name:
+            return None, False, False
+        candidates = [git_dir / ref_name]
+        if git_common_dir is not None and git_common_dir != git_dir:
+            candidates.append(git_common_dir / ref_name)
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    val = cand.read_text(encoding="utf-8").strip()
+                    if val and not val.startswith("ref:"):
+                        return val, False, True
+                    return None, False, False
+            except OSError:
+                continue
+        packed = (git_common_dir or git_dir) / "packed-refs"
+        try:
+            if packed.is_file():
+                target_suffix = f" {ref_name}"
+                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line or line.startswith("#") or line.startswith("^"):
+                        continue
+                    if line.endswith(target_suffix):
+                        sha = line.split(" ", 1)[0].strip()
+                        if sha:
+                            return sha, False, True
+        except OSError:
+            return None, False, False
+        # Symbolic ref with no loose or packed target -> unborn branch
+        return None, False, True
+    if len(raw) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return raw, True, True
+    return None, False, False
+
+
+_REPO_IDENTITY_CACHE: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+_REPO_IDENTITY_CACHE_MAX = 512
+
+
+def clear_repo_identity_cache() -> None:
+    """Clear the in-process repo identity cache."""
+    _REPO_IDENTITY_CACHE.clear()
+
+
 def resolve_repo_identity(root: Path) -> dict[str, Any]:
     """Resolve canonical repo/worktree/git identity cleanly without modifying any Git state."""
     raw_root = Path(root)
@@ -190,16 +255,52 @@ def resolve_repo_identity(root: Path) -> dict[str, Any]:
     if not resolved.is_dir():
         raise ValueError(f"Project root is not a directory: {root}")
 
+    env_git_dir = os.environ.get("GIT_DIR", "")
+    env_git_common = os.environ.get("GIT_COMMON_DIR", "")
+    env_git_wt = os.environ.get("GIT_WORK_TREE", "")
+    cache_key = (str(requested_abs), str(resolved), env_git_dir, env_git_common, env_git_wt)
+
+    cached = _REPO_IDENTITY_CACHE.get(cache_key)
+    if cached is not None:
+        base = cached["identity"]
+        if not base["is_git"]:
+            if not _looks_like_git_location(resolved):
+                return dict(base)
+        else:
+            dot_git_path = cached["dot_git_path"]
+            if _stat_sig(dot_git_path) == cached["dot_git_sig"]:
+                gd = Path(base["git_dir"]) if base["git_dir"] else None
+                gcd = Path(base["git_common_dir"]) if base["git_common_dir"] else None
+                if gd is not None:
+                    head_val, is_det, ok = _read_git_head_fast(gd, gcd)
+                    if ok:
+                        out = dict(base)
+                        out["head"] = head_val
+                        out["is_detached_head"] = is_det
+                        return out
+
     is_symlink_root = requested_abs != resolved
 
     if not _looks_like_git_location(resolved):
         rc_bare, bare_out = 128, ""
+        gd_out = ""
+        gcd_out = ""
     else:
-        rc_bare, bare_out, _ = _run_git(resolved, "rev-parse", "--is-bare-repository")
+        rc_bare, rev_out, _ = _run_git(
+            resolved, "rev-parse", "--is-bare-repository", "--git-dir", "--git-common-dir"
+        )
+        lines = rev_out.splitlines() if rc_bare == 0 else []
+        if len(lines) >= 3:
+            bare_out, gd_out, gcd_out = lines[0].strip(), lines[1].strip(), lines[2].strip()
+        else:
+            rc_bare, bare_out, _ = _run_git(resolved, "rev-parse", "--is-bare-repository")
+            gd_out = ""
+            gcd_out = ""
+
     if rc_bare != 0:
         repo_id = "repo-" + _canon_digest("indraloom.repo.nongit.v1", str(resolved))[:20]
         worktree_id = "wt-" + _canon_digest("indraloom.worktree.nongit.v1", str(resolved))[:20]
-        return {
+        ident = {
             "is_git": False,
             "git_kind": "non_git",
             "is_bare": False,
@@ -217,16 +318,37 @@ def resolve_repo_identity(root: Path) -> dict[str, Any]:
             "repo_id": repo_id,
             "worktree_id": worktree_id,
         }
+        if len(_REPO_IDENTITY_CACHE) >= _REPO_IDENTITY_CACHE_MAX:
+            _REPO_IDENTITY_CACHE.clear()
+        _REPO_IDENTITY_CACHE[cache_key] = {"identity": ident, "dot_git_path": resolved, "dot_git_sig": None}
+        return dict(ident)
 
     is_bare = bare_out.lower() == "true"
-    rc_top, top_out, _ = _run_git(resolved, "rev-parse", "--show-toplevel")
-    rc_gd, gd_out, _ = _run_git(resolved, "rev-parse", "--git-dir")
-    rc_gcd, gcd_out, _ = _run_git(resolved, "rev-parse", "--git-common-dir")
-    rc_sup, sup_out, _ = _run_git(resolved, "rev-parse", "--show-superproject-working-tree")
-    rc_head, head_out, _ = _run_git(resolved, "rev-parse", "--verify", "HEAD")
-    rc_sym, _, _ = _run_git(resolved, "symbolic-ref", "-q", "HEAD")
+    if not gd_out:
+        rc_gd, gd_out, _ = _run_git(resolved, "rev-parse", "--git-dir")
+    else:
+        rc_gd = 0
+    if not gcd_out:
+        rc_gcd, gcd_out, _ = _run_git(resolved, "rev-parse", "--git-common-dir")
+    else:
+        rc_gcd = 0
 
-    toplevel = Path(top_out).resolve() if rc_top == 0 and top_out else (resolved if is_bare else resolved)
+    if is_bare:
+        rc_top, top_out = 1, ""
+        rc_sup, sup_out = 1, ""
+    else:
+        rc_wt, wt_out, _ = _run_git(
+            resolved, "rev-parse", "--show-toplevel", "--show-superproject-working-tree"
+        )
+        wt_lines = wt_out.splitlines() if rc_wt == 0 else []
+        if wt_lines:
+            rc_top, top_out = 0, wt_lines[0].strip()
+            rc_sup, sup_out = (0, wt_lines[1].strip()) if len(wt_lines) > 1 else (0, "")
+        else:
+            rc_top, top_out, _ = _run_git(resolved, "rev-parse", "--show-toplevel")
+            rc_sup, sup_out, _ = _run_git(resolved, "rev-parse", "--show-superproject-working-tree")
+
+    toplevel = Path(top_out).resolve() if rc_top == 0 and top_out else resolved
     is_subdir = (not is_bare) and (resolved != toplevel)
 
     git_dir_path = (
@@ -239,6 +361,17 @@ def resolve_repo_identity(root: Path) -> dict[str, Any]:
         if rc_gcd == 0 and gcd_out
         else None
     )
+
+    head_val: str | None = None
+    is_detached = False
+    fast_ok = False
+    if git_dir_path is not None:
+        head_val, is_detached, fast_ok = _read_git_head_fast(git_dir_path, git_common_path)
+    if not fast_ok:
+        rc_head, head_out, _ = _run_git(resolved, "rev-parse", "--verify", "HEAD")
+        rc_sym, _, _ = _run_git(resolved, "symbolic-ref", "-q", "HEAD")
+        head_val = head_out if rc_head == 0 and head_out else None
+        is_detached = bool(rc_head == 0 and rc_sym != 0)
 
     dot_git = toplevel / ".git"
     is_git_file = dot_git.is_file()
@@ -271,13 +404,13 @@ def resolve_repo_identity(root: Path) -> dict[str, Any]:
     repo_id = "repo-" + _canon_digest("indraloom.repo.v1", repo_basis)[:20]
     worktree_id = "wt-" + _canon_digest("indraloom.worktree.v1", wt_basis)[:20]
 
-    return {
+    ident = {
         "is_git": True,
         "git_kind": git_kind,
         "is_bare": is_bare,
         "is_linked_worktree": is_linked_worktree,
         "is_submodule": is_submodule,
-        "is_detached_head": bool(rc_head == 0 and rc_sym != 0),
+        "is_detached_head": is_detached,
         "is_subdir": is_subdir,
         "is_symlink_root": is_symlink_root,
         "requested_root": str(requested_abs),
@@ -285,10 +418,19 @@ def resolve_repo_identity(root: Path) -> dict[str, Any]:
         "toplevel": str(toplevel),
         "git_dir": str(git_dir_path) if git_dir_path else None,
         "git_common_dir": str(git_common_path) if git_common_path else None,
-        "head": head_out if rc_head == 0 and head_out else None,
+        "head": head_val,
         "repo_id": repo_id,
         "worktree_id": worktree_id,
     }
+    if len(_REPO_IDENTITY_CACHE) >= _REPO_IDENTITY_CACHE_MAX:
+        _REPO_IDENTITY_CACHE.clear()
+    sig_target = dot_git if dot_git.exists() else (git_dir_path or resolved)
+    _REPO_IDENTITY_CACHE[cache_key] = {
+        "identity": ident,
+        "dot_git_path": sig_target,
+        "dot_git_sig": _stat_sig(sig_target),
+    }
+    return dict(ident)
 
 
 def repo_storage_root(root: Path, *, create: bool = False) -> Path:

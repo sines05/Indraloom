@@ -8,6 +8,28 @@ import subprocess
 import sys
 
 
+def delegate_test_stages(repo: Path, tid: str, stages: list[str] | None = None) -> dict:
+    """Simulate a trusted host granting only the fixture's approval stages."""
+    from indraloom.decisions import record_delegation
+    from indraloom.tasks import load_task
+
+    task = load_task(repo, tid)
+    if stages is None:
+        stages = [st["id"] for st in task["route"]["stages"] if st.get("approval")]
+    if stages:
+        record_delegation(
+            repo,
+            tid,
+            statement="Approve the listed fixture stages",
+            source="host_ui",
+            channel_verified=True,
+            scope="stages",
+            stages=stages,
+        )
+        return load_task(repo, tid)
+    return task
+
+
 def init_git_repo(repo: Path) -> Path:
     """Initialize a local git repo with synthetic author identity and no remote."""
     repo.mkdir(parents=True, exist_ok=True)
@@ -27,6 +49,33 @@ def make_blank_repo(base: Path, name: str = "blank") -> Path:
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo, check=True, capture_output=True)
     return repo
+
+
+def verification_plan(task: dict) -> dict:
+    return {
+        "schema": "indraloom.verification_plan/v1",
+        "stage": "pre_code",
+        "entries": [
+            {
+                "requirement_id": "REQ-CORE",
+                "invariant_id": "INV-CORE",
+                "risk": "high",
+                "required_methods": ["unit", "boundary"],
+                "independent_oracle": "Manually computed expected values from acceptance examples",
+                "tool_spec": {
+                    "tool": "unittest",
+                    "fixture": "signed integer inputs",
+                    "data": "zero and adjacent integers",
+                    "bounds": [-1, 1],
+                },
+                "positive_controls": ["zero maps to zero"],
+                "negative_controls": ["reject negative result mutant"],
+                "artifact_kind": "unit test report",
+                "exit_criteria": "All three examples agree with expected results and mutant fails",
+                "obligation_ids": task["route"]["required_evidence"],
+            }
+        ],
+    }
 
 
 def make_stage_artifact(
@@ -109,7 +158,8 @@ def make_stage_artifact(
             "alternatives": ["direct implementation", "table-driven"],
             "assumptions": ["deterministic single-node fixture"],
             "invariants": ["no negative balances"],
-            "test_plan": ["unittest suite"],
+            "verification_plan": verification_plan(task),
+            "rollback_plan": "revert commit",
         }
     elif role == "implementation":
         if no_change:

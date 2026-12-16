@@ -1,0 +1,18 @@
+{
+  "state": {
+    "status": "status",
+    "owner": "owner",
+    "lease": "lease_version",
+    "result": "result"
+  },
+  "actions": {
+    "Claim(1)": {"api": "RecoveryStore.claim", "worker": "1"},
+    "Claim(2)": {"api": "RecoveryStore.claim", "worker": "2"},
+    "Complete(1)": {"api": "RecoveryStore.complete_job", "worker": "1"},
+    "Complete(2)": {"api": "RecoveryStore.complete_job", "worker": "2"}
+  },
+  "traces": [
+    ["Complete(1)", "Claim(1)", "Claim(2)", "Complete(2)", "Complete(1)", "Claim(2)", "Complete(1)"],
+    ["Claim(2)", "Claim(2)", "Claim(1)", "Complete(1)", "Complete(2)", "Claim(1)", "Complete(2)"]
+  ]
+}

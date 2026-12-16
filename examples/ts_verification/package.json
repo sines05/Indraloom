@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@stryker-mutator/core": "9.3.0",
+    "@stryker-mutator/vitest-runner": "9.3.0",
+    "fast-check": "4.3.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.6"
+  }
+}

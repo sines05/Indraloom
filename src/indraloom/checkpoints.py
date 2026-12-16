@@ -14,7 +14,7 @@ from typing import Any
 
 from .assurance.context import build_verification_context
 from .contracts import canon_digest, normalize_review_policy
-from .core import _inputs, changes, digest as core_digest, require_pass
+from .core import _inputs, changes, digest as core_digest, git_repo_state, require_pass
 from .config import review_settings
 from .decisions import (
     check_rule_provenance_gate,
@@ -41,12 +41,13 @@ from .tasks import (
     reclassify_task_session,
     record_task_checkpoint,
 )
+from .verification_plan import VERIFICATION_PLAN_SCHEMA, validate_verification_plan
 from .workflow import workflow as run_workflow, workflow_preview
 
 CHECKPOINT_SCHEMA = "indraloom.checkpoint/v1"
 REVIEW_APPROVAL_SCHEMA = "indraloom.review_approval/v1"
 DEFAULT_REVIEW_KEY_ENV = "INDRALOOM_REVIEW_SIGNING_KEY"
-RULE_VERSION = "2.3.2"
+RULE_VERSION = "2.3.3"
 
 _APPROVE_DECISIONS = frozenset({"approve", "approved"})
 _REJECT_DECISIONS = frozenset({"reject", "rejected", "changes_requested", "block", "blocked"})
@@ -104,23 +105,6 @@ _GENERIC_REVIEWER_NAMES = frozenset(
     }
 )
 
-# Actor names that identify a coding agent rather than a human user.
-_AGENT_ACTORS = frozenset(
-    {
-        "",
-        "agent",
-        "coding-agent",
-        "coding_agent",
-        "assistant",
-        "ai",
-        "llm",
-        "bot",
-        "model",
-        "self",
-        "auto",
-        "unknown",
-    }
-)
 AGENT_REVIEW_LEVELS = ("agent_independent", "self_review")
 _REVIEW_SCOPES = ("spec_review", "code_review", "no_change_implementation")
 _SETTLED_QUESTION_STATES = frozenset({"answered", "default_accepted"})
@@ -287,11 +271,251 @@ def _stage_role(stage_spec: dict[str, Any]) -> str:
     return "scope_plan"
 
 
+_VERIFICATION_PLAN_EXAMPLE = {
+    "schema": VERIFICATION_PLAN_SCHEMA,
+    "stage": "pre_code",
+    "entries": [
+        {
+            "requirement_id": "REQ-1",
+            "invariant_id": "INV-1",
+            "risk": "high",
+            "required_methods": ["unit", "property"],
+            "supplemental_methods": ["boundary"],
+            "independent_oracle": "Compare balances to a spreadsheet of approved examples",
+            "tool_spec": {
+                "tool": "Hypothesis",
+                "fixture": "isolated ledger",
+                "data": "integer amounts and duplicate requests",
+                "bounds": [0, 1000],
+            },
+            "positive_controls": ["exact balance withdrawal succeeds once"],
+            "negative_controls": ["mutant allowing overdraft fails"],
+            "artifact_kind": "property test report",
+            "exit_criteria": "All examples match and overdraft mutant detected",
+            "obligation_ids": ["verification_report"],
+        }
+    ],
+}
+
+ARCHITECTURE_PLAN_REQUIRED_SECTIONS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "alternatives",
+        "heading": "Alternatives and tradeoffs",
+        "json_keys": ("alternatives", "options", "tradeoffs"),
+        "md_keywords": ("alternative", "option", "tradeoff"),
+        "placeholder": "<fill: compare at least two alternatives and why the chosen option fits constraints>",
+        "example_md": (
+            "## Alternatives and tradeoffs\n"
+            "- Option A (chosen): SQLite ledger with explicit row locks.\n"
+            "- Option B (rejected): In-memory state (not durable across restarts)."
+        ),
+        "example_json": ["Option A (chosen): SQLite ledger", "Option B (rejected): In-memory state"],
+    },
+    {
+        "id": "assumptions",
+        "heading": "Assumptions and constraints",
+        "json_keys": ("assumptions", "constraints", "preconditions"),
+        "md_keywords": ("assumption", "constraint", "precondition"),
+        "placeholder": "<fill: state explicit assumptions, preconditions, and system constraints>",
+        "example_md": (
+            "## Assumptions and constraints\n"
+            "- All monetary amounts are stored as integer minor units in a single currency per ledger."
+        ),
+        "example_json": ["Integer minor units", "Single-writer SQLite WAL mode"],
+    },
+    {
+        "id": "invariants",
+        "heading": "Invariants and failure modes",
+        "json_keys": ("invariants", "failure_modes", "risks", "edge_cases"),
+        "md_keywords": ("invariant", "failure", "risk", "edge_case"),
+        "placeholder": "<fill: list domain invariants, failure modes, risks, and edge cases>",
+        "example_md": (
+            "## Invariants and failure modes\n"
+            "- INV-1: Escrow balance is never negative; duplicate retries are idempotent."
+        ),
+        "example_json": ["INV-1: Escrow balance never negative", "Duplicate retries are idempotent"],
+    },
+    {
+        "id": "verification_plan",
+        "heading": "Verification Plan",
+        "json_keys": ("verification_plan",),
+        "md_keywords": ("verification_plan",),
+        "placeholder": (
+            "<fill: replace with a JSON object following the minimal example; map all route.required_evidence "
+            "IDs to entries[].obligation_ids before coding>"
+        ),
+        "example_md": "## Verification Plan\n```json\n"
+        + json.dumps(_VERIFICATION_PLAN_EXAMPLE, indent=2)
+        + "\n```",
+        "example_json": _VERIFICATION_PLAN_EXAMPLE,
+    },
+    {
+        "id": "rollback_plan",
+        "heading": "Rollback plan",
+        "json_keys": ("rollback_plan", "rollback"),
+        "md_keywords": ("rollback",),
+        "placeholder": "<fill: list concrete steps to undo the change and restore data>",
+        "example_md": "## Rollback plan\nRevert migration and restore prior snapshot.",
+        "example_json": "Revert migration and restore prior snapshot.",
+    },
+)
+
+_ARCH_PLAN_CAPABILITIES = frozenset(
+    {
+        "architecture.decision",
+        "planning.slices",
+        "database.migration",
+        "operations.rollback",
+    }
+)
+
+
+def stage_scaffold_sections(capability: str) -> tuple[dict[str, Any], ...]:
+    """Return canonical required scaffold sections for a capability so scaffold and validator share one schema."""
+    if capability in _ARCH_PLAN_CAPABILITIES:
+        return ARCHITECTURE_PLAN_REQUIRED_SECTIONS
+    return ()
+
+
+def _requires_verification_plan(stage: dict[str, Any]) -> bool:
+    step = str(stage.get("step") or stage.get("id") or "").split(":")[-1]
+    return step in ("plan", "rollback_plan", "rollback_check", "schema_spec")
+
+
+def _read_verification_plan(primary_text: str, primary_json: dict[str, Any] | None) -> dict[str, Any] | None:
+    if primary_json is not None:
+        value = primary_json.get("verification_plan")
+        return value if isinstance(value, dict) else None
+    lines = _markdown_heading_sections(primary_text).get("verification_plan", [])
+    if lines and lines[0].lower() in ("```json", "```") and lines[-1] == "```":
+        lines = lines[1:-1]
+    return _try_parse_json("\n".join(lines).encode())
+
+
+def _missing_architecture_plan_sections(
+    primary_text: str, primary_json: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    missing: list[dict[str, Any]] = []
+    if primary_json is not None:
+        for sec in ARCHITECTURE_PLAN_REQUIRED_SECTIONS:
+            if sec["id"] == "rollback_plan":
+                steps = primary_json.get("rollback_plan", primary_json.get("rollback"))
+                if not isinstance(steps, list):
+                    steps = [steps]
+                if not any(isinstance(step, str) and len(step.strip()) >= 3 for step in steps):
+                    missing.append(sec)
+            elif not _non_empty_field(primary_json, sec["json_keys"]):
+                missing.append(sec)
+    else:
+        # A named invariant (e.g. "- INV-1: ...") is content, not a new heading.
+        headings = _markdown_heading_sections(primary_text)
+        sec_keys = {key for key, body in headings.items() if body}
+        for sec in ARCHITECTURE_PLAN_REQUIRED_SECTIONS:
+            if not any(k for k in sec_keys if any(w in k for w in sec["md_keywords"])):
+                missing.append(sec)
+    return missing
+
+
+def format_checkpoint_rejection_help(
+    stage: str,
+    reason_codes: list[str],
+    *,
+    artifact: str = "",
+    task_id: str | None = None,
+    is_json: bool = False,
+) -> str:
+    """Build an actionable rejection message with exact missing sections/fields, minimal example, and next action."""
+    if "verification_plan_invalid" in reason_codes:
+        return (
+            "\nNext action: correct verification_plan and map every route.required_evidence ID to "
+            "entries[].obligation_ids, then resubmit. Valid minimal example:\n"
+            + json.dumps(_VERIFICATION_PLAN_EXAMPLE, indent=2)
+        )
+    if "architecture_plan_missing_required_sections" not in reason_codes:
+        return ""
+    missing_ids = {
+        code.removeprefix("missing_section:") for code in reason_codes if code.startswith("missing_section:")
+    }
+    missing_secs = [
+        sec for sec in ARCHITECTURE_PLAN_REQUIRED_SECTIONS if not missing_ids or sec["id"] in missing_ids
+    ]
+    if is_json:
+        missing_desc = ", ".join(
+            f"{sec['id']} (any of JSON keys: {', '.join(sec['json_keys'])})" for sec in missing_secs
+        )
+        example_obj = {sec["json_keys"][0]: sec["example_json"] for sec in missing_secs}
+        example_str = json.dumps(example_obj, indent=2)
+    else:
+        missing_desc = ", ".join(
+            f"{sec['id']} (Markdown heading e.g. '## {sec['heading']}')" for sec in missing_secs
+        )
+        example_str = "\n\n".join(sec["example_md"] for sec in missing_secs)
+    tid_flag = f" --task-id {task_id}" if task_id else ""
+    next_action = (
+        f"Next action: add non-empty content for the missing sections in {artifact or '<artifact>'} "
+        f"(or generate a matching template with `indraloom scaffold architecture.decision briefs/plan.md{tid_flag}`) "
+        f"and re-run checkpoint submission for {stage!r}."
+    )
+    return (
+        f"\nMissing required sections/fields: {missing_desc}\n"
+        f"Valid minimal example:\n{example_str}\n"
+        f"{next_action}"
+    )
+
+
+def _git_filter_ignored(root_res: Path, rel_paths: list[str]) -> list[str]:
+    """Filter out git-ignored untracked paths while preserving tracked and non-ignored files."""
+    if not rel_paths or not (root_res / ".git").exists():
+        return rel_paths
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "check-ignore", "-z", "--stdin"],
+            cwd=root_res,
+            input=("\0".join(rel_paths) + "\0").encode("utf-8"),
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return rel_paths
+    if proc.returncode not in (0, 1):
+        return rel_paths
+    ignored = {os.fsdecode(p) for p in proc.stdout.split(b"\0") if p}
+    if not ignored:
+        return rel_paths
+    return [p for p in rel_paths if p not in ignored]
+
+
 def _changed_product_files(root_res: Path, task: dict[str, Any]) -> list[str]:
-    """Compute changed files relative to task base/baseline_head/HEAD (includes untracked non-ignored)."""
+    """Compute product files changed since task baseline (supports normal Git, unborn branch, linked worktree, non-Git)."""
+    baseline_inputs = task.get("baseline_inputs")
+    if isinstance(baseline_inputs, dict):
+        cur_inputs = {k: v for k, v in _inputs(root_res) if not k.startswith(".indraloom/")}
+        all_keys = set(cur_inputs) | set(baseline_inputs)
+        baseline_diff = sorted(
+            k
+            for k in all_keys
+            if not k.startswith(".indraloom/") and cur_inputs.get(k) != baseline_inputs.get(k)
+        )
+        seen: set[str] = set(_git_filter_ignored(root_res, baseline_diff))
+        explicit_base = task.get("base")
+        if (
+            isinstance(explicit_base, str)
+            and explicit_base.strip()
+            and explicit_base != task.get("baseline_head")
+            and (root_res / ".git").exists()
+        ):
+            try:
+                for p in changes(root_res, explicit_base):
+                    if not p.startswith(".indraloom/"):
+                        seen.add(p)
+            except ValueError:
+                pass
+        return sorted(seen)
+
+    # Legacy tasks without baseline_inputs: fall back to git diff (including unborn branch via changes())
     if not (root_res / ".git").exists():
         return []
-    seen: set[str] = set()
+    seen = set()
     for candidate_ref in (task.get("base"), task.get("baseline_head"), "HEAD"):
         if not candidate_ref or not isinstance(candidate_ref, str):
             continue
@@ -305,14 +529,21 @@ def _changed_product_files(root_res: Path, task: dict[str, Any]) -> list[str]:
 
 
 def _compute_target_diff_sha256(root_res: Path, task: dict[str, Any]) -> str:
-    """Deterministic digest of product changes from task base/baseline_head (or full subject if non-git)."""
+    """Deterministic digest of product changes from task base/baseline_head/unborn-empty-tree (or full subject if non-git)."""
     if not (root_res / ".git").exists():
         return core_digest(dict(_inputs(root_res)))
     base_ref = None
     for cand in (task.get("base"), task.get("baseline_head"), "HEAD"):
         if isinstance(cand, str) and cand.strip():
             proc = subprocess.run(
-                ["git", "rev-parse", "--verify", "--end-of-options", f"{cand}^{{commit}}"],
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{cand}^{{commit}}",
+                ],
                 cwd=root_res,
                 capture_output=True,
                 timeout=10,
@@ -321,15 +552,19 @@ def _compute_target_diff_sha256(root_res: Path, task: dict[str, Any]) -> str:
                 base_ref = proc.stdout.decode(errors="replace").strip()
                 break
     if base_ref is None:
-        return core_digest(dict(_inputs(root_res)))
+        st = git_repo_state(root_res)
+        if st["state"] == "unborn" and isinstance(st.get("empty_tree"), str):
+            base_ref = str(st["empty_tree"])
+        else:
+            return core_digest(dict(_inputs(root_res)))
     diff_proc = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--binary", base_ref, "--"],
+        ["git", "--no-optional-locks", "diff", "--no-ext-diff", "--binary", base_ref, "--"],
         cwd=root_res,
         capture_output=True,
         timeout=20,
     )
     untracked_proc = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        ["git", "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"],
         cwd=root_res,
         capture_output=True,
         timeout=15,
@@ -357,10 +592,16 @@ def _compute_target_diff_sha256(root_res: Path, task: dict[str, Any]) -> str:
 def _raw_git_diff_sha256(root_res: Path, task: dict[str, Any]) -> str | None:
     if not (root_res / ".git").exists():
         return None
-    base_ref = task.get("base") or task.get("baseline_head") or "HEAD"
+    base_ref = task.get("base") or task.get("baseline_head")
+    if not base_ref:
+        st = git_repo_state(root_res)
+        if st["state"] == "unborn" and isinstance(st.get("empty_tree"), str):
+            base_ref = str(st["empty_tree"])
+        else:
+            base_ref = "HEAD"
     try:
         proc = subprocess.run(
-            ["git", "diff", "--no-ext-diff", "--binary", str(base_ref), "--"],
+            ["git", "--no-optional-locks", "diff", "--no-ext-diff", "--binary", str(base_ref), "--"],
             cwd=root_res,
             capture_output=True,
             timeout=20,
@@ -852,6 +1093,8 @@ def validate_independent_review(
         return "fail", fail_reasons, None
     if level == "waived":
         return "fail", ["review_waiver_not_permitted"], None
+    if level == "self_review" and policy.get("independent_required"):
+        return "fail", ["self_review_cannot_satisfy_independent_review"], None
     if level in AGENT_REVIEW_LEVELS:
         return _validate_agent_review(
             root_res,
@@ -1249,6 +1492,10 @@ def compile_stage_inputs(
         rationale = "Discovery pins baseline + intent + non-code source docs; unaffected by later stages"
 
     elif role == "scope_plan":
+        if _requires_verification_plan(stage_spec):
+            input_digests["verification_plan"] = canon_digest(
+                VERIFICATION_PLAN_SCHEMA, sorted(task["route"]["required_evidence"])
+            )
         input_digests["intent"] = str(task.get("intent_digest") or "")
         _pin_decisions_and_rules()
         _pin_deps()
@@ -1376,19 +1623,36 @@ def compile_stage_inputs(
 
 
 def approval_basis(
-    task: dict[str, Any], stage_spec: dict[str, Any], *, approve: bool, actor: str | None
+    task: dict[str, Any],
+    stage_spec: dict[str, Any],
+    *,
+    approve: bool,
 ) -> tuple[str | None, str | None]:
     """Return (approval_basis, failure_code) for an approval stage.
 
-    Basis is `user` for an explicit approval by a named (non-agent) actor, or `delegation:<id>`
-    when an active user delegation covers the stage.
+    The caller's actor label is metadata, never evidence of authority. Only a verified
+    delegation bound to this task context can authorize an agent-submitted checkpoint.
     """
     if not approve:
         return None, "stage_requires_approval"
-    if str(actor or "").strip().lower() not in _AGENT_ACTORS:
-        return "user", None
-    dlg = delegation_covering(task, stage_spec)
+    expected_subject_digest = task.get("context_digest") or task.get("route", {}).get("route_digest")
+    dlg = delegation_covering(
+        task,
+        stage_spec,
+        expected_subject_digest=expected_subject_digest,
+        require_verified=True,
+    )
     if dlg is None:
+        raw_dlg = delegation_covering(
+            task,
+            stage_spec,
+            expected_subject_digest=expected_subject_digest,
+            require_verified=False,
+        )
+        if raw_dlg is not None and (
+            raw_dlg.get("verified") is False or raw_dlg.get("approval_basis") == "agent_relay_unverified"
+        ):
+            return None, "delegation_unverified"
         return None, "stage_requires_user_approval_or_delegation"
     return f"delegation:{dlg['delegation_id']}", None
 
@@ -1527,6 +1791,7 @@ def _validate_stage_quality_with_review(
     trust_level: str = "interactive_user",
     approve: bool = False,
     actor: str | None = None,
+    approval_result: tuple[str | None, str | None] | None = None,
 ) -> tuple[str, list[str], str | None, dict[str, Any] | None]:
     """Internal detailed validator returning (verdict, reason_codes, review_scope, verified_review_identity)."""
     root_res = Path(root).resolve()
@@ -1652,36 +1917,27 @@ def _validate_stage_quality_with_review(
 
     # Discovery / Scope / Architecture & Plan
     elif role in ("discovery", "scope_plan"):
-        is_arch_plan = step in ("plan", "rollback_plan", "rollback_check", "schema_spec")
-        if is_arch_plan:
-            if primary_json is not None:
-                has_alt = _non_empty_field(primary_json, ("alternatives", "options", "tradeoffs"))
-                has_assump = _non_empty_field(primary_json, ("assumptions", "constraints", "preconditions"))
-                has_inv = _non_empty_field(
-                    primary_json, ("invariants", "failure_modes", "risks", "edge_cases")
+        if _requires_verification_plan(stage_spec):
+            missing_secs = _missing_architecture_plan_sections(primary_text, primary_json)
+            if missing_secs:
+                codes = ["architecture_plan_missing_required_sections"] + [
+                    f"missing_section:{sec['id']}" for sec in missing_secs
+                ]
+                return "fail", codes, None, None
+            plan = _read_verification_plan(primary_text, primary_json)
+            if plan is None:
+                return (
+                    "fail",
+                    ["verification_plan_invalid", "verification_plan must be a JSON object"],
+                    None,
+                    None,
                 )
-                has_plan = _non_empty_field(
-                    primary_json, ("test_plan", "rollback_plan", "rollback", "verification_plan", "tests")
-                )
-                if not (has_alt and has_assump and has_inv and has_plan):
-                    return "fail", ["architecture_plan_missing_required_sections"], None, None
-            else:
-                secs = _parse_markdown_sections(primary_text)
-                sec_keys = set(secs.keys())
-                has_alt = any(
-                    k for k in sec_keys if any(w in k for w in ("alternative", "option", "tradeoff"))
-                )
-                has_assump = any(
-                    k for k in sec_keys if any(w in k for w in ("assumption", "constraint", "precondition"))
-                )
-                has_inv = any(k for k in sec_keys if any(w in k for w in ("invariant", "failure", "risk")))
-                has_plan = any(
-                    k
-                    for k in sec_keys
-                    if any(w in k for w in ("test", "rollback", "verification", "mitigation"))
-                )
-                if not (has_alt and has_assump and has_inv and has_plan):
-                    return "fail", ["architecture_plan_missing_required_sections"], None, None
+            # Routing retains both assessed and manifest obligations across reclassification.
+            result = validate_verification_plan(
+                plan, mandatory_obligations=task["route"]["required_evidence"]
+            )
+            if not result["valid"]:
+                return "fail", ["verification_plan_invalid", *result["errors"]], None, None
         else:
             # discovery or scope
             if primary_json is not None:
@@ -1801,7 +2057,7 @@ def _validate_stage_quality_with_review(
 
     # Delivery / Approval checks
     if stage_spec.get("approval"):
-        _, basis_fail = approval_basis(task, stage_spec, approve=approve, actor=actor)
+        _, basis_fail = approval_result or approval_basis(task, stage_spec, approve=approve)
         if basis_fail:
             return "fail", [basis_fail], verified_rev_scope, None
         risk = task.get("risk", "low")
@@ -1940,7 +2196,25 @@ def submit_checkpoint(
         unmet_deps = [d for d in stage_spec.get("needs", []) if d not in done_cps]
         raise ValueError(f"Stage {stage!r} is not ready; missing dependencies {unmet_deps}")
 
-    all_refs = list(dict.fromkeys([artifact, *(artifacts or [])]))
+    raw_refs: list[str] = []
+    if artifact is not None and artifact != "":
+        if not isinstance(artifact, str) or not artifact.strip():
+            raise ValueError("Empty artifact reference in --artifact is not allowed")
+        raw_refs.append(artifact)
+    if artifacts is not None:
+        for ref in artifacts:
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError("Empty artifact reference in --artifacts is not allowed")
+            raw_refs.append(ref)
+    if not raw_refs:
+        raise ValueError("Missing artifact reference: pass non-empty --artifact or --artifacts")
+    all_refs = list(dict.fromkeys(raw_refs))
+    primary_artifact = all_refs[0]
+    approval_result = None
+    if stage_spec.get("approval"):
+        approval_result = approval_basis(task, stage_spec, approve=approve)
+        if expected_revision is None:
+            expected_revision = task["revision"]  # Reject concurrent revocation or context rebind.
     verdict, reason_codes, eff_review_scope, canon_review_id = _validate_stage_quality_with_review(
         root_res,
         task,
@@ -1950,17 +2224,29 @@ def submit_checkpoint(
         trust_level=trust_level,
         approve=approve,
         actor=actor,
+        approval_result=approval_result,
     )
     if verdict != "pass":
         if "open_blocking_review_finding" in reason_codes:
             _record_review_blockers(root_res, task, stage, review_identity, all_refs, actor)
-        raise ValueError(f"Checkpoint rejected for {stage!r} ({verdict}: {', '.join(reason_codes)})")
+        is_json_art = False
+        try:
+            _, _, _raw_art, _ = _resolve_artifact_content(root_res, task_id, primary_artifact)
+            is_json_art = _try_parse_json(_raw_art) is not None
+        except (OSError, ValueError):
+            pass
+        help_text = format_checkpoint_rejection_help(
+            stage,
+            reason_codes,
+            artifact=primary_artifact,
+            task_id=task_id,
+            is_json=is_json_art,
+        )
+        raise ValueError(
+            f"Checkpoint rejected for {stage!r} ({verdict}: {', '.join(reason_codes)}){help_text}"
+        )
     eff_review_identity = canon_review_id if canon_review_id is not None else review_identity
-    basis = (
-        approval_basis(task, stage_spec, approve=approve, actor=actor)[0]
-        if stage_spec.get("approval")
-        else None
-    )
+    basis = approval_result[0] if approval_result else None
     advisories: list[str] = []
     if (stage_spec.get("step") == "scope" or stage == "lifecycle:scope") and task.get("risk") not in (
         "high",
@@ -2007,7 +2293,7 @@ def submit_checkpoint(
     subject_dig = (
         cur_ctx.get("subject_digest") or cur_ctx.get("subject") or core_digest(dict(_inputs(root_res)))
     )
-    cp_id = f"cp-{_canon_digest('indraloom.cp_id.v1', {'task_id': task_id, 'stage': stage, 'attempt': task['attempt'], 'sha': art_digests[artifact]})[:16]}"
+    cp_id = f"cp-{_canon_digest('indraloom.cp_id.v1', {'task_id': task_id, 'stage': stage, 'attempt': task['attempt'], 'sha': art_digests[primary_artifact]})[:16]}"
 
     dec_refs = list(
         decision_refs
@@ -2038,7 +2324,7 @@ def submit_checkpoint(
         "decision_refs": dec_refs,
         "review_identity": eff_review_identity,
         "review_scope": eff_review_scope,
-        "evidence_refs": list(evidence_refs or ([artifact] if stage_spec.get("verified") else [])),
+        "evidence_refs": list(evidence_refs or ([primary_artifact] if stage_spec.get("verified") else [])),
         "subject_digest": subject_dig,
         "context_digest": cur_ctx["context_digest"],
         "policy_digest": task["policy_digest"],
@@ -2059,8 +2345,8 @@ def submit_checkpoint(
         task_id,
         stage=stage,
         checkpoint_id=cp_id,
-        artifact=artifact,
-        sha256=art_digests[artifact],
+        artifact=primary_artifact,
+        sha256=art_digests[primary_artifact],
         actor=actor,
         expected_revision=expected_revision,
         request_id=request_id,
@@ -2079,7 +2365,7 @@ def submit_checkpoint(
             "complete",
             wf_name,
             step=step_name,
-            artifact=artifact,
+            artifact=primary_artifact,
             approve=wf_approve,
             task_id=task_id,
         )
@@ -2231,6 +2517,12 @@ def check_checkpoints_freshness(
             continue
         if any(dep in stale_reasons or dep not in valid for dep in st.get("needs", [])):
             stale_reasons[sid] = "upstream_dependency_invalidated"
+            continue
+
+        if _requires_verification_plan(st) and "verification_plan" not in (
+            (cp_rec or {}).get("input_digests") or {}
+        ):
+            stale_reasons[sid] = "verification_plan_not_pinned"
             continue
 
         if cp_rec is None:

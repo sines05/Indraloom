@@ -1,0 +1,19 @@
+version = 2
+
+[[checks]]
+id = "property"
+kind = "plugin"
+argv = ["node", "verify.mjs"]
+timeout = 120
+
+[[checks]]
+id = "stateful"
+kind = "plugin"
+argv = ["node", "verify.mjs"]
+timeout = 120
+
+[[checks]]
+id = "mutation"
+kind = "plugin"
+argv = ["node", "verify.mjs"]
+timeout = 120

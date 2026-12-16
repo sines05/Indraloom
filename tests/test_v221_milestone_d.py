@@ -58,7 +58,8 @@ class V221MilestoneDTests(unittest.TestCase):
             try:
                 os.environ["PATH"] = ""
                 os.environ.pop("INDRALOOM_LEAN", None)
-                doc_miss = doctor(td / "budget", deep=False)
+                with patch.dict(os.environ, {"ELAN_HOME": str(td / "empty-elan")}):
+                    doc_miss = doctor(td / "budget", deep=False)
                 miss_by_id = {c["id"]: c for c in doc_miss["capabilities"]}
                 self.assertFalse(miss_by_id["formal-lean"]["available"])
                 self.assertIsNone(miss_by_id["formal-lean"]["version"])

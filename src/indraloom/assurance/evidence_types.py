@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
+from ..verification_plan import validate_runner_provenance
+
 EVIDENCE_TYPES = frozenset(
     {
         "execution",
@@ -214,6 +216,13 @@ METHOD_REGISTRY: dict[str, dict[str, Any]] = {
         "allowed_adapters": ("tlc", "plugin"),
         "requires_negative_control": False,
         "max_claim": "finite_state_space_model",
+    },
+    "model_replay": {
+        "produces": "model_and_code",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("tlc",),
+        "requires_negative_control": False,
+        "max_claim": "observed_trace_conformance",
     },
     "model_checking": {
         "produces": "bounded_exploration",
@@ -513,13 +522,13 @@ def merge_method_strings(*methods: str) -> str:
 
 
 def is_formal_method_token(token: str) -> bool:
-    return token in ("lean", "theorem_proving", "tlc", "model_checking", "z3", "smt")
+    return token in ("lean", "theorem_proving", "tlc", "model_checking", "model_replay", "z3", "smt")
 
 
 def formal_tool_for_token(token: str) -> str | None:
     if token in ("lean", "theorem_proving"):
         return "lean"
-    if token in ("tlc", "model_checking"):
+    if token in ("tlc", "model_checking", "model_replay"):
         return "tlc"
     if token in ("z3", "smt"):
         return "z3"
@@ -648,7 +657,7 @@ def validate_plugin_evidence_for_token(
     return True, None
 
 
-def check_satisfies_method_token(
+def _matches_method_token(
     token: str,
     ev: dict,
     *,
@@ -669,6 +678,22 @@ def check_satisfies_method_token(
         if is_toy_command_check(ev) or is_toy_command_check(check_config):
             return False, "toy_command_rejected"
 
+    if token == "model_replay":
+        details = ev.get("details")
+        if not (
+            isinstance(details, dict)
+            and details.get("coverage_scope") == "model_and_code"
+            and details.get("closes_implementation_obligation") is True
+            and details.get("status") == "pass"
+            and details.get("actions_covered")
+            and type(details.get("steps_checked")) is int
+            and details["steps_checked"] > 0
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(details.get("model_digest")))
+            and (check_config is None or (check_config.get("replay") and check_config.get("replay_argv")))
+        ):
+            return False, "model_only"
+        return True, None
+
     if ev_kind == "lean" and token in ("lean", "theorem_proving"):
         details = ev.get("details")
         if isinstance(details, dict):
@@ -685,6 +710,37 @@ def check_satisfies_method_token(
         return validate_plugin_evidence_for_token(token, ev, trust_policy=trust_policy)
 
     return True, None
+
+
+def _candidate_rejections(
+    token: str,
+    ev: dict,
+    context: dict,
+    trust_policy: dict | None,
+    check_config: dict | None,
+) -> list[str]:
+    ok, reason = _matches_method_token(token, ev, trust_policy=trust_policy, check_config=check_config)
+    if not ok:
+        return [reason or "wrong_type"]
+    return validate_runner_provenance(
+        token,
+        ev,
+        expected_subject=context.get("subject_digest"),
+        expected_policy=context.get("policy_digest"),
+        check_config=check_config,
+        require_full_provenance=bool(context.get("require_strict_provenance")),
+    )["reasons"]
+
+
+def check_satisfies_method_token(
+    token: str,
+    ev: dict,
+    *,
+    trust_policy: dict | None = None,
+    check_config: dict | None = None,
+) -> tuple[bool, str | None]:
+    reasons = _candidate_rejections(token, ev, {}, trust_policy, check_config)
+    return (False, reasons[0]) if reasons else (True, None)
 
 
 def compile_requirements(
@@ -844,11 +900,6 @@ def satisfies(
                     check_diagnostics.append(f"portable_missing_formal_tool:{ev_kind}")
                 else:
                     check_diagnostics.append(f"inconclusive_check:{cid}")
-            else:
-                passing_ev_ids.append(cid)
-                det = ev.get("details")
-                if isinstance(det, dict) and isinstance(det.get("witnesses"), list):
-                    observed_witnesses.update(str(w) for w in det["witnesses"] if isinstance(w, str))
 
     # Any verified counterexample ("refuted") on the obligation always causes overall fail.
     refuted_ids = [
@@ -966,17 +1017,18 @@ def satisfies(
             seen_subject_ids.add(str(ev_subj or subj or "default"))
             passing_candidates.append(ev)
             chk_cfg = checks_config.get(eid) if isinstance(checks_config, dict) else None
-            ok, reason = check_satisfies_method_token(
-                tok, ev, trust_policy=trust_policy, check_config=chk_cfg
-            )
-            if ok:
-                passing_any = True
-            else:
-                r = reason or "wrong_type"
-                leaf_reasons.append(r)
-                if r != "wrong_type":
-                    mismatch_subreasons.append(r)
-                rejected_refs.append({**ref, "reason": r})
+            rejected = _candidate_rejections(tok, ev, context, trust_policy, chk_cfg)
+            if rejected:
+                leaf_reasons.extend(rejected)
+                mismatch_subreasons.extend(r for r in rejected if r != "wrong_type")
+                rejected_refs.append({**ref, "reason": rejected[0]})
+                continue
+            passing_any = True
+            if eid not in passing_ev_ids:
+                passing_ev_ids.append(eid)
+                det = ev.get("details")
+                if isinstance(det, dict) and isinstance(det.get("witnesses"), list):
+                    observed_witnesses.update(w for w in det["witnesses"] if isinstance(w, str))
 
         if len(seen_subject_ids) > 1:
             return (
@@ -990,6 +1042,7 @@ def satisfies(
         formal_tool = formal_tool_for_token(tok)
         if (
             eff_profile == "portable"
+            and not any(r.startswith("method_evidence_mismatch:") for r in leaf_reasons)
             and formal_tool is not None
             and formal_tool_available_fn is not None
             and not formal_tool_available_fn(formal_tool)
@@ -1003,7 +1056,9 @@ def satisfies(
             )
 
         if passing_candidates and any(
-            r in ("wrong_type", "untrusted", "toy_command_rejected") for r in leaf_reasons
+            r in ("wrong_type", "untrusted", "toy_command_rejected")
+            or r.startswith("method_evidence_mismatch:")
+            for r in leaf_reasons
         ):
             got_kinds = ",".join(str(ev.get("kind", "unknown")) for ev in passing_candidates)
             check_diagnostics.append(f"method_evidence_mismatch:{tok}:{got_kinds}")

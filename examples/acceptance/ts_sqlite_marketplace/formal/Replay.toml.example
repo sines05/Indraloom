@@ -1,0 +1,11 @@
+# Copy to indraloom.toml in the fixture root and run: indraloom verify
+# This checks only the bounded order lifecycle and its implementation traces.
+version = 2
+
+[[checks]]
+id = "lifecycle"
+kind = "tlc"
+file = "formal/MarketplaceLifecycle.tla"
+cfg = "formal/MarketplaceLifecycle.cfg"
+replay = "formal/MarketplaceReplay.json"
+replay_argv = ["node", "cli.ts", "model-replay"]

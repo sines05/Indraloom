@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "indraloom"
-version = "2.3.2"
+version = "2.3.3"
 description = "A local-first engineering runtime for humans and coding agents"
 requires-python = ">=3.11"
 license = "MIT"
@@ -18,6 +18,14 @@ dev = ["hypothesis>=6.100"]
 property = ["hypothesis>=6.100"]
 visual = ["Pillow>=10.4"]
 browser = ["playwright>=1.49"]
+formal = ["z3-solver>=4.13"]
+full = [
+    "hypothesis>=6.100",
+    "Pillow>=10.4",
+    "playwright>=1.49",
+    "z3-solver>=4.13",
+]
+minimal = []
 
 [project.scripts]
 indraloom = "indraloom.cli:main"

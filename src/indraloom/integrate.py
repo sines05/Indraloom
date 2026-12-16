@@ -15,7 +15,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from .core import _runs, plan, require_pass, run
+from .core import _runs, git_repo_state, plan, require_pass, run
 
 
 _HOSTS = (
@@ -91,10 +91,25 @@ def _extract_git_tree(root: Path, treeish: str, dest: Path) -> None:
 
 
 def _staged_changes(root: Path) -> list[str] | None:
-    if not _has_git_head(root):
+    st = git_repo_state(root)
+    if st["state"] == "has_head":
+        base_tree = "HEAD"
+    elif st["state"] == "unborn" and isinstance(st.get("empty_tree"), str):
+        base_tree = str(st["empty_tree"])
+    else:
         return None
     res = subprocess.run(
-        ["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--"],
+        [
+            "git",
+            "--no-optional-locks",
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            base_tree,
+            "--",
+        ],
         cwd=root,
         capture_output=True,
         timeout=30,
@@ -345,7 +360,7 @@ def hook_run(
                     }
                 report = run(
                     snap,
-                    base="HEAD" if staged_diff is not None else None,
+                    base="HEAD" if (_has_git_head(root) and staged_diff is not None) else None,
                     changed_override=staged_diff,
                 )
                 return _result_from_report(event, report, verified_target=f"index:{index_digest[:12]}")

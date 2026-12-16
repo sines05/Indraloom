@@ -26,7 +26,12 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.fixtures_v231 import make_v1_v2_green_repo, spec_discovery_record  # noqa: E402
+from tests.fixtures_v231 import (  # noqa: E402
+    delegate_test_stages,
+    make_v1_v2_green_repo,
+    spec_discovery_record,
+    verification_plan,
+)
 
 
 class H05StageRoleFreshnessTests(unittest.TestCase):
@@ -58,7 +63,15 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
         )
         tid = task["task_id"]
         stages = {st["id"]: st for st in task["route"]["stages"]}
+        delegate_test_stages(repo, tid)
         store = ExternalArtifactStore(repo)
+
+        plan_spec = stages["lifecycle:plan"]
+        pinned = compile_stage_inputs(repo, task, plan_spec)["inputs_digest"]
+        revised_route = dict(task["route"])
+        revised_route["required_evidence"] = [*revised_route["required_evidence"], "OBL-NEW"]
+        revised_task = {**task, "route": revised_route}
+        self.assertNotEqual(pinned, compile_stage_inputs(repo, revised_task, plan_spec)["inputs_digest"])
 
         # Verify compile_stage_inputs reports explicit stage_role for key roles
         self.assertEqual(
@@ -220,7 +233,7 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
                     "assumptions": ["amount is integer minor units"],
                     "invariants": ["compute_fee(x) >= 0"],
                     "failure_modes": ["negative input clamped"],
-                    "test_plan": ["test_fee_negative"],
+                    "verification_plan": verification_plan(task),
                     "rollback_plan": ["git revert"],
                 }
             ),
@@ -337,13 +350,14 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
     def test_freshness_detects_decision_invalidation_missing_needs_and_dag_cycles(self) -> None:
         repo = make_v1_v2_green_repo(self.base, "h05-edge-repo")
         task = start_task(repo, intent="Fix fee rounding bug in app.py", actor="alice")
+        self.assertIn("OBL-Z3-SMT", task["route"]["required_evidence"])
         tid = task["task_id"]
         store = ExternalArtifactStore(repo)
 
         q = raise_question(
             repo,
             tid,
-            stage="bugfix:reproduce",
+            stage="lifecycle:discover",
             decision_key="rounding_mode",
             problem="Confirm rounding",
             evidence_refs=["app.py"],
@@ -352,7 +366,7 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
             recommendation="floor",
             recommendation_reason="Consistent",
             severity="blocking",
-            blocked_nodes=["bugfix:fix"],
+            blocked_nodes=["lifecycle:implement"],
         )
         dec1 = record_decision(
             repo,
@@ -370,7 +384,7 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
             name="repro.json",
             data=json.dumps({"sources": ["app.py"], "scope": "repro"}),
         )["ref"]
-        submit_checkpoint(repo, tid, stage="bugfix:reproduce", artifact=repro_ref, actor="alice")
+        submit_checkpoint(repo, tid, stage="lifecycle:discover", artifact=repro_ref, actor="alice")
 
         # Tamper checkpoint dependency_checkpoint_digests / missing_needs / decision_refs
         tdir = _task_dir(repo, tid, create=False)
@@ -389,17 +403,17 @@ class H05StageRoleFreshnessTests(unittest.TestCase):
             supersedes=dec1["decision_id"],
         )
         fresh_dec = check_checkpoints_freshness(repo, tid)
-        self.assertIn("bugfix:reproduce", fresh_dec["stale_checkpoints"])
-        self.assertIn("decision_invalidated", fresh_dec["stale_checkpoints"]["bugfix:reproduce"])
-        self.assertIn("bugfix:fix", fresh_dec["stale_closure"])
-        self.assertIn("bugfix:verify", fresh_dec["stale_closure"])
+        self.assertIn("lifecycle:discover", fresh_dec["stale_checkpoints"])
+        self.assertIn("decision_invalidated", fresh_dec["stale_checkpoints"]["lifecycle:discover"])
+        self.assertIn("lifecycle:implement", fresh_dec["stale_closure"])
+        self.assertIn("lifecycle:verify", fresh_dec["stale_closure"])
 
         # Inject DAG cycle in route -> check_checkpoints_freshness reports dag_valid=False & dag_cycle_detected
-        events[0]["payload"]["initial_snapshot"]["route"]["stages"][0]["needs"] = ["bugfix:verify"]
+        events[0]["payload"]["initial_snapshot"]["route"]["stages"][0]["needs"] = ["lifecycle:verify"]
         events_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
         fresh_cyc = check_checkpoints_freshness(repo, tid)
         self.assertFalse(fresh_cyc["dag_valid"])
-        self.assertEqual(fresh_cyc["stale_checkpoints"].get("bugfix:reproduce"), "dag_cycle_detected")
+        self.assertEqual(fresh_cyc["stale_checkpoints"].get("lifecycle:discover"), "dag_cycle_detected")
 
 
 if __name__ == "__main__":

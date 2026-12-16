@@ -195,6 +195,8 @@ def _build_binding_plan(
         for cid, chk in sorted(checks_map.items()):
             if is_toy_command_check(chk):
                 continue
+            if "model_replay" in tokens and not (chk.get("replay") and chk.get("replay_argv")):
+                continue
             if str(chk.get("kind", "")) in allowed_adapters:
                 candidate_checks.append(cid)
 
@@ -565,6 +567,7 @@ def compile_assurance_plan(
         "affected": reported_affected,
         "uncertain_graph": risk["uncertain_graph"],
         "analysis_summary": risk["analysis_summary"],
+        "formal_selection": risk["formal_selection"],
         "manifest": manifest,
         "manifest_digest": manifest_digest,
         "approvals_digest": approvals_digest,

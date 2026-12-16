@@ -45,7 +45,7 @@ from indraloom.repair import (
 )
 from indraloom.storage import ExternalArtifactStore
 from indraloom.tasks import load_task, start_task
-from tests.fixtures_v231 import make_blank_repo
+from tests.fixtures_v231 import delegate_test_stages, make_blank_repo
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -371,6 +371,7 @@ class P002IndependentReviewBypassTests(unittest.TestCase):
             intent="Implement ledger fee validation with independent code review",
             actor="alice",
         )
+        delegate_test_stages(repo, task["task_id"])
         return repo, home, task, {"prev_home": prev_home or "", "prev_key": prev_key or ""}
 
     def _restore(self, saved: dict[str, str]) -> None:

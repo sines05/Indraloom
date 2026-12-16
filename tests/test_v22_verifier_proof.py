@@ -1311,8 +1311,11 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                     None,
                     [],
                     "src/indraloom/assurance/evidence_types.py",
-                    'if ev_kind not in spec["allowed_adapters"]:\n        return False, "wrong_type"',
-                    "if False:\n        pass",
+                    # Mutate the decision at the evidence leaf. Removing just the
+                    # adapter allowlist now leaves the provenance guard intact.
+                    "ok, reason = _matches_method_token(token, ev, trust_policy=trust_policy, check_config=check_config)",
+                    'if token == "lean" and ev.get("kind") == "command":\n        return []\n    '
+                    "ok, reason = _matches_method_token(token, ev, trust_policy=trust_policy, check_config=check_config)",
                 ),
                 (
                     "mutant_drop_approval_check",

@@ -30,7 +30,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.fixtures_v231 import make_blank_repo, make_v1_v2_green_repo  # noqa: E402
+from tests.fixtures_v231 import make_blank_repo, make_v1_v2_green_repo, verification_plan  # noqa: E402
 
 
 class H03BindingCompletionTests(unittest.TestCase):
@@ -124,7 +124,7 @@ class H03BindingCompletionTests(unittest.TestCase):
                     "assumptions": ["amount is integer minor units"],
                     "invariants": ["fee >= 0"],
                     "failure_modes": ["negative amount clamps to 0"],
-                    "test_plan": ["unit test boundary values"],
+                    "verification_plan": verification_plan(task),
                     "rollback_plan": ["revert app.py commit"],
                 }
             ),

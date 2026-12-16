@@ -318,7 +318,11 @@ def task_handoff(
             f"indraloom workflow complete {stage_spec['workflow']} --step {stage_spec['step']} "
             f"--task-id {tid} --artifact <ref>"
         )
-        dlg = delegation_covering(task, stage_spec) if stage_spec.get("approval") else None
+        dlg = (
+            delegation_covering(task, stage_spec, require_verified=True)
+            if stage_spec.get("approval")
+            else None
+        )
         if dlg is not None:
             complete_cmd += " --approve"
             gates.append(
@@ -331,7 +335,8 @@ def task_handoff(
             gates.append(
                 "User approval required. Stop and present ONE consolidated summary (scope, settled rules, "
                 "defaults chosen, open questions); ask the user to approve, or to delegate approvals "
-                f'(`indraloom task delegate {tid} --statement "<user\'s words>"`). Do not write code first.'
+                f"(`indraloom task delegate {tid} --statement <words> --scope stages --stages {next_id} "
+                "--nonce <nonce> --signature <signed-json>`). Do not write code first."
             )
         if _stage_role(stage_spec) in ("code_review", "spec_review"):
             mode = review_settings(root_res)["mode"]
@@ -584,20 +589,49 @@ def scaffold(
     if target.exists() and target.is_symlink():
         raise ValueError("Choose a project document outside metadata and symlink directories")
 
+    from .checkpoints import stage_scaffold_sections
+
+    required_secs = stage_scaffold_sections(capability)
     lines = [f"# {guide['title']}", "", guide["summary"], "", f"Draft · `{capability}`", ""]
     lines.extend(["## Inputs and sources", ""])
-    lines.extend(f"- {item}:" for item in guide["inputs"])
+    lines.extend(f"- {item}: <fill: source or observation>" for item in guide["inputs"])
     lines.extend(["", "## Work plan", ""])
     lines.extend(f"{i}. {item}" for i, item in enumerate(guide["steps"], 1))
     if guide.get("pitfalls"):
         lines.extend(["", "## Common pitfalls", ""])
         lines.extend(f"- {item}" for item in guide["pitfalls"])
+    if required_secs:
+        for sec in required_secs:
+            lines.extend(["", f"## {sec['heading']}", "", sec["placeholder"]])
     for output in guide["outputs"]:
-        lines.extend(["", f"## {output}", "", "Decision or result:", "", "Evidence or file reference:"])
+        if any(output.lower() == sec["heading"].lower() for sec in required_secs):
+            continue
+        lines.extend(
+            [
+                "",
+                f"## {output}",
+                "",
+                "Decision or result: <fill: concrete decision or result>",
+                "",
+                "Evidence or file reference: <fill: file path or evidence reference>",
+            ]
+        )
     lines.extend(["", "## Acceptance checks", ""])
     lines.extend(f"- [ ] {item}" for item in guide["checks"])
     lines.extend(["", "## Open risks and follow-up owners", ""])
     content = "\n".join(lines)
+
+    schema_meta: dict[str, object] = {}
+    if required_secs:
+        schema_meta["required_sections"] = [
+            {
+                "id": sec["id"],
+                "heading": sec["heading"],
+                "json_keys": list(sec["json_keys"]),
+            }
+            for sec in required_secs
+        ]
+        schema_meta["minimal_example"] = "\n\n".join(sec["example_md"] for sec in required_secs)
 
     ext_runtime = is_external_runtime(root)
     use_external_store = (external_draft is True and not export_consent) or (
@@ -621,6 +655,7 @@ def scaffold(
             "exported": False,
             "export_consent": False,
             "status": "draft",
+            **schema_meta,
         }
 
     if ext_runtime and not export_consent:
@@ -633,7 +668,7 @@ def scaffold(
         raise ValueError("Choose a project document outside metadata and symlink directories")
     with target.open("x", encoding="utf-8") as stream:
         stream.write(content)
-    out = dict(capability=capability, path=relative.as_posix(), status="draft")
+    out = dict(capability=capability, path=relative.as_posix(), status="draft", **schema_meta)
     if external_draft is True or export_consent:
         eff_tid = task_id or "scaffold"
         safe_name = relative.as_posix().replace("/", "__")

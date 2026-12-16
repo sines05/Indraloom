@@ -29,7 +29,7 @@ from indraloom.eval_bench import (  # noqa: E402
 from indraloom.storage import ExternalArtifactStore  # noqa: E402
 from indraloom.supervisor import supervise_command  # noqa: E402
 from indraloom.tasks import load_task, start_task  # noqa: E402
-from tests.fixtures_v231 import init_git_repo, make_stage_artifact  # noqa: E402
+from tests.fixtures_v231 import delegate_test_stages, init_git_repo, make_stage_artifact  # noqa: E402
 from tests.test_v231_h10_av_oracles import (  # noqa: E402
     _eval_av1_escrow,
     _eval_av2_ownership,
@@ -38,10 +38,6 @@ from tests.test_v231_h10_av_oracles import (  # noqa: E402
     _eval_av5_auction,
     _eval_av6_accounting,
     _eval_av7_ux,
-)
-
-REPORT_SCRATCH_PATH = Path(
-    "/home/son/.gemini/antigravity/brain/78c2faf3-9f62-4d6f-ad3d-ed76aae908b3/scratch/h10_ablation_report.json"
 )
 
 _AV_FN_MAP = {
@@ -646,6 +642,7 @@ class H10EvalBenchTests(unittest.TestCase):
                     actor="alice",
                 )
 
+            delegate_test_stages(repo, tid)
             for st in task_obj["route"]["stages"]:
                 sid = st["id"]
                 if st.get("verified") or st.get("step") == "verify":
@@ -701,12 +698,9 @@ class H10EvalBenchTests(unittest.TestCase):
             require_nonempty_splits=("calibration", "regression", "held_out"),
         )
 
-        # Write full offline 3-arm report JSON to requested scratch path
-        try:
-            REPORT_SCRATCH_PATH.parent.mkdir(parents=True, exist_ok=True)
-            REPORT_SCRATCH_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        report_path = Path(os.environ.get("INDRALOOM_H10_REPORT_PATH", self.base / "ablation.json"))
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
         self.assertEqual(report["mode"], "scripted_offline_conformance")
         self.assertFalse(report["paid_live_llm_run"])
@@ -739,7 +733,7 @@ class H10EvalBenchTests(unittest.TestCase):
         cal_hard = report["summary_by_split"]["calibration"]["v2.3.1_hardened"]
         self.assertEqual(cal_hard["blocked_correctly"], _ratio_metric(8, 8))
         self.assertEqual(cal_hard["verified_fix"], _ratio_metric(8, 8))
-        self.assertTrue(REPORT_SCRATCH_PATH.is_file())
+        self.assertEqual(json.loads(report_path.read_text()), json.loads(json.dumps(report)))
 
 
 if __name__ == "__main__":

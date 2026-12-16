@@ -1,7 +1,20 @@
 # Changelog
 
 All notable changes to Indraloom are documented here.
-Release `2.3.2` is verified locally on Linux (Python 3.13, Lean 4.16.0, Java 21 TLC). Non-Linux CI runners (`macOS`/`Windows`) remain unverified locally.
+## [2.3.3] - 2026-12-16
+
+### Verification hardening and performance
+
+- Use a reviewed test inventory, separate portable and full CI jobs, fail on unexpected successes, and parallelize test modules. Git identity caching reduces repeated subprocess launches. Optional verification-result caching is limited to pure source-anchor checks. External commands always run again.
+- Handle staged and worktree changes before the first Git commit. Resolve npm workspace links within isolated snapshots and stop on dependency provisioning failures.
+- Expand English/Vietnamese risk assessment and validate structured verification plans. Validate evidence at requirement leaves, including alternatives and nested requirements. Include formal selection and replay checks for modeled behavior.
+- Bind user decisions to the actual question and authority. Preserve unresolved independent review findings across replacement reviews; do not infer reviewer activity from an empty plan.
+- Default the setup command to full readiness checks. Keep a dependency-free Python core for explicit minimal deployments; use the full extra and bootstrap for operational tools. Update packaged skills and preserve user-managed integration sections.
+
+### Upgrade notes
+
+- Re-run setup and verify. Earlier evidence does not gain stronger authority or new coverage automatically. A name supplied through `--actor` is not proof of human approval.
+- See `docs/benchmark-and-acceptance.md` for test scope and limitations. Local engineering verification is not a third-party signed certification.
 
 ## [2.3.2] - 2026-12-15
 

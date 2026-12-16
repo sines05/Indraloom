@@ -37,7 +37,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tests.fixtures_v231 import make_v1_v2_green_repo, spec_discovery_record  # noqa: E402
+from tests.fixtures_v231 import (  # noqa: E402
+    delegate_test_stages,
+    make_v1_v2_green_repo,
+    spec_discovery_record,
+)
 
 
 class H04DecisionsEventsTests(unittest.TestCase):
@@ -56,6 +60,7 @@ class H04DecisionsEventsTests(unittest.TestCase):
             os.environ["INDRALOOM_HOME"] = self.prev_home
 
     def _submit_discover(self, repo: Path, tid: str) -> None:
+        delegate_test_stages(repo, tid)
         store = ExternalArtifactStore(repo)
         disc_ref = store.put(
             task_id=tid,

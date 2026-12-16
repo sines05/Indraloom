@@ -103,6 +103,80 @@ def _load_packaged_skill() -> str:
     raise FileNotFoundError("Missing packaged Indraloom SKILL.md asset")
 
 
+def check_skill_sync(root: Path | None = None) -> dict[str, Any]:
+    """Verify packaged SKILL.md, repo SKILL.md, and host-installed skill/AGENTS.md blocks stay in sync."""
+    pkg_path = Path(__file__).resolve().parent / "assets" / "skills" / "indraloom" / "SKILL.md"
+    repo_path = Path(__file__).resolve().parents[2] / "integrations" / "skills" / "indraloom" / "SKILL.md"
+    packaged_text = _load_packaged_skill()
+    packaged_sha = _sha256_text_norm(packaged_text)
+    drifts: list[dict[str, Any]] = []
+
+    repo_sha: str | None = None
+    if repo_path.is_file():
+        repo_text = repo_path.read_text(encoding="utf-8")
+        repo_sha = _sha256_text_norm(repo_text)
+        if repo_sha != packaged_sha:
+            drifts.append(
+                {
+                    "kind": "repo_skill_drift",
+                    "path": str(repo_path),
+                    "expected_sha256": packaged_sha,
+                    "actual_sha256": repo_sha,
+                }
+            )
+
+    host_checks: list[dict[str, Any]] = []
+    if root is not None:
+        root_p = Path(root).resolve()
+        host_skill = root_p / ".agents" / "skills" / "indraloom" / "SKILL.md"
+        if host_skill.is_file() and not host_skill.is_symlink():
+            h_sha = _sha256_text_norm(host_skill.read_text(encoding="utf-8"))
+            synced = h_sha == packaged_sha
+            host_checks.append({"path": str(host_skill), "sha256": h_sha, "in_sync": synced})
+            if not synced:
+                drifts.append(
+                    {
+                        "kind": "host_skill_drift",
+                        "path": str(host_skill),
+                        "expected_sha256": packaged_sha,
+                        "actual_sha256": h_sha,
+                    }
+                )
+        agents_md = root_p / "AGENTS.md"
+        if agents_md.is_file() and not agents_md.is_symlink():
+            parsed = _parse_managed_block(agents_md.read_text(encoding="utf-8"))
+            if parsed is not None:
+                if parsed.get("malformed"):
+                    drifts.append({"kind": "malformed_managed_block", "path": str(agents_md)})
+                else:
+                    contains_skill = packaged_text.strip() in parsed.get("body", "")
+                    host_checks.append(
+                        {
+                            "path": str(agents_md),
+                            "block_sha256": parsed.get("body_digest"),
+                            "in_sync": contains_skill,
+                        }
+                    )
+                    if not contains_skill:
+                        drifts.append(
+                            {
+                                "kind": "agents_md_skill_drift",
+                                "path": str(agents_md),
+                                "expected_skill_sha256": packaged_sha,
+                            }
+                        )
+
+    return {
+        "in_sync": not drifts,
+        "packaged_path": str(pkg_path),
+        "packaged_sha256": packaged_sha,
+        "repo_path": str(repo_path) if repo_path.is_file() else None,
+        "repo_sha256": repo_sha,
+        "host_checks": host_checks,
+        "drifts": drifts,
+    }
+
+
 def _default_probe_runner(argv: list[str]) -> tuple[int, str, str]:
     """Run read-only --version/--help in an isolated temp HOME; never invoke paid models."""
     with tempfile.TemporaryDirectory(prefix="indraloom-probe-") as tmp_home:
@@ -2157,7 +2231,10 @@ def _plan_local_files_targets(
             if p_info["status"] == "ignored_managed":
                 return True
             if (
-                host in ("claude-code", "gemini-cli")
+                (
+                    host in ("claude-code", "gemini-cli")
+                    or (host in ("codex", "opencode") and chosen == "AGENTS.md")
+                )
                 and p_info["status"] == "ignored_unowned"
                 and p_info["safe_to_append_managed_block"]
             ):
@@ -4418,6 +4495,12 @@ def update_integration(
         inspected_files[mf["abs_path"]] = insp_f
 
     # Check user edits on managed blocks AND whole-file managed_files before apply
+    sibling_block_digests: dict[str, set[str]] = {}
+    for rec in records:
+        for rmb in rec.get("managed_blocks", []):
+            if isinstance(rmb, dict) and rmb.get("abs_path") and rmb.get("digest"):
+                sibling_block_digests.setdefault(str(rmb["abs_path"]), set()).add(str(rmb["digest"]))
+
     if plan_digest is not None:
         for mb in target.get("managed_blocks", []):
             insp_b = inspected_blocks.get(mb["abs_path"], {"status": "missing"})
@@ -4428,10 +4511,13 @@ def update_integration(
                     parsed = _parse_managed_block(payload.decode("utf-8"))
                 except UnicodeDecodeError as exc:
                     raise IntegrationError(f"Cannot update non-UTF-8 file {mb['path']}: {exc}") from exc
+                known_digests = sibling_block_digests.get(str(mb["abs_path"]), set())
+                if mb.get("digest"):
+                    known_digests = known_digests | {str(mb["digest"])}
                 if parsed and (
                     parsed.get("malformed")
                     or parsed["body_digest"] != parsed["header_digest"]
-                    or parsed["body_digest"] != mb.get("digest")
+                    or parsed["body_digest"] not in known_digests
                 ):
                     raise IntegrationError(
                         f"Cannot update {mb['path']}: managed block was edited by user; resolve manually."

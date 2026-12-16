@@ -13,6 +13,16 @@ from .config import load as load_config, review_settings
 from .contracts import build_work_item, canon_digest
 from .core import _inputs, digest as core_digest
 from .decisions import check_rule_provenance_gate, delegation_covering, list_questions
+from .review import (
+    BLOCKING_REVIEW_SEVERITIES,
+    compute_review_binding,
+    finding_resolution_evidence,
+    invalidate_stale_reviews,
+    list_open_review_findings,
+    load_review_record,
+    run_independent_review,
+    update_finding_status,
+)
 from .storage import locked_dir
 from .tasks import (
     _fmt_utc,
@@ -1195,6 +1205,159 @@ def build_repair_work_items(
         )
 
     # 7. Open blocking review findings -> agent repair work (never a wait for a human)
+    review_stage_ids = [
+        st["id"]
+        for st in stages
+        if st.get("step") == "review" or st.get("capability") in ("review.diff", "design.review")
+    ]
+    default_review_stage = review_stage_ids[0] if review_stage_ids else verify_stage
+    persisted_open_findings = [
+        f
+        for f in list_open_review_findings(
+            root_res, task_id, blocking_only=True, current_snapshot_only=False, task=task
+        )
+        if f.get("review_id")  # structured findings from review.py records
+    ]
+    for f in persisted_open_findings:
+        fid = str(f.get("id") or "")
+        dom = str(f.get("domain") or "spec")
+        sev = str(f.get("severity") or "high").lower()
+        rscope = str(f.get("review_scope") or "code_review")
+        repro = f.get("repro") or f.get("counterexample") or ""
+        repro_str = repro if isinstance(repro, str) else str(repro)
+        f_diff = str(f.get("diff_sha256") or "")
+        f_subj = str(f.get("subject_digest") or cur_subject)
+        f_stage = default_review_stage
+        fp = compute_failure_fingerprint(
+            error_kind="review_finding",
+            stage=f_stage or rscope,
+            check_id=f"{rscope}:{dom}:{fid}",
+            witness_text=f"{sev}:{f.get('summary') or ''}:{repro_str}",
+        )
+        rkey = compute_retry_key(
+            fingerprint=fp,
+            input_digest=cur_subject,
+            env_digest=f_diff or f_subj,
+        )
+        bud = evaluate_retry_budget(
+            task,
+            failure_fingerprint=fp,
+            retry_key=rkey,
+            error_kind="failed_check",
+            max_attempts_per_fingerprint=max_attempts_per_fingerprint,
+            max_total_repair_attempts=max_total_repair_attempts,
+            max_seconds=eff_sec,
+            max_cost=eff_cost,
+            pre_input_digest=cur_subject,
+            pre_env_digest=f_diff or f_subj,
+            now_utc=now_utc,
+        )
+        wid = finding_work_item_id(fid, rscope)
+        fp_rec = (task.get("repair_attempts") or {}).get(fp) or {}
+        had_blocked_identical = (
+            fp_rec.get("last_status") in ("blocked", "no_progress")
+            or fp_rec.get("blocked_reason") == "no_progress_identical_retry"
+        )
+        req_steps = [
+            "red_regression_test",
+            "fix",
+            "re_verify",
+            "invalidate_stale_reviews",
+            "re_review",
+        ]
+        if bud["escalated"]:
+            eff_reason = bud["blocked_reason"] or "repair_budget_exhausted"
+            req_auth = "human_user"
+            req_perms = ["human_approval"]
+            action_cmd = f"indraloom task status {task_id}"
+            next_act = (
+                f"Repair budget exhausted for {sev} review finding {fid!r} ({dom}); "
+                f"escalate to human owner with repro and bound diff {f_diff[:12]}."
+            )
+        elif (
+            not bud["allowed"]
+            and bud["blocked_reason"] == "no_progress_identical_retry"
+            and had_blocked_identical
+        ):
+            eff_reason = "no_progress_identical_retry"
+            req_auth = "agent"
+            req_perms = ["workspace_write", "verification_run"]
+            action_cmd = f"indraloom task repair {task_id} --work-item {wid}"
+            next_act = (
+                f"Blocked identical retry for review finding {fid!r}; add a failing regression test and modify "
+                f"code/spec so diff_sha256 changes before retrying `{action_cmd}`."
+            )
+        else:
+            eff_reason = "failed_check"
+            req_auth = "agent"
+            req_perms = ["workspace_write", "verification_run"]
+            action_cmd = f"indraloom task repair {task_id} --work-item {wid}"
+            next_act = (
+                f"Repair {sev} {dom} review finding {fid!r}: "
+                f"(1) reproduce with a failing assertion containing {fid!r} and run "
+                f"`indraloom verify --task-id {task_id}`, (2) implement fix, "
+                f"(3) re-run `indraloom verify --task-id {task_id}`, "
+                f"(4) have the host call indraloom.repair.execute_finding_repair_cycle with finding_id={fid!r}, "
+                f"review_scope={rscope!r} and independent re_review_runners for {dom!r}."
+            )
+
+        _add_item(
+            work_item_id=wid,
+            reason_code=eff_reason,
+            failure_fingerprint=fp,
+            source=fid,
+            blocker=f"Open {sev} {dom} review finding {fid!r} (diff={f_diff[:12]}): {f.get('summary') or ''}",
+            stage=f_stage,
+            required_authority=req_auth,
+            next_action=next_act,
+            command=action_cmd,
+            targeted_command=f"indraloom verify --task-id {task_id}",
+            failure_classification="review_finding",
+            check_id=f"{dom}:{fid}",
+            required_permissions=req_perms,
+            evidence={
+                "finding_id": fid,
+                "domain": dom,
+                "severity": sev,
+                "summary": f.get("summary"),
+                "repro": repro,
+                "counterexample": f.get("counterexample") or repro,
+                "diff_sha256": f_diff,
+                "subject_digest": f_subj,
+                "env_digest": f_diff or f_subj,
+                "review_scope": rscope,
+                "review_id": f.get("review_id"),
+                "stale": bool(f.get("stale")),
+                "required_steps": req_steps,
+            },
+            exit_criteria=[
+                f"Red regression test reproduces finding {fid!r} counterexample before fix",
+                f"Fix changes snapshot/diff from {f_diff[:12]} and passes `indraloom verify --task-id {task_id}`",
+                f"Stale {rscope} artifacts bound to old diff invalidated",
+                f"Fresh independent {rscope} passes with finding {fid!r} resolved or authorized waiver recorded",
+            ],
+            budget={
+                k: v
+                for k, v in {
+                    "fingerprint_attempts": bud["fingerprint_attempts"],
+                    "fingerprint_max": bud["fingerprint_max"],
+                    "remaining_fingerprint_attempts": bud["remaining_fingerprint_attempts"],
+                    "total_attempts": bud["total_attempts"],
+                    "total_max": bud["total_max"],
+                    "remaining_total_attempts": bud["remaining_total_attempts"],
+                    "elapsed_seconds": bud["elapsed_seconds"],
+                    "max_seconds": bud["max_seconds"],
+                    "remaining_seconds": bud["remaining_seconds"],
+                    "total_cost": bud["total_cost"],
+                    "max_cost": bud["max_cost"],
+                    "remaining_cost": bud["remaining_cost"],
+                    "retry_key": rkey,
+                }.items()
+                if v is not None
+            },
+            unlocks_count=max(2, _downstream_stage_count(stages, f_stage) + (2 if sev == "critical" else 1)),
+        )
+
     for sid, blk in sorted((task.get("review_blockers") or {}).items()):
         if sid in done_cps:
             continue
@@ -1247,7 +1410,7 @@ def build_repair_work_items(
             continue
         is_review = st.get("step") == "review" or st.get("capability") in ("review.diff", "design.review")
         is_approval = bool(st.get("approval"))
-        if is_approval and delegation_covering(task, st) is not None:
+        if is_approval and delegation_covering(task, st, require_verified=True) is not None:
             is_approval = False
         if is_review and review_mode != "human":
             is_review = False
@@ -1681,6 +1844,7 @@ def reconcile_verification_with_repair(
         reconcile_verdict: dict[str, Any] | None = None
         if ver_status == "pass" or not findings:
             if isinstance(active_att, dict) and active_att.get("attempt_id"):
+                pending_review = active_att.get("error_kind") == "review_finding"
                 fp = str(active_att.get("failure_fingerprint") or "resolved")
                 env_digest = str(active_att.get("pre_env_digest") or compute_env_digest(None, None))
                 post_rkey = compute_retry_key(fingerprint=fp, input_digest=cur_subject, env_digest=env_digest)
@@ -1692,11 +1856,11 @@ def reconcile_verification_with_repair(
                     error_kind=str(active_att.get("error_kind") or "failed_check"),
                     attempt_id=str(active_att["attempt_id"]),
                     work_item_id=active_att.get("work_item_id"),
-                    phase="resolved",
+                    phase="completed" if pending_review else "resolved",
                     counts_toward_budget=False,
                     check_id=active_att.get("check_id"),
                     stage=active_att.get("stage"),
-                    status="resolved",
+                    status="completed" if pending_review else "resolved",
                     pre_input_digest=active_att.get("pre_input_digest"),
                     pre_env_digest=active_att.get("pre_env_digest"),
                     post_input_digest=cur_subject,
@@ -1707,7 +1871,7 @@ def reconcile_verification_with_repair(
                     authority="runtime",
                     now_utc=now_utc,
                 )
-                action = "attempt_resolved"
+                action = "re_review_required" if pending_review else "attempt_resolved"
         else:
             primary = findings[0]
             if isinstance(active_att, dict) and active_att.get("failure_fingerprint"):
@@ -1869,6 +2033,252 @@ def reconcile_verification_with_repair(
         "budget": task.get("repair_budget_state"),
         "verdict": reconcile_verdict,
         "work_items": work_items,
+    }
+
+
+def finding_work_item_id(finding_id: str, review_scope: str) -> str:
+    prefix = "wi-review-finding-" if review_scope == "code_review" else "wi-review-finding-spec:"
+    return prefix + finding_id
+
+
+def build_finding_repair_work_items(
+    root: Path,
+    task_id: str,
+    *,
+    max_attempts_per_fingerprint: int = DEFAULT_MAX_ATTEMPTS_PER_FP,
+    max_total_repair_attempts: int = DEFAULT_MAX_TOTAL_REPAIR_ATTEMPTS,
+    max_seconds: float | None = None,
+    max_cost: float | None = None,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Return actionable repair work items specifically for open critical/high review findings."""
+    all_items = build_repair_work_items(
+        root,
+        task_id,
+        max_attempts_per_fingerprint=max_attempts_per_fingerprint,
+        max_total_repair_attempts=max_total_repair_attempts,
+        max_seconds=max_seconds,
+        max_cost=max_cost,
+        now_utc=now_utc,
+    )
+    return [
+        it
+        for it in all_items
+        if it.get("failure_classification") == "review_finding"
+        and str(it.get("work_item_id") or "").startswith("wi-review-finding-")
+    ]
+
+
+def review_verified_changes(
+    root: Path, task_id: str, runners: dict[str, Callable[[dict[str, Any]], list[dict[str, Any]]]]
+) -> dict[str, Any]:
+    """Host integration: run supplied reviewers or process one bounded, verified repair at a time."""
+    task = load_task(root, task_id)
+    if review_settings(root)["mode"] != "auto":
+        return {"status": "not_automatic"}
+    open_findings = list_open_review_findings(root, task_id, task=task)
+    if not open_findings:
+        return run_independent_review(root, task_id, reviewer_runners=runners)
+    for finding in open_findings:
+        if not finding.get("review_id") or finding["domain"] not in runners:
+            continue
+        scope = finding["review_scope"]
+        live = compute_review_binding(root, task_id, review_scope=scope, task=task)
+        if finding_resolution_evidence(root, task, finding, live):
+            return execute_finding_repair_cycle(
+                root, task_id, finding_id=finding["id"], review_scope=scope, re_review_runners=runners
+            )
+    return {"status": "repair_required", "open_findings": open_findings}
+
+
+def execute_finding_repair_cycle(
+    root: Path,
+    task_id: str,
+    *,
+    finding_id: str,
+    review_scope: str = "code_review",
+    regression_test_failed: bool = False,
+    fix_applied: bool = False,
+    verify_passed: bool = False,
+    re_review_runners: dict[str, Callable[[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    re_review_findings: list[dict[str, Any]] | None = None,
+    host_supports_subagents: bool = True,
+    reviewer_id: str | None = None,
+    actor: str = "agent",
+    max_attempts_per_fingerprint: int = DEFAULT_MAX_ATTEMPTS_PER_FP,
+    max_total_repair_attempts: int = DEFAULT_MAX_TOTAL_REPAIR_ATTEMPTS,
+    max_seconds: float | None = None,
+    max_cost: float | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Run one bounded findings-to-repair cycle: red regression test -> fix -> re-verify -> invalidate -> re-review."""
+    root_res = Path(root).resolve()
+    rec = load_review_record(root_res, task_id, review_scope)
+    if rec is None:
+        raise ValueError(f"No {review_scope!r} record found for task {task_id!r}")
+    target_finding = next(
+        (f for f in (rec.get("findings") or []) if isinstance(f, dict) and f.get("id") == finding_id),
+        None,
+    )
+    if target_finding is None:
+        raise ValueError(f"Finding {finding_id!r} not found in {review_scope!r} for task {task_id!r}")
+    if str(target_finding.get("severity") or "").lower() not in BLOCKING_REVIEW_SEVERITIES:
+        raise ValueError(f"Finding {finding_id!r} is non-blocking ({target_finding.get('severity')!r})")
+    if str(target_finding.get("status") or "open").lower() != "open":
+        return {
+            "schema": "indraloom.finding_repair/v1",
+            "status": "pass",
+            "resolved": True,
+            "finding_id": finding_id,
+            "review_scope": review_scope,
+            "already_closed": True,
+        }
+
+    wid = finding_work_item_id(finding_id, review_scope)
+    start_res = start_repair_attempt(
+        root_res,
+        task_id,
+        work_item_id=wid,
+        actor=actor,
+        max_attempts_per_fingerprint=max_attempts_per_fingerprint,
+        max_total_repair_attempts=max_total_repair_attempts,
+        max_seconds=max_seconds,
+        max_cost=max_cost,
+        now_utc=now_utc,
+    )
+    if not start_res.get("allowed"):
+        return {
+            "schema": "indraloom.finding_repair/v1",
+            "status": "fail" if start_res.get("escalated") else "inconclusive",
+            "resolved": False,
+            "escalated": bool(start_res.get("escalated")),
+            "blocked_reason": start_res.get("blocked_reason"),
+            "finding_id": finding_id,
+            "review_scope": review_scope,
+            "work_item_id": wid,
+            "budget": start_res.get("budget"),
+            "work_items": start_res.get("work_items") or [],
+        }
+
+    attempt_id = start_res.get("attempt_id")
+    old_diff = str(target_finding.get("diff_sha256") or "")
+    old_subject = str(target_finding.get("subject_digest") or "")
+    live_binding = compute_review_binding(root_res, task_id, review_scope=review_scope)
+    snapshot_changed = (
+        live_binding["diff_sha256"] != old_diff or live_binding["subject_digest"] != old_subject
+    )
+
+    # Legacy boolean hints are not evidence. Recompute from task-bound verification receipts.
+    evidence = finding_resolution_evidence(
+        root_res, load_task(root_res, task_id), target_finding, live_binding
+    )
+    missing_steps: list[str] = []
+    if not evidence:
+        missing_steps.extend(["red_regression_test", "re_verify"])
+    if not snapshot_changed:
+        missing_steps.append("fix")
+    if not host_supports_subagents or target_finding["domain"] not in (re_review_runners or {}):
+        missing_steps.append("re_review")
+
+    if missing_steps:
+        complete_repair_attempt(
+            root_res,
+            task_id,
+            attempt_id=attempt_id,
+            work_item_id=wid,
+            outcome="abandoned",
+            actor=actor,
+            now_utc=now_utc,
+        )
+        return {
+            "schema": "indraloom.finding_repair/v1",
+            "status": "fail",
+            "resolved": False,
+            "escalated": False,
+            "finding_id": finding_id,
+            "review_scope": review_scope,
+            "work_item_id": wid,
+            "attempt_id": attempt_id,
+            "missing_steps": missing_steps,
+            "snapshot_changed": snapshot_changed,
+            "old_diff_sha256": old_diff,
+            "new_diff_sha256": live_binding["diff_sha256"],
+            "budget": start_res.get("budget"),
+        }
+
+    # Invalidate stale review artifacts bound to the pre-fix diff/subject
+    inv_res = invalidate_stale_reviews(
+        root_res,
+        task_id,
+        scopes=[review_scope],
+        reason=f"repair_finding:{finding_id}",
+        force=True,
+    )
+
+    # Re-run independent read-only review on the changed scope
+    re_review_rec = run_independent_review(
+        root_res,
+        task_id,
+        review_scope=review_scope,
+        domains=[str(target_finding.get("domain") or "spec")],
+        reviewer_runners=re_review_runners,
+        findings=re_review_findings,
+        host_supports_subagents=host_supports_subagents,
+        reviewer_id=reviewer_id,
+    )
+
+    resolved_ok = (
+        re_review_rec["review_basis"] == "independent_agent_review" and not re_review_rec["reported_ids"]
+    )
+    if resolved_ok:
+        re_review_rec = update_finding_status(
+            root_res,
+            task_id,
+            finding_id,
+            review_scope=review_scope,
+            status="resolved",
+            resolution_evidence=evidence,
+        )["record"]
+    remaining_blocking = [
+        f
+        for f in (re_review_rec.get("findings") or [])
+        if str(f.get("severity") or "").lower() in BLOCKING_REVIEW_SEVERITIES
+        and str(f.get("status") or "open").lower() == "open"
+    ]
+
+    complete_repair_attempt(
+        root_res,
+        task_id,
+        attempt_id=attempt_id,
+        work_item_id=wid,
+        outcome="completed" if resolved_ok else "abandoned",
+        actor=actor,
+        now_utc=now_utc,
+    )
+
+    return {
+        "schema": "indraloom.finding_repair/v1",
+        "status": "pass" if resolved_ok and not remaining_blocking else "fail",
+        "resolved": resolved_ok,
+        "escalated": False,
+        "finding_id": finding_id,
+        "review_scope": review_scope,
+        "work_item_id": wid,
+        "attempt_id": attempt_id,
+        "steps_completed": [
+            "red_regression_test",
+            "fix",
+            "re_verify",
+            "invalidate_stale_reviews",
+            "re_review",
+        ],
+        "old_diff_sha256": old_diff,
+        "new_diff_sha256": live_binding["diff_sha256"],
+        "invalidated_reviews": inv_res.get("invalidated") or [],
+        "re_review_record": re_review_rec,
+        "remaining_blocking_findings": remaining_blocking,
+        "obligation_gaps": list(re_review_rec.get("obligation_gaps") or []),
+        "budget": start_res.get("budget"),
     }
 
 

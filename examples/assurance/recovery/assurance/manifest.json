@@ -42,6 +42,17 @@
       "critical": true
     },
     {
+      "id": "O-R3-REPLAY",
+      "requirement_id": "REQ-R3",
+      "invariant_id": "INV-R3",
+      "method": "model_replay",
+      "scope": "full",
+      "checks": ["lease-replay"],
+      "covers": ["OBL-MODEL-REPLAY"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
       "id": "O-R4-1",
       "requirement_id": "REQ-R4",
       "invariant_id": "INV-R4",

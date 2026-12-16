@@ -1,0 +1,13 @@
+{
+  "state": {"used": "used", "reserved": "reserved"},
+  "actions": {
+    "Reserve": {"api": "budget.step", "op": "reserve", "amount": 1},
+    "Commit": {"api": "budget.step", "op": "commit", "amount": 1},
+    "Release": {"api": "budget.step", "op": "release", "amount": 1}
+  },
+  "traces": [
+    ["Commit", "Release", "Reserve", "Reserve", "Reserve", "Commit", "Reserve", "Commit", "Reserve", "Commit", "Release"],
+    ["Reserve", "Release", "Reserve", "Commit", "Release", "Commit", "Reserve", "Release", "Reserve", "Commit"],
+    ["Reserve", "Reserve", "Release", "Reserve", "Commit", "Release"]
+  ]
+}

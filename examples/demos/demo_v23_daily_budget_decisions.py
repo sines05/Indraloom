@@ -74,6 +74,33 @@ def _write_budget_code(repo: Path, *, include_pending_holds: bool) -> None:
     )
 
 
+def _budget_verification_plan(task: dict) -> dict:
+    return {
+        "schema": "indraloom.verification_plan/v1",
+        "stage": "pre_code",
+        "entries": [
+            {
+                "requirement_id": "pending_hold_policy",
+                "invariant_id": "remaining_daily_budget",
+                "risk": "high",
+                "required_methods": ["unit", "boundary"],
+                "independent_oracle": "Hand-calculated examples from the approved hold policy",
+                "tool_spec": {
+                    "tool": "unittest",
+                    "fixture": "test_budget.py",
+                    "data": "settled amounts plus pending holds in cents",
+                    "bounds": [0, 10000],
+                },
+                "positive_controls": ["exactly spent budget leaves zero"],
+                "negative_controls": ["inverted hold policy disagrees with approved examples"],
+                "artifact_kind": "unit test report",
+                "exit_criteria": "All approved examples pass and inverted policy fails",
+                "obligation_ids": task["route"]["required_evidence"],
+            }
+        ],
+    }
+
+
 def _execute_demo(repo: Path) -> dict:
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
@@ -193,13 +220,15 @@ def _execute_demo(repo: Path) -> dict:
         ],
     )
 
-    # The product owner delegates stage approvals; the agent self-approves and the basis is recorded.
+    # The product owner delegates stage approvals via a verified channel; the agent self-approves and the basis is recorded.
     record_delegation(
         repo,
         tid,
         statement="Approve everything appropriate for this task, including the release step.",
         stages=["lifecycle:release"],
-        actor="coding-agent",
+        actor="product-owner",
+        source="interactive_user",
+        channel_verified=True,
     )
 
     store = ExternalArtifactStore(repo)
@@ -319,7 +348,8 @@ def _execute_demo(repo: Path) -> dict:
                         "alternatives": ["settled_only", "count_pending_holds"],
                         "assumptions": ["single currency USD minor units"],
                         "invariants": ["remaining_daily_budget >= 0"],
-                        "test_plan": ["test_budget.py"],
+                        "verification_plan": _budget_verification_plan(task),
+                        "rollback_plan": "Restore the previous hold policy and rerun budget tests",
                     }
                 ),
             )["ref"]
@@ -520,7 +550,8 @@ def _execute_demo(repo: Path) -> dict:
                         "alternatives": ["settled_only"],
                         "assumptions": ["revised pending_hold_policy=ignore_pending_holds"],
                         "invariants": ["remaining_daily_budget >= 0"],
-                        "test_plan": ["test_budget.py"],
+                        "verification_plan": _budget_verification_plan(cur_task),
+                        "rollback_plan": "Restore the previous hold policy and rerun budget tests",
                     }
                 ),
             )["ref"]

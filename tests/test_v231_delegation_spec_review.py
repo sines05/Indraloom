@@ -25,6 +25,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from tests.fixtures_v231 import (  # noqa: E402
+    delegate_test_stages,
     make_stage_artifact,
     make_v1_v2_green_repo,
     spec_discovery_record,
@@ -69,13 +70,15 @@ class DelegationSpecReviewTests(unittest.TestCase):
         ]
 
     def _advance_to(self, repo: Path, tid: str, target: str) -> None:
-        """Complete every required stage before `target` (approvals by the named user alice)."""
+        """Complete every required stage before `target` with scoped delegation."""
         store = ExternalArtifactStore(repo)
         for st in load_task(repo, tid)["route"]["stages"]:
             if st["id"] == target:
                 return
             if not st.get("required", True):
                 continue
+            if st.get("approval"):
+                delegate_test_stages(repo, tid, [st["id"]])
             task = load_task(repo, tid)
             if st.get("verified"):
                 rep = core_run(repo, task_id=tid, task=task["intent"])
@@ -129,14 +132,38 @@ class DelegationSpecReviewTests(unittest.TestCase):
         repo = self._repo("dlg")
         tid = start_task(repo, intent=HIGH_INTENT, actor="alice")["task_id"]
         self._advance_to(repo, tid, "lifecycle:scope")
-        dlg = record_delegation(repo, tid, statement="approve everything appropriate", actor="agent")
+        # Bare unverified agent-relayed statement delegation must be rejected fail-closed
+        unverified_dlg = record_delegation(
+            repo, tid, statement="approve everything appropriate", actor="agent"
+        )
+        self.assertEqual(unverified_dlg["approval_basis"], "agent_relay_unverified")
+        with self.assertRaisesRegex(ValueError, "delegation_unverified"):
+            submit_checkpoint(
+                repo,
+                tid,
+                stage="lifecycle:scope",
+                artifact=self._scope_ref(repo, tid),
+                approve=True,
+                actor="agent",
+            )
+        revoke_delegation(repo, tid)
+
+        # Verified delegation grants agent approval and records delegation basis
+        dlg = record_delegation(
+            repo,
+            tid,
+            statement="approve everything appropriate",
+            actor="alice",
+            source="interactive_user",
+            channel_verified=True,
+        )
         self.assertEqual(dlg["statement"], "approve everything appropriate")
         self.assertTrue(dlg["delegation_digest"])
 
         hand = task_handoff(repo, tid, budget=20000)
         self.assertEqual(hand["authority"], "agent")
         self.assertIn("--approve", hand["next_command"])
-        self.assertEqual(hand["delegations"][0]["delegation_id"], dlg["delegation_id"])
+        self.assertEqual(hand["delegations"][-1]["delegation_id"], dlg["delegation_id"])
 
         res = submit_checkpoint(
             repo,
@@ -149,22 +176,82 @@ class DelegationSpecReviewTests(unittest.TestCase):
         self.assertEqual(res["checkpoint"]["approval_basis"], f"delegation:{dlg['delegation_id']}")
 
         revoke_delegation(repo, tid)
-        self.assertEqual(load_task(repo, tid)["delegations"][0]["status"], "revoked")
+        self.assertEqual(load_task(repo, tid)["delegations"][-1]["status"], "revoked")
         self.assertEqual(task_handoff(repo, tid, budget=20000)["delegations"], [])
 
     def test_explicit_user_approval_records_user_basis(self) -> None:
+        from unittest.mock import patch
+
+        from indraloom.cli import dispatch, parser
+        from indraloom.decisions import sign_delegation_artifact
+
         repo = self._repo("userbasis")
         tid = start_task(repo, intent=HIGH_INTENT, actor="alice")["task_id"]
         self._advance_to(repo, tid, "lifecycle:scope")
-        res = submit_checkpoint(
+        args = [
+            "--root",
+            str(repo),
+            "workflow",
+            "complete",
+            "lifecycle",
+            "--step",
+            "scope",
+            "--task-id",
+            tid,
+            "--artifact",
+            self._scope_ref(repo, tid),
+            "--approve",
+            "--actor",
+            "alice",
+        ]
+        with self.assertRaisesRegex(ValueError, "stage_requires_user_approval_or_delegation"):
+            dispatch(parser().parse_args(args))
+        record_delegation(
             repo,
             tid,
-            stage="lifecycle:scope",
-            artifact=self._scope_ref(repo, tid),
-            approve=True,
-            actor="alice",
+            statement="Approval for a different context",
+            subject_digest="f" * 64,
+            source="host_ui",
+            channel_verified=True,
         )
-        self.assertEqual(res["checkpoint"]["approval_basis"], "user")
+        self.assertEqual(task_handoff(repo, tid, budget=20000)["authority"], "human_user")
+        for label in ("user", "alice"):
+            with self.assertRaisesRegex(ValueError, "stage_requires_user_approval_or_delegation"):
+                dispatch(parser().parse_args([*args[:-1], label, "--trust-level", "signed_external"]))
+        statement = "Approve only the scope stage"
+        with patch.dict(os.environ, INDRALOOM_DELEGATION_SIGNING_KEY="fixture-test-only"):
+            sig, nonce = sign_delegation_artifact(
+                task_id=tid,
+                statement=statement,
+                scope="stages",
+                stages=["lifecycle:scope"],
+                subject_digest=load_task(repo, tid)["context_digest"],
+            )
+            grant = parser().parse_args(
+                [
+                    "--root",
+                    str(repo),
+                    "task",
+                    "delegate",
+                    tid,
+                    "--statement",
+                    statement,
+                    "--scope",
+                    "stages",
+                    "--stages",
+                    "lifecycle:scope",
+                    "--nonce",
+                    nonce,
+                    "--signature",
+                    json.dumps(sig),
+                ]
+            )
+            dlg = dispatch(grant)
+            res = dispatch(parser().parse_args(args))
+            self.assertEqual(res["checkpoint"]["approval_basis"], f"delegation:{dlg['delegation_id']}")
+            revoke_delegation(repo, tid)
+            with self.assertRaisesRegex(ValueError, "delegation_replay_detected"):
+                dispatch(grant)
 
     def test_release_steps_not_covered_unless_listed(self) -> None:
         from indraloom.decisions import delegation_covering
@@ -193,6 +280,7 @@ class DelegationSpecReviewTests(unittest.TestCase):
         repo = self._repo("spec")
         task = start_task(repo, intent=HIGH_INTENT, actor="alice")
         tid = task["task_id"]
+        task = delegate_test_stages(repo, tid)
         scope_spec = {st["id"]: st for st in task["route"]["stages"]}["lifecycle:scope"]
 
         def check(**overrides: object) -> tuple[str, list[str]]:
@@ -230,7 +318,7 @@ class DelegationSpecReviewTests(unittest.TestCase):
 
         repo = self._repo("lowspec")
         task = start_task(repo, intent=HIGH_INTENT, actor="alice")
-        task = {**task, "risk": "medium"}
+        task = {**delegate_test_stages(repo, task["task_id"]), "risk": "medium"}
         scope_spec = {st["id"]: st for st in task["route"]["stages"]}["lifecycle:scope"]
         ref = self._put(
             repo, task["task_id"], "s.json", {"sources": ["app.py"], "scope": "small helper change"}
@@ -279,6 +367,25 @@ class DelegationSpecReviewTests(unittest.TestCase):
         self.assertEqual(fin["completion"], "granted", fin)
         self.assertEqual(fin["receipt"]["reviews"][0]["level"], "agent_independent")
         self.assertEqual(fin["receipt"]["reviews"][0]["reviewers"], ["review-subagent-1"])
+
+    def test_self_review_is_not_an_independent_checkpoint(self) -> None:
+        repo = self._repo("independent")
+        task = start_task(repo, intent=HIGH_INTENT, actor="alice")
+        self.assertTrue(task["route"]["review_policy"]["independent_required"])
+        tid = task["task_id"]
+        stage = "assurance:review"
+        self._advance_to(repo, tid, stage)
+        delegate_test_stages(repo, tid, [stage])
+        review = build_agent_review(
+            repo, tid, stage=stage, level="self_review", findings=[], self_review_reason="No subagent"
+        )
+        artifact = self._put(
+            repo, tid, "spec-review.json", {"stage": stage, "stage_role": "spec_review", "findings": []}
+        )
+        with self.assertRaisesRegex(ValueError, "self_review_cannot_satisfy_independent_review"):
+            submit_checkpoint(
+                repo, tid, stage=stage, approve=True, artifact=artifact, review_identity=review, actor="alice"
+            )
 
     def test_agent_review_rejects_reviewer_equal_author(self) -> None:
         repo, tid = self._feature_at_review("selfrev", None)

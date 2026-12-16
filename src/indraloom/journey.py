@@ -55,7 +55,7 @@ def validate(check):
 def _report(views, widths, steps, out):
     if not isinstance(views, list) or len(views) != len(widths):
         raise ValueError("Incomplete journey report")
-    count = failures = 0
+    count = failures = interactions = effect_assertions = 0
     for width, view in zip(widths, views):
         shot = f"journey-{width}.png"
         if not isinstance(view, dict) or view.get("width") != width or view.get("screenshot") != shot:
@@ -70,12 +70,22 @@ def _report(views, widths, steps, out):
             failures += 1
         elif "error" in view or n != len(steps):
             raise ValueError("Incomplete step results")
+        interacted = False
+        completed = n - 1 if "error" in view else n
+        for step in steps[:completed]:
+            if step["action"] in {"fill", "press", "click"}:
+                interactions += 1
+                interacted = True
+            elif interacted and step["action"] not in {"expect_no_overflow", "expect_accessible_name"}:
+                effect_assertions += 1
         count += sum(step["action"].startswith("expect_") for step in steps[:n])
+    if not failures and not effect_assertions:
+        raise ValueError("Journey needs a UI interaction followed by an assertion of its effect")
     return dict(
         status="fail" if failures else "pass",
         count=count,
         summary=f"{failures} of {len(widths)} viewports failed; {count} assertions attempted",
-        details={"views": views},
+        details={"views": views, "interactions": interactions, "effect_assertions": effect_assertions},
     )
 
 

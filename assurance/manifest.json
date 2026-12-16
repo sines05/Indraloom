@@ -73,6 +73,19 @@
       "critical": true
     },
     {
+      "id": "O-CORE-REPLAY",
+      "requirement_id": "REQ-FORMAL-VERIFICATION",
+      "invariant_id": "INV-FORMAL-VERIFICATION",
+      "method": "model_replay",
+      "scope": "full",
+      "checks": ["marketplace-replay"],
+      "covers": ["OBL-MODEL-REPLAY"],
+      "witnesses": [],
+      "negative_controls": ["neg-calibration"],
+      "min_count": 1,
+      "critical": true
+    },
+    {
       "id": "O-CORE-GUIDES",
       "requirement_id": "REQ-GUIDES-CATALOG",
       "invariant_id": "INV-GUIDES-CATALOG",

@@ -148,7 +148,7 @@ class DoctorAndSetupTests(unittest.TestCase):
             patch("importlib.util.find_spec", return_value=object()),
             patch("shutil.which", return_value="/usr/bin/tool"),
             patch("indraloom.doctor._has_chromium", return_value=(True, "/usr/bin/google-chrome")),
-            patch("indraloom.doctor._probe_browser_operational", return_value=(True, None)),
+            patch("indraloom.doctor.probe_browser_operational", return_value={"ok": True}),
         ):
             ok_rep = doctor(self.root, deep=True)
             browser = next(c for c in ok_rep["capabilities"] if c["id"] == "browser")
@@ -159,7 +159,10 @@ class DoctorAndSetupTests(unittest.TestCase):
             patch("importlib.util.find_spec", return_value=object()),
             patch("shutil.which", return_value="/usr/bin/tool"),
             patch("indraloom.doctor._has_chromium", return_value=(True, "/usr/bin/google-chrome")),
-            patch("indraloom.doctor._probe_browser_operational", return_value=(False, "Protocol error")),
+            patch(
+                "indraloom.doctor.probe_browser_operational",
+                return_value={"ok": False, "error": "Protocol error", "remediation": "Reinstall Chromium"},
+            ),
         ):
             bad_rep = doctor(self.root, deep=True)
             browser = next(c for c in bad_rep["capabilities"] if c["id"] == "browser")

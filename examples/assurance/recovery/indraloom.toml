@@ -66,6 +66,14 @@ file = "model/Recovery.tla"
 cfg = "model/Recovery.cfg"
 
 [[checks]]
+id = "lease-replay"
+kind = "tlc"
+file = "model/Lease.tla"
+cfg = "model/Lease.cfg"
+replay = "model/LeaseReplay.json"
+replay_argv = ["python", "replay.py"]
+
+[[checks]]
 id = "recovery-mutation"
 kind = "python_mutation"
 source = "recovery.py"

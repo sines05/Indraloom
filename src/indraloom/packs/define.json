@@ -169,13 +169,16 @@
       "Current dependencies"
     ],
     "outputs": [
-      "Decision record",
-      "Dependency sketch"
+      "Alternatives and tradeoffs",
+      "Assumptions and constraints",
+      "Invariants and failure modes",
+      "Verification Plan",
+      "Rollback plan"
     ],
     "steps": [
-      "Trace data ownership across the proposed boundary.",
-      "Compare two alternatives including the existing design.",
-      "Record failure behavior, migration cost and triggers for revisiting the decision."
+      "Trace data ownership across the proposed boundary and record explicit assumptions and constraints.",
+      "Compare two alternatives including the existing design with concrete tradeoffs.",
+      "Record invariants and failure modes. Before coding, map every route.required_evidence ID to entries[].obligation_ids in the structured Verification Plan and document rollback steps separately."
     ],
     "checks": [
       "Does each tradeoff reference a constraint?",

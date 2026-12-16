@@ -403,6 +403,9 @@ def parser():
     tdl.add_argument("--scope", choices=["all", "stages"], default="all")
     tdl.add_argument("--stages", default="", help="comma-separated stage ids (scope=stages or release)")
     tdl.add_argument("--exclude-stages", default="", help="comma-separated stage ids never delegated")
+    tdl.add_argument("--signature", help="HMAC signature JSON from the trusted delegation signer")
+    tdl.add_argument("--nonce", help="nonce supplied by the delegation signer")
+    tdl.add_argument("--expiry", help="UTC expiry included in the signed delegation")
     tdl.add_argument("--revoke", action="store_true")
     tdl.add_argument("--delegation-id", default=None, help="revoke only this delegation")
     tdl.add_argument("--actor", default="agent")
@@ -484,7 +487,7 @@ def parser():
     dc = commands.add_parser("doctor", help="inspect Python extras and external binaries for this project")
     dc.add_argument("--strict", action="store_true", help="require all optional capabilities too")
     dc.add_argument("--deep", action="store_true", help="launch Chromium to verify screenshot capability")
-    su = commands.add_parser("setup", help="plan or install missing Python/Playwright dependencies")
+    su = commands.add_parser("setup", help="plan or install the full verification toolchain")
     su.add_argument("targets", nargs="*", help="capability or adapter names (e.g. property, browser)")
     su.add_argument(
         "--for-project", action="store_true", help="target only capabilities required by indraloom.toml"
@@ -492,6 +495,12 @@ def parser():
     su.add_argument(
         "--all", action="store_true", dest="all_python", help="target all auto-installable Python extras"
     )
+    profiles = su.add_mutually_exclusive_group()
+    profiles.add_argument("--full", action="store_true", help="target full verification toolchain (default)")
+    profiles.add_argument("--minimal", action="store_true", help="explicit minimal stdlib-only profile")
+    su.add_argument("--offline", action="store_true", default=None, help="use local cache without network")
+    su.add_argument("--cache-dir", type=Path, help="local wheel/artifact cache directory")
+    su.add_argument("--no-resume", action="store_true", help="start setup fresh instead of resuming")
     su.add_argument("--apply", action="store_true", help="execute planned installation commands")
     su.add_argument("--force-chromium", action="store_true", help="reinstall Playwright Chromium binary")
     ev = commands.add_parser("eval", help="calibrate and run historical bug benchmarks across arms")
@@ -1345,13 +1354,13 @@ def dispatch(a):
                     )
                 except ValueError:
                     answer_val = a.answer_text
-                # Elevated authority / host_ui / signed_external requires signature in CLI
+                # Interactive user / host_ui / signed_external / elevated authority requires signature in CLI
                 needs_sig = (
-                    eff_source.strip().lower() in ("host_ui", "external_signed")
+                    eff_source.strip().lower() in ("interactive_user", "host_ui", "external_signed")
                     or a.role in ("domain_owner", "maintainer", "release_owner", "security_owner")
-                    or a.trust_level == "signed_external"
+                    or a.trust_level in ("interactive_user", "signed_external")
                 )
-                chan_ok = (sig_obj is not None) if needs_sig else True
+                chan_ok = (sig_obj is not None) if needs_sig else False
             else:
                 answer_val = ""
                 chan_ok = sig_obj is not None
@@ -1386,10 +1395,18 @@ def dispatch(a):
                 )
             if not a.statement:
                 raise ValueError("--statement with the user's verbatim words is required")
+            if a.signature is not None and not (a.nonce or "").strip():
+                raise ValueError("Signed delegation requires --nonce")
+            signature = json.loads(a.signature) if a.signature is not None else None
+            if a.signature is not None and not isinstance(signature, dict):
+                raise ValueError("--signature must be a JSON object")
             return record_delegation(
                 root,
                 task_obj["task_id"],
                 statement=a.statement,
+                signature=signature,
+                nonce=a.nonce,
+                expiry=a.expiry,
                 scope=a.scope,
                 stages=[s for s in a.stages.split(",") if s.strip()],
                 exclude_stages=[s for s in a.exclude_stages.split(",") if s.strip()],
@@ -1530,6 +1547,7 @@ def dispatch(a):
     if cmd == "setup":
         from .doctor import setup_env
 
+        profile = "minimal" if a.minimal else ("full" if a.full else None)
         return setup_env(
             root,
             a.targets or None,
@@ -1537,6 +1555,10 @@ def dispatch(a):
             all_python=a.all_python,
             apply=a.apply,
             force_chromium=a.force_chromium,
+            profile=profile,
+            offline=a.offline,
+            cache_dir=a.cache_dir,
+            resume=not a.no_resume,
         )
     if cmd == "eval":
         from .eval_bench import calibrate_dataset, run_eval

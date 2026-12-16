@@ -44,7 +44,7 @@ FIELDS = {
     "metamorphic": "argv cases",
     "mutation": "baseline mutated fingerprint stdin",
     "plugin": "argv options",
-    "tlc": "file cfg jar executable",
+    "tlc": "file cfg jar executable replay replay_argv",
     "lean": "file theorem executable forbid_trivial required_terms",
     "z3": "file expected executable",
     "visual": "candidate expected threshold",
@@ -91,6 +91,10 @@ def validate_check(name: str, c: dict) -> list[str]:
         raise ValueError(f"{name}: timeout must be finite and positive")
     if type(c.get("min_count", 1)) is not int or c.get("min_count", 1) < 1:
         raise ValueError(f"{name}: min_count must be a positive integer")
+    if kind == "tlc" and ("replay" in c or "replay_argv" in c):
+        if not isinstance(c.get("replay"), str) or not c["replay"].strip():
+            raise ValueError(f"{name}: replay needs a JSON mapping")
+        strings(c.get("replay_argv"), name + ".replay_argv")
     if kind in ("command", "junit", "plugin"):
         strings(c.get("argv"), name + ".argv")
         if kind in ("command", "junit") and "sandbox" in c:

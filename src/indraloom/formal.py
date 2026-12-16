@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -86,15 +87,29 @@ def _lean(text, theorem, forbid_trivial=False, required_terms=None, source_text=
 
 
 def _z3(text, expected):
-    answer = text.strip()
-    if answer not in ("sat", "unsat"):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
         return _result("inconclusive", "Expected one definitive Z3 answer")
+    answer = lines[0].lower()
+    if answer == "unknown" or answer not in ("sat", "unsat"):
+        return _result(
+            "inconclusive",
+            f"Z3 returned non-definitive answer: {lines[0][:120]}",
+            0,
+            expected=expected,
+            actual=answer,
+        )
+    # Multiple check-sat answers (e.g. "sat\nunsat") are ambiguous -> inconclusive
+    if any(ln.lower() in ("sat", "unsat", "unknown") for ln in lines[1:]):
+        return _result("inconclusive", "Expected one definitive Z3 answer")
+    extra: dict[str, object] = {"expected": expected, "actual": answer}
+    if len(lines) > 1:
+        extra["counterexample"] = "\n".join(lines[1:])[:4000]
     return _result(
         "pass" if answer == expected else "fail",
         f"Z3: {answer}, expected {expected}",
         1,
-        expected=expected,
-        actual=answer,
+        **extra,
     )
 
 
@@ -131,6 +146,8 @@ def _command(check, root, out):
         argv = [*argv, "-metadir", str(out.resolve() / "states"), "-config", str(cfg), str(model)]
         return argv, None, _tlc
     if kind == "lean":
+        if "executable" not in check:
+            executable = resolve_lean_tool() or executable
         theorem = check.get("theorem")
         forbid_trivial = check.get("forbid_trivial", False)
         if type(forbid_trivial) is not bool:
@@ -164,6 +181,8 @@ def _command(check, root, out):
             ),
         )
     if kind == "z3":
+        if "executable" not in check:
+            executable = resolve_z3_executable() or executable
         expected = check.get("expected")
         if expected not in ("sat", "unsat"):
             raise ValueError("Expected sat or unsat")
@@ -177,6 +196,85 @@ def _command(check, root, out):
     raise ValueError("Unsupported formal tool")
 
 
+def _tlc_traces(dot: str, mapping: dict, distinct: int) -> tuple[list, dict]:
+    """Read deterministic scalar states and named actions from TLC's exhaustive DOT dump."""
+    columns, actions = mapping["state"], mapping["actions"]
+    if not columns or not actions or not all(isinstance(v, str) and v for v in columns.values()):
+        raise ValueError("Missing replay mapping")
+    if len(set(columns.values()) | {"enabled"}) != len(columns) + 1:
+        raise ValueError("State columns must be unique and exclude enabled")
+    states, edges, initial = {}, {}, []
+    for line in dot.splitlines():
+        node = re.match(r'^(-?\d+) \[label=("(?:\\.|[^"\\])*")', line)
+        if node:
+            key, raw = node.groups()
+            state = {}
+            for item in json.loads(raw).splitlines():
+                name, value = item.removeprefix("/\\ ").split(" = ", 1)
+                state[columns[name]] = json.loads({"TRUE": "true", "FALSE": "false"}.get(value, value))
+            if len(state) != len(columns):
+                raise ValueError("Incomplete replay state mapping")
+            states[key] = state
+            if "style = filled" in line:
+                initial.append(key)
+        elif "->" in line:
+            edge = re.match(r'^(-?\d+) -> (-?\d+) \[label="([^"\\]+)"', line)
+            if not edge:
+                raise ValueError("Unsupported TLC edge")
+            start, end, action = edge.groups()
+            if start == end and action == "Next":
+                continue  # Explicit stutter
+            if edges.setdefault((start, action), end) != end:
+                raise ValueError("Non-deterministic replay action")
+    if len(initial) != 1 or len(states) != distinct or {a for _, a in edges} != set(actions):
+        raise ValueError("Incomplete TLC state or action coverage")
+    traces, enabled_actions = [], set()
+    for path in mapping["traces"]:
+        if not isinstance(path, list) or not path:
+            raise ValueError("Empty replay path")
+        current = initial[0]
+        steps = []
+        for action in path:
+            enabled = (current, action) in edges
+            if enabled:
+                current = edges[current, action]
+                enabled_actions.add(action)
+            steps.append({"action": action, "expected_state": {**states[current], "enabled": enabled}})
+        traces.append(steps)
+    if enabled_actions != set(actions):
+        raise ValueError("Not every mapped action exercised while enabled")
+    return traces, {key: value["api"] for key, value in actions.items()}
+
+
+def _replay_tlc(check, root, out, env, graph, details):
+    mapping = json.loads(_file(check, "replay", root, ".json").read_text(encoding="utf-8"))
+    traces, action_map = _tlc_traces(graph.read_text(encoding="utf-8"), mapping, details["distinct"])
+
+    def run_steps(steps):
+        # Never send the oracle's expected state or enabledness to the implementation.
+        inputs = [mapping["actions"][s["action"]] for s in steps]
+        result = execute(
+            check["replay_argv"],
+            root,
+            out,
+            timeout=check.get("timeout", 60),
+            env=env,
+            stdin=json.dumps(inputs),
+        )
+        if result["code"] != 0 or result["timed_out"] or result["error"] or result["truncated"]:
+            raise ValueError("Replay runner did not complete")
+        return json.loads(result["stdout"])["trace"]
+
+    return verify_model_to_code_replay(
+        model_digest=details["model_digest"],
+        traces=traces,
+        bounds=details["bounds"],
+        action_map=action_map,
+        code_runner=run_steps,
+        required_actions=list(action_map),
+    )
+
+
 def formal(check: dict, root: Path, out: Path) -> dict:
     from .storage import current_isolated_env, isolated_env_context, isolated_subprocess_env
 
@@ -186,19 +284,60 @@ def formal(check: dict, root: Path, out: Path) -> dict:
         return _result("inconclusive", str(exc))
     active_env = current_isolated_env()
     if active_env is not None:
-        run = execute(argv, root, out, timeout=check.get("timeout", 60), env=active_env, stdin=stdin)
-    else:
-        with tempfile.TemporaryDirectory(prefix="indraloom-formal-env-") as tmp_env:
-            iso_env = isolated_subprocess_env(Path(tmp_env))
-            with isolated_env_context(iso_env):
-                run = execute(argv, root, out, timeout=check.get("timeout", 60), env=iso_env, stdin=stdin)
+        return _run_formal(check, root, out, active_env, argv, stdin, classify)
+    with tempfile.TemporaryDirectory(prefix="indraloom-formal-env-") as tmp_env:
+        iso_env = isolated_subprocess_env(Path(tmp_env))
+        with isolated_env_context(iso_env):
+            return _run_formal(check, root, out, iso_env, argv, stdin, classify)
+
+
+def _run_formal(check, root, out, env, argv, stdin, classify):
+    if check["kind"] == "tlc":
+        try:
+            inputs = [
+                str(_file(check, k, root, suffix).relative_to(root.resolve()))
+                for k, suffix in (("file", ".tla"), ("cfg", ".cfg"), ("replay", ".json"))
+                if k in check
+            ]
+            closure = hash_file_closure(root, inputs)
+            if "replay" in check:
+                graph = out.resolve() / "replay.dot"
+                graph.unlink(missing_ok=True)
+                argv[-1:-1] = ["-dump", "dot,actionlabels", str(graph)]
+        except (ValueError, OSError) as exc:
+            return _result("inconclusive", f"Invalid TLC inputs: {exc}")
+    run = execute(argv, root, out, timeout=check.get("timeout", 60), env=env, stdin=stdin)
     if run["timed_out"] or run["error"] or run["truncated"] or run["code"] is None:
         return _result("inconclusive", run["error"] or "Incomplete formal tool execution")
     if run["code"] != 0:
         return _result("fail", f"{check['kind']} exited with code {run['code']}")
     if run["stderr"].strip():
         return _result("inconclusive", "Unexpected formal tool diagnostics on stderr")
-    return classify(run["stdout"].replace("\r\n", "\n"))
+    result = classify(run["stdout"].replace("\r\n", "\n"))
+    if check["kind"] != "tlc" or result["status"] != "pass":
+        return result
+    details = result["details"]
+    details.update(
+        coverage_scope="model_only",
+        closes_implementation_obligation=False,
+        tool_version=run["stdout"].splitlines()[0],
+    )
+    try:
+        if closure != hash_file_closure(root, inputs):
+            raise ValueError("TLC inputs changed during checking")
+        details.update(model_digest="sha256:" + closure["closure_sha256"], inputs=closure["files"])
+        config = _file(check, "cfg", root, ".cfg").read_text(encoding="utf-8")
+        details["bounds"] = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*([^\n]+)$", config))
+        if "replay" not in check:
+            return result
+        replay = _replay_tlc(check, root, out, env, out / "replay.dot", details)
+        if closure != hash_file_closure(root, inputs):
+            raise ValueError("Replay inputs changed")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        return _result("inconclusive", f"Incomplete TLC replay: {exc}", **details)
+    details.update(replay)
+    result.update(status=replay["status"], summary=replay["reason"])
+    return result
 
 
 _SPEC_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -209,21 +348,51 @@ _CMP_INT_OPS = frozenset({"<", "<=", ">", ">="})
 _ARITH_OPS = frozenset({"+", "-", "*"})
 
 
+TLA2TOOLS_SHA256 = "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f"
+LEAN_VERSION = "4.16.0"
+
+
+def resolve_lean_tool(name: str = "lean") -> str | None:
+    """Find the pinned toolchain directly, without triggering elan downloads."""
+    override = os.environ.get(f"INDRALOOM_{name.upper()}", "").strip()
+    if override:
+        return shutil.which(override)
+    home = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    tool = home / "toolchains" / f"leanprover--lean4---v{LEAN_VERSION}" / "bin" / name
+    if sys.platform == "win32":
+        tool = tool.with_suffix(".exe")
+    if tool.is_file() and shutil.which(str(tool)):
+        return str(tool)
+    found = shutil.which(name)
+    if found and Path(found).parent == home / "bin":
+        return None  # elan proxy may download a project-selected toolchain
+    return found
+
+
+def resolve_java() -> str | None:
+    java = Path.home() / ".local" / "share" / "indraloom" / "tools" / "java" / "bin" / "java"
+    return shutil.which("java") or (str(java) if java.is_file() else None)
+
+
 def resolve_tlc_command() -> list[str] | None:
     """Resolve TLC command prefix from PATH (`tlc`), INDRALOOM_TLC_JAR, or user data dir + java."""
     tlc_bin = shutil.which("tlc")
     if tlc_bin:
         return [tlc_bin]
-    java_bin = shutil.which("java")
+    java_bin = resolve_java()
     if not java_bin:
         return None
     env_jar = os.environ.get("INDRALOOM_TLC_JAR", "").strip()
-    candidates = ([Path(env_jar)] if env_jar else []) + [
-        Path.home() / ".local" / "share" / "indraloom" / "tools" / "tla2tools.jar"
-    ]
+    candidates = (
+        [Path(env_jar)]
+        if env_jar
+        else [Path.home() / ".local" / "share" / "indraloom" / "tools" / "tla2tools.jar"]
+    )
     for jar in candidates:
         if jar.is_file():
-            return [java_bin, "-cp", str(jar), "tlc2.TLC"]
+            with jar.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == TLA2TOOLS_SHA256:
+                    return [java_bin, "-cp", str(jar.resolve()), "tlc2.TLC"]
     return None
 
 
@@ -243,7 +412,8 @@ def resolve_z3_executable(executable: str | None = None) -> str | None:
         if found:
             return found
         return None
-    return shutil.which("z3")
+    bundled = Path(sys.executable).with_name("z3.exe" if os.name == "nt" else "z3")
+    return shutil.which("z3") or (str(bundled) if bundled.is_file() else None)
 
 
 def _validate_variables(variables: object) -> dict[str, str]:
@@ -1077,8 +1247,7 @@ def build_lean_proof_receipt(
         if cand.is_file() or shutil.which(executable):
             lean_bin = executable
     else:
-        env_lean = os.environ.get("INDRALOOM_LEAN", "").strip()
-        lean_bin = env_lean if (env_lean and Path(env_lean).is_file()) else shutil.which("lean")
+        lean_bin = resolve_lean_tool()
     if not lean_bin:
         return {
             "status": "inconclusive",
@@ -1478,4 +1647,199 @@ def classify_spurious_trace(
         "counterexample": counterexample,
         "replay": replay_result,
         "summary": "Model counterexample did not reproduce on target; classify before refining.",
+    }
+
+
+def select_formal_methods(
+    *,
+    risk: str = "low",
+    has_state_machine: bool = False,
+    has_money_or_assets: bool = False,
+    has_multi_actor: bool = False,
+    has_concurrency: bool = False,
+    has_arithmetic_constraints: bool = False,
+    has_assets: bool = False,
+    has_algorithmic_proof_need: bool = False,
+) -> dict:
+    """Targeted formal method selector (Section 6).
+
+    Never blindly forces all three of TLC/Z3/Lean solely because `risk == "high"`.
+    Selects methods based on concrete failure modes and returns inspectable reasons.
+    """
+    selected: list[str] = []
+    reasons: dict[str, str] = {}
+    not_applicable: dict[str, str] = {}
+
+    if has_state_machine and (has_money_or_assets or has_assets or has_multi_actor or has_concurrency):
+        selected.append("tlc")
+        reasons["tlc"] = "Finite-state transition system with assets/money, multiple actors, or concurrency."
+    else:
+        not_applicable["tlc"] = "No multi-actor/concurrent/asset state machine identified."
+
+    if has_arithmetic_constraints or has_money_or_assets:
+        selected.append("z3")
+        reasons["z3"] = "Arithmetic conservation, bounds, or constraint satisfiability rules present."
+    else:
+        not_applicable["z3"] = "No arithmetic/constraint bounds requiring SMT checking."
+
+    if has_algorithmic_proof_need:
+        selected.append("lean")
+        reasons["lean"] = "General mathematical/algorithmic invariant requiring unbounded proof."
+    else:
+        not_applicable["lean"] = "No general unbounded mathematical/algorithmic proof target specified."
+
+    return {
+        "risk": risk,
+        "selected": selected,
+        "reasons": reasons,
+        "not_applicable": not_applicable,
+        "forced_all_by_risk_alone": False,
+    }
+
+
+def verify_model_to_code_replay(
+    *,
+    model_digest: str,
+    traces: list[list[dict]],
+    action_map: dict[str, str] | None,
+    code_runner: object | None,
+    required_actions: list[str] | None = None,
+    bounds: dict | None = None,
+) -> dict:
+    """Replay model traces against real implementation and compare observed state after EVERY step.
+
+    If `action_map` or `code_runner` is missing, returns `model_only` (`status="inconclusive"`,
+    `closes_implementation_obligation=False`) rather than closing implementation obligations.
+    """
+    if not action_map or not callable(code_runner):
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_only",
+            "closes_implementation_obligation": False,
+            "reason": "missing_model_to_code_link",
+            "model_digest": model_digest,
+            "bounds": bounds or {},
+            "steps_checked": 0,
+        }
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(model_digest)):
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_only",
+            "closes_implementation_obligation": False,
+            "reason": "invalid_model_digest",
+            "steps_checked": 0,
+        }
+    if not traces or any(not tr for tr in traces):
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_and_code",
+            "closes_implementation_obligation": False,
+            "reason": "empty_or_vacuous_trace",
+            "model_digest": model_digest,
+            "bounds": bounds or {},
+            "steps_checked": 0,
+        }
+
+    seen_actions: set[str] = set()
+    steps_checked = 0
+    total_assertions = 0
+    for tr_idx, trace in enumerate(traces):
+        mapped_steps = []
+        for st in trace:
+            act = str(st.get("action") or "")
+            if (
+                not action_map.get(act)
+                or not isinstance(st.get("expected_state"), dict)
+                or not st["expected_state"]
+            ):
+                return {
+                    "status": "inconclusive",
+                    "coverage_scope": "model_only",
+                    "closes_implementation_obligation": False,
+                    "reason": f"unmapped_model_action:{act}",
+                    "model_digest": model_digest,
+                    "steps_checked": steps_checked,
+                }
+            seen_actions.add(act)
+            inputs = {k: v for k, v in st.items() if k != "expected_state"}
+            mapped_steps.append({**inputs, "mapped_api": action_map[act]})
+
+        observed_states = code_runner(mapped_steps)
+        if not isinstance(observed_states, list) or len(observed_states) != len(trace):
+            return {
+                "status": "inconclusive",
+                "coverage_scope": "model_and_code",
+                "closes_implementation_obligation": False,
+                "reason": "observed_trace_length_mismatch",
+                "trace_index": tr_idx,
+                "model_digest": model_digest,
+                "steps_checked": steps_checked,
+            }
+
+        for step_idx, (model_step, obs_state) in enumerate(zip(trace, observed_states)):
+            steps_checked += 1
+            expected_state = model_step.get("expected_state") or {}
+            if not isinstance(obs_state, dict):
+                return {
+                    "status": "fail",
+                    "coverage_scope": "model_and_code",
+                    "closes_implementation_obligation": False,
+                    "reason": "invalid_observed_state",
+                    "trace_index": tr_idx,
+                    "diverged_step": step_idx,
+                    "action": model_step.get("action"),
+                    "model_digest": model_digest,
+                    "steps_checked": steps_checked,
+                }
+            mismatches = {}
+            for k, exp_v in expected_state.items():
+                total_assertions += 1
+                if k not in obs_state or type(obs_state[k]) is not type(exp_v) or obs_state[k] != exp_v:
+                    mismatches[k] = {"expected": exp_v, "observed": obs_state.get(k)}
+            if mismatches:
+                return {
+                    "status": "fail",
+                    "coverage_scope": "model_and_code",
+                    "closes_implementation_obligation": False,
+                    "reason": "model_code_state_divergence",
+                    "trace_index": tr_idx,
+                    "diverged_step": step_idx,
+                    "action": model_step.get("action"),
+                    "mismatches": mismatches,
+                    "minimal_counterexample": trace[: step_idx + 1],
+                    "model_digest": model_digest,
+                    "steps_checked": steps_checked,
+                }
+
+    if total_assertions == 0:
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_and_code",
+            "closes_implementation_obligation": False,
+            "reason": "empty_expected_state_assertions",
+            "model_digest": model_digest,
+            "steps_checked": steps_checked,
+        }
+
+    missing_req = sorted(set(required_actions or []) - seen_actions)
+    if missing_req:
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_and_code",
+            "closes_implementation_obligation": False,
+            "reason": "insufficient_action_coverage",
+            "missing_actions": missing_req,
+            "model_digest": model_digest,
+            "steps_checked": steps_checked,
+        }
+
+    return {
+        "status": "pass",
+        "coverage_scope": "model_and_code",
+        "closes_implementation_obligation": True,
+        "reason": "model_to_code_replay_verified",
+        "model_digest": model_digest,
+        "bounds": bounds or {},
+        "steps_checked": steps_checked,
+        "actions_covered": sorted(seen_actions),
     }

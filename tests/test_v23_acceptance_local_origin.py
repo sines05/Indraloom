@@ -265,15 +265,6 @@ class V23AcceptanceLocalOriginTests(unittest.TestCase):
                 _git(r, "checkout", "-b", f"feat-{scope}-{'ctrl' if r == ctrl else 'cand'}")
 
             # Identical business changes (tracked modification + brand new untracked deliverable + pre-staged doc)
-            for r in (ctrl, cand):
-                (r / "app.py").write_text(
-                    "def mul(a: int, b: int) -> int:\n    return a * b\n\ndef double(a: int) -> int:\n    return a * 2\n",
-                    encoding="utf-8",
-                )
-                (r / "new_deliverable.txt").write_text("customer visible release note\n", encoding="utf-8")
-                (r / "staged_note.txt").write_text("pre-staged company note\n", encoding="utf-8")
-                _git(r, "add", "staged_note.txt")
-
             # Candidate runs full Indraloom SDLC lifecycle with active host integration & canary strings
             canary = f"INDRA_CANARY_{scope.upper()}_778899"
             prev = preview_integration(
@@ -291,9 +282,19 @@ class V23AcceptanceLocalOriginTests(unittest.TestCase):
                 "version = 1\n[[checks]]\nid = 'unit'\nkind = 'command'\n"
                 f"argv = {json.dumps([sys.executable, '-m', 'unittest', 'test_app.py'])}\n",
             )
+            # Start task BEFORE editing product files (SDLC task-start baseline discipline)
             task = start_task(cand, intent=f"Implement double helper cleanly ({canary})", actor="t13-dev")
             tid = task["task_id"]
             store = ExternalArtifactStore(cand)
+
+            for r in (ctrl, cand):
+                (r / "app.py").write_text(
+                    "def mul(a: int, b: int) -> int:\n    return a * b\n\ndef double(a: int) -> int:\n    return a * 2\n",
+                    encoding="utf-8",
+                )
+                (r / "new_deliverable.txt").write_text("customer visible release note\n", encoding="utf-8")
+                (r / "staged_note.txt").write_text("pre-staged company note\n", encoding="utf-8")
+                _git(r, "add", "staged_note.txt")
             from tests.fixtures_v231 import make_stage_artifact
 
             for st in task["route"]["stages"]:

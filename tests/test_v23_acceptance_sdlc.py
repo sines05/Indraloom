@@ -342,8 +342,9 @@ class V23AcceptanceSdlcTests(unittest.TestCase):
             repo, tid, question_id=q["question_id"], answer="nightly", source="cli_interactive", actor="alice"
         )
         store = ExternalArtifactStore(repo)
-        from tests.fixtures_v231 import make_stage_artifact
+        from tests.fixtures_v231 import delegate_test_stages, make_stage_artifact
 
+        delegate_test_stages(repo, tid)
         for st in t["route"]["stages"]:
             sid = st["id"]
             if (
@@ -375,6 +376,7 @@ class V23AcceptanceSdlcTests(unittest.TestCase):
         # Portable/normal patch_ready task works and blocks cross-worktree receipt replay
         t_patch = start_task(repo, intent="Fix small bug in app.py", deliverable="patch_ready", actor="alice")
         tp_id = t_patch["task_id"]
+        delegate_test_stages(repo, tp_id)
         for st in t_patch["route"]["stages"]:
             sid = st["id"]
             if st.get("verified") or st.get("step") == "verify":

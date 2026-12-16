@@ -17,7 +17,8 @@ from .decisions import (
     list_questions,
 )
 from .governance import verify_bound_job_receipts
-from .repair import classify_verification_run
+from .repair import classify_verification_run, finding_work_item_id
+from .review import evaluate_review_gate
 from .router import reclassify_task
 from .storage import (
     ExternalArtifactStore,
@@ -45,6 +46,117 @@ from .tasks import (
 from .workflow import workflow as run_workflow
 
 RECEIPT_SCHEMA = "indraloom.completion_receipt/v1"
+
+
+def classify_verdict_dimensions(
+    *,
+    technical_verdict: str,
+    completion: str,
+    workflow_status: str,
+    release_authorization: str,
+    reasons: list[str] | None = None,
+    missing: list[str] | None = None,
+    review_waived: bool = False,
+    self_review_used: bool = False,
+    has_external_blocker: bool = False,
+) -> dict[str, str]:
+    """Compute distinct technical_verdict, workflow_completion, and release_authorization dimensions.
+
+    Cleanly maps FAIL / INCONCLUSIVE / BLOCKED / N/A without breaking existing schema values.
+    """
+    tv = str(technical_verdict or "inconclusive")
+    if tv not in ("pass", "fail", "inconclusive", "not_applicable"):
+        tv = "inconclusive"
+
+    if tv == "not_applicable":
+        tech_class = "N/A"
+    elif tv == "fail":
+        tech_class = "FAIL"
+    elif has_external_blocker:
+        tech_class = "BLOCKED"
+    elif tv == "inconclusive":
+        tech_class = "INCONCLUSIVE"
+    else:
+        tech_class = "PASS"
+
+    if completion == "granted":
+        wf_completion = "granted"
+    elif has_external_blocker or workflow_status in ("blocked", "awaiting_user", "cancelled", "missing_task"):
+        wf_completion = "blocked"
+    else:
+        wf_completion = "incomplete"
+
+    if review_waived or self_review_used:
+        rel_auth_v2 = "waived_not_release_eligible"
+    elif release_authorization == "granted":
+        rel_auth_v2 = "authorized"
+    else:
+        rel_auth_v2 = "not_authorized"
+
+    return {
+        "technical_verdict": tv,
+        "technical_classification": tech_class,
+        "workflow_completion": wf_completion,
+        "release_authorization": rel_auth_v2,
+    }
+
+
+def describe_host_enforcement_boundary(
+    root: Path,
+    *,
+    enforcement: str | None = None,
+) -> dict[str, Any]:
+    """Honestly describe the host enforcement boundary (hook/runtime vs local-files-only hosts)."""
+    root_res = Path(root).resolve()
+    eff_enf = enforcement or active_enforcement_mode(root_res)
+    detected_hosts: list[dict[str, Any]] = []
+    hook_enforced = False
+
+    installs_dir = runtime_subdir(root_res, "state", create=False) / "installations"
+    if installs_dir.is_dir():
+        for rec_path in sorted(installs_dir.glob("*.json")):
+            if rec_path.is_symlink() or not rec_path.is_file():
+                continue
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            h_cap = str(rec.get("host_capability") or "local_files_only")
+            detected_hosts.append(
+                {
+                    "host": str(rec.get("host") or rec_path.stem),
+                    "enforcement": str(rec.get("enforcement") or eff_enf),
+                    "host_capability": h_cap,
+                }
+            )
+            if h_cap == "enforced" and eff_enf in ("local-enforce", "team-enforce"):
+                hook_enforced = True
+
+    if hook_enforced:
+        return {
+            "enforcement": eff_enf,
+            "mechanism": "hook_and_runtime",
+            "runtime_enforced": True,
+            "host_hook_enforced": True,
+            "can_prevent_premature_host_exit": True,
+            "detected_hosts": detected_hosts,
+            "limitation": None,
+        }
+    return {
+        "enforcement": eff_enf,
+        "mechanism": "local_files_only",
+        "runtime_enforced": True,
+        "host_hook_enforced": False,
+        "can_prevent_premature_host_exit": False,
+        "detected_hosts": detected_hosts,
+        "limitation": (
+            "Local-files-only or advisory host boundary: Indraloom enforces completion gates in CLI/runtime "
+            "(`indraloom verify`, `indraloom task finish`), but cannot externally prevent the host from "
+            "ending a turn without invoking `task finish`."
+        ),
+    }
 
 
 def _evaluate_verify_report(
@@ -166,22 +278,37 @@ def evaluate_completion(
         if rank[policy["enforcement"]] > rank[enf_mode]:
             enf_mode = str(policy["enforcement"])
 
+    host_boundary = describe_host_enforcement_boundary(root_res, enforcement=enf_mode)
+
     try:
         task = resolve_task(root_res, task_id)
     except ValueError as exc:
         msg = str(exc)
+        rel_legacy = "denied" if release_requested else "not_requested"
+        verdicts = classify_verdict_dimensions(
+            technical_verdict="inconclusive",
+            completion="blocked",
+            workflow_status="missing_task",
+            release_authorization=rel_legacy,
+            has_external_blocker=True,
+        )
         return {
             "schema": "indraloom.completion_eval/v1",
             "status": "inconclusive",
             "exit_code": 2,
             "completion": "blocked",
+            "workflow_completion": verdicts["workflow_completion"],
             "technical_verdict": "inconclusive",
             "workflow_status": "missing_task",
-            "release_authorization": "denied" if release_requested else "not_requested",
+            "release_authorization": rel_legacy,
+            "release_authorization_status": verdicts["release_authorization"],
+            "verdicts": verdicts,
             "enforcement": enf_mode,
+            "host_enforcement_boundary": host_boundary,
             "scope": "none",
             "reasons": [msg],
             "missing": ["active_task"],
+            "open_review_findings": [],
             "next": ['indraloom task start --intent "<describe task>"'],
             "can_end_turn": False,
             "receipt_ref": None,
@@ -189,19 +316,32 @@ def evaluate_completion(
 
     tid = task["task_id"]
     if task["status"] == "cancelled":
+        rel_legacy = "denied" if release_requested else "not_requested"
+        verdicts = classify_verdict_dimensions(
+            technical_verdict="inconclusive",
+            completion="blocked",
+            workflow_status="cancelled",
+            release_authorization=rel_legacy,
+            has_external_blocker=True,
+        )
         return {
             "schema": "indraloom.completion_eval/v1",
             "task_id": tid,
             "status": "inconclusive",
             "exit_code": 2,
             "completion": "blocked",
+            "workflow_completion": verdicts["workflow_completion"],
             "technical_verdict": "inconclusive",
             "workflow_status": "cancelled",
-            "release_authorization": "denied" if release_requested else "not_requested",
+            "release_authorization": rel_legacy,
+            "release_authorization_status": verdicts["release_authorization"],
+            "verdicts": verdicts,
             "enforcement": enf_mode,
+            "host_enforcement_boundary": host_boundary,
             "scope": task.get("route", {}).get("deliverable", "patch_ready"),
             "reasons": ["task_cancelled_not_completed"],
             "missing": [],
+            "open_review_findings": [],
             "next": ["Start a new task if work should resume."],
             "can_end_turn": True,
             "receipt_ref": None,
@@ -230,19 +370,32 @@ def evaluate_completion(
     blocking_qs = [q for q in open_qs if q.get("severity") in ("blocking", "critical")]
     if blocking_qs or task["status"] == "awaiting_user":
         q_ids = [q["question_id"] for q in blocking_qs]
+        rel_legacy = "denied" if release_requested else "not_requested"
+        verdicts = classify_verdict_dimensions(
+            technical_verdict="inconclusive",
+            completion="pending_user",
+            workflow_status="awaiting_user",
+            release_authorization=rel_legacy,
+            has_external_blocker=True,
+        )
         return {
             "schema": "indraloom.completion_eval/v1",
             "task_id": tid,
             "status": "inconclusive",
             "exit_code": 2,
             "completion": "pending_user",
+            "workflow_completion": verdicts["workflow_completion"],
             "technical_verdict": "inconclusive",
             "workflow_status": "awaiting_user",
-            "release_authorization": "denied" if release_requested else "not_requested",
+            "release_authorization": rel_legacy,
+            "release_authorization_status": verdicts["release_authorization"],
+            "verdicts": verdicts,
             "enforcement": enf_mode,
+            "host_enforcement_boundary": host_boundary,
             "scope": task.get("route", {}).get("deliverable", "patch_ready"),
             "reasons": ["awaiting_user_decision:" + ",".join(q_ids or ["open_question"])],
             "missing": q_ids,
+            "open_review_findings": [],
             "next": [f"Present open question(s) {', '.join(q_ids)} to the user and await decision."],
             "can_end_turn": True,
             "receipt_ref": None,
@@ -277,12 +430,35 @@ def evaluate_completion(
 
     # Verify independent review requirement using canonical ReviewPolicy + on-disk verified checkpoint
     rev_pol = normalize_review_policy(eff_route.get("review_policy"))
+    review_stages = [
+        st["id"] for st in eff_route.get("stages", []) if _stage_role(st) in ("code_review", "spec_review")
+    ]
+    cp_review_waived = False
+    cp_self_review = False
+    for rs in review_stages:
+        cp_rec = load_stage_checkpoint(root_res, tid, rs)
+        if cp_rec is not None:
+            rl = str(cp_rec.get("review_level") or "")
+            if rl == "waived":
+                cp_review_waived = True
+            elif rl == "self_review":
+                cp_self_review = True
+
+    review_gate = evaluate_review_gate(root_res, tid, task=task)
+    open_review_findings = list(review_gate.get("open_blocking_findings") or [])
+    for rg_reason in review_gate.get("reasons") or []:
+        if rg_reason not in reasons:
+            reasons.append(rg_reason)
+    if open_review_findings:
+        first_f = open_review_findings[0]
+        next_actions.append(
+            f"Repair open {first_f['severity']} review finding {first_f['id']!r} via "
+            f"`indraloom task repair {tid} --work-item {finding_work_item_id(first_f['id'], first_f['review_scope'])}`"
+        )
+
     if rev_pol.get("independent_required"):
-        review_stages = [
-            st["id"]
-            for st in eff_route.get("stages", [])
-            if _stage_role(st) in ("code_review", "spec_review")
-        ]
+        if cp_self_review:
+            reasons.append("self_review_cannot_satisfy_independent_review")
         if not any(
             rs in cp_map
             and rs not in fresh_info["stale_checkpoints"]
@@ -291,6 +467,9 @@ def evaluate_completion(
         ):
             if "review" not in missing:
                 reasons.append("missing_independent_review")
+
+    review_waived = bool(cp_review_waived or review_gate.get("waived"))
+    self_review_used = bool(cp_self_review or review_gate.get("self_review_used"))
 
     tech_verdict, rep_obj, tech_reasons, ev_digests = _evaluate_verify_report(
         root_res, task, report_artifact=report
@@ -329,6 +508,9 @@ def evaluate_completion(
 
     if not want_release:
         rel_auth = "not_requested"
+    elif review_waived or self_review_used:
+        rel_auth = "denied"
+        reasons.append("waived_review_not_release_eligible")
     elif not legacy_single_run_eligible:
         rel_auth = "denied" if tech_verdict == "fail" else "inconclusive"
         reasons.append("release_authorization_not_satisfied")
@@ -383,12 +565,23 @@ def evaluate_completion(
     else:
         wf_status = "ready_to_finish" if task["status"] != "completed" else "completed"
 
-    failed = tech_verdict == "fail" or any(
-        r.startswith("failed_checks:") or r.startswith("verify_report_") for r in reasons
+    failed = (
+        tech_verdict == "fail"
+        or bool(open_review_findings)
+        or any(
+            r.startswith("failed_checks:")
+            or r.startswith("verify_report_")
+            or r.startswith("open_review_finding:")
+            for r in reasons
+        )
+    )
+    has_external_blocker = bool(
+        task["status"] == "blocked" or bool(budget_state.get("escalated")) or drift["rebind_required"]
     )
     can_grant = (
         not reasons
         and not missing
+        and not open_review_findings
         and tech_verdict in ("pass", "not_applicable")
         and (not want_release or rel_auth == "granted")
     )
@@ -405,6 +598,18 @@ def evaluate_completion(
         status = "inconclusive"
         exit_code = 2
         completion = "blocked"
+
+    verdicts = classify_verdict_dimensions(
+        technical_verdict=tech_verdict,
+        completion=completion,
+        workflow_status=wf_status,
+        release_authorization=rel_auth,
+        reasons=reasons,
+        missing=missing,
+        review_waived=review_waived,
+        self_review_used=self_review_used,
+        has_external_blocker=has_external_blocker,
+    )
 
     if not next_actions and not can_grant:
         if task["status"] == "blocked" and bool(budget_state.get("escalated")):
@@ -429,14 +634,20 @@ def evaluate_completion(
         "status": status,
         "exit_code": exit_code,
         "completion": completion,
+        "workflow_completion": verdicts["workflow_completion"],
         "technical_verdict": tech_verdict,
         "legacy_single_run_eligible": legacy_single_run_eligible,
         "workflow_status": wf_status,
         "release_authorization": rel_auth,
+        "release_authorization_status": verdicts["release_authorization"],
+        "verdicts": verdicts,
         "enforcement": enf_mode,
+        "host_enforcement_boundary": host_boundary,
         "scope": eff_route.get("deliverable", "patch_ready"),
         "reasons": reasons,
         "missing": missing,
+        "open_review_findings": open_review_findings,
+        "review_gate": review_gate,
         "next": next_actions,
         "can_end_turn": can_grant or task["status"] == "blocked",
         "receipt_ref": task.get("completion_receipt_ref") if can_grant else None,
@@ -501,9 +712,13 @@ def finish_task(
                         "status": "pass",
                         "exit_code": 0,
                         "completion": "granted",
+                        "workflow_completion": audit_res["workflow_completion"],
                         "technical_verdict": audit_res["technical_verdict"],
                         "workflow_status": "completed",
                         "release_authorization": audit_res["release_authorization"],
+                        "release_authorization_status": audit_res["release_authorization_status"],
+                        "verdicts": audit_res["verdicts"],
+                        "host_enforcement_boundary": audit_res["host_enforcement_boundary"],
                         "reused": True,
                         "receipt": audit_res["receipt"],
                         "receipt_ref": str(ev["payload"]["receipt_ref"]),
@@ -538,9 +753,13 @@ def finish_task(
                     "status": "pass",
                     "exit_code": 0,
                     "completion": "granted",
+                    "workflow_completion": audit_res["workflow_completion"],
                     "technical_verdict": audit_res["technical_verdict"],
                     "workflow_status": "completed",
                     "release_authorization": audit_res["release_authorization"],
+                    "release_authorization_status": audit_res["release_authorization_status"],
+                    "verdicts": audit_res["verdicts"],
+                    "host_enforcement_boundary": audit_res["host_enforcement_boundary"],
                     "reused": True,
                     "receipt": audit_res["receipt"],
                     "receipt_ref": task["completion_receipt_ref"],
@@ -635,10 +854,16 @@ def finish_task(
                 "approvals": approvals,
                 "auto_approved_stages": [a for a in approvals if a["basis"].startswith("delegation:")],
                 "reviews": reviews,
+                "open_review_findings": list(ev.get("open_review_findings") or []),
+                "review_summary": (ev.get("review_gate") or {}).get("records", {}),
                 "technical_verdict": ev["technical_verdict"],
                 "workflow_status": "completed",
                 "completion": "granted",
+                "workflow_completion": ev["workflow_completion"],
                 "release_authorization": ev["release_authorization"],
+                "release_authorization_status": ev["release_authorization_status"],
+                "verdicts": dict(ev["verdicts"]),
+                "host_enforcement_boundary": dict(ev["host_enforcement_boundary"]),
                 "scope": ev["scope"],
                 "issued_at": issued_at,
                 "issuer": issuer,
@@ -679,9 +904,13 @@ def finish_task(
                 "status": "pass",
                 "exit_code": 0,
                 "completion": "granted",
+                "workflow_completion": ev["workflow_completion"],
                 "technical_verdict": ev["technical_verdict"],
                 "workflow_status": "completed",
                 "release_authorization": ev["release_authorization"],
+                "release_authorization_status": ev["release_authorization_status"],
+                "verdicts": ev["verdicts"],
+                "host_enforcement_boundary": ev["host_enforcement_boundary"],
                 "reused": False,
                 "receipt": receipt,
                 "receipt_ref": stored["ref"],
@@ -700,9 +929,14 @@ def finish_task(
         "status": ev["status"],
         "exit_code": ev["exit_code"],
         "completion": ev["completion"],
+        "workflow_completion": ev["workflow_completion"],
         "technical_verdict": ev["technical_verdict"],
         "workflow_status": ev["workflow_status"],
         "release_authorization": ev["release_authorization"],
+        "release_authorization_status": ev["release_authorization_status"],
+        "verdicts": ev["verdicts"],
+        "host_enforcement_boundary": ev["host_enforcement_boundary"],
+        "open_review_findings": ev.get("open_review_findings", []),
         "reasons": ev["reasons"],
         "missing": ev["missing"],
         "next": ev["next"],
@@ -871,6 +1105,12 @@ def audit_completion_receipt(
     stage_by_id = {st["id"]: st for st in task.get("route", {}).get("stages", [])}
     for sid, exp_dig in stage_digests.items():
         cp_rec = load_stage_checkpoint(root_res, rec["task_id"], sid)
+        if (
+            cp_rec
+            and cp_rec.get("review_level") == "self_review"
+            and task.get("route", {}).get("review_policy", {}).get("independent_required")
+        ):
+            raise ValueError("Self-review cannot satisfy an independent review requirement")
         st_spec = stage_by_id.get(sid, {})
         st_role = _stage_role(st_spec) if st_spec else ""
         if cp_rec is not None:
@@ -909,12 +1149,36 @@ def audit_completion_receipt(
     if open_qs:
         raise ValueError("Completion receipt invalid while blocking questions remain open")
 
+    # Verify no unresolved critical/high review findings or invalid self-review remain for current snapshot
+    rev_gate = evaluate_review_gate(root_res, rec["task_id"], task=task)
+    if rev_gate["open_blocking_findings"]:
+        raise ValueError("Completion receipt invalid while open critical/high review findings remain")
+    if any(r.startswith("self_review_cannot_satisfy_independent_review") for r in rev_gate["reasons"]):
+        raise ValueError(
+            "Completion receipt invalid: self_review cannot satisfy independent_review obligation"
+        )
+    if (release_requested or expected_scope == "release_ready" or rec.get("scope") == "release_ready") and (
+        rev_gate["waived"] or rev_gate["self_review_used"]
+    ):
+        raise ValueError("Completion receipt not release eligible: review was waived or self-reviewed")
+
+    if rev_gate["reasons"]:
+        raise ValueError(f"Completion receipt invalid: {rev_gate['reasons']}")
+
     # Verify evidence_digests against fresh verification evidence
     if task.get("route", {}).get("verification_applicability") == "required":
         t_verdict, _, _, cur_ev_digests = _evaluate_verify_report(root_res, task)
         if t_verdict != "pass" or rec.get("evidence_digests") != cur_ev_digests:
             raise ValueError("Completion receipt evidence_digests mismatch or verification no longer passing")
 
+    verdicts = rec.get("verdicts") or classify_verdict_dimensions(
+        technical_verdict=rec["technical_verdict"],
+        completion=rec["completion"],
+        workflow_status=rec.get("workflow_status", "completed"),
+        release_authorization=rec["release_authorization"],
+        review_waived=bool(rev_gate["waived"]),
+        self_review_used=bool(rev_gate["self_review_used"]),
+    )
     return {
         "schema": "indraloom.completion_audit/v1",
         "status": "pass",
@@ -924,6 +1188,12 @@ def audit_completion_receipt(
         "scope": rec["scope"],
         "technical_verdict": rec["technical_verdict"],
         "completion": rec["completion"],
+        "workflow_completion": rec.get("workflow_completion") or verdicts["workflow_completion"],
         "release_authorization": rec["release_authorization"],
+        "release_authorization_status": rec.get("release_authorization_status")
+        or verdicts["release_authorization"],
+        "verdicts": verdicts,
+        "host_enforcement_boundary": rec.get("host_enforcement_boundary")
+        or describe_host_enforcement_boundary(root_res),
         "receipt": rec,
     }

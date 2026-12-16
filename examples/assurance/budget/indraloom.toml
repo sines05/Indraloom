@@ -110,3 +110,17 @@ include = ["checks/calibrate_budget.py"]
 id = "budget-review"
 kind = "plugin"
 argv = ["python3", "checks/verify_budget.py", "bud-review"]
+
+[[checks]]
+id = "budget-lifecycle"
+kind = "tlc"
+file = "model/Budget.tla"
+cfg = "model/Budget.cfg"
+replay = "model/replay.json"
+replay_argv = ["python3", "replay_driver.py"]
+
+[[checks]]
+id = "budget-bounds"
+kind = "z3"
+file = "model/bounds.smt2"
+expected = "unsat"

@@ -7,7 +7,14 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .assurance.assess import _DOC_POLICY_MARKERS, _UI_EXTS, _VERIFIER_PATHS, assess_risk
+from .assurance.assess import (
+    _DOC_POLICY_MARKERS,
+    _UI_EXTS,
+    _VERIFIER_PATHS,
+    assess_risk,
+    evaluate_semantic_risk,
+    redact_prompt_text,
+)
 from .assurance.compiler import compile_assurance_plan
 from .config import load as load_config
 from .contracts import canon_digest, normalize_review_policy
@@ -342,6 +349,9 @@ def route_task(
     root: Path,
     *,
     intent: str,
+    raw_user_prompt: str | None = None,
+    agent_summary: str | None = None,
+    risk_declaration: dict[str, Any] | None = None,
     base: str | None = None,
     deliverable: str | None = None,
     agent_hints: dict[str, Any] | None = None,
@@ -354,6 +364,14 @@ def route_task(
         raise ValueError("intent must be a nonblank string")
     if deliverable is not None and deliverable not in DELIVERABLE_ORDER:
         raise ValueError(f"Unsupported deliverable: {deliverable!r}")
+
+    eff_risk_decl = risk_declaration
+    if (
+        eff_risk_decl is None
+        and isinstance(agent_hints, dict)
+        and isinstance(agent_hints.get("risk_declaration"), dict)
+    ):
+        eff_risk_decl = agent_hints["risk_declaration"]
 
     root_res = Path(root).resolve()
     stack = detect_stack(root_res)
@@ -380,6 +398,10 @@ def route_task(
         changed=affected_files,
         base=None,
         task=intent,
+        raw_user_prompt=raw_user_prompt,
+        agent_summary=agent_summary,
+        risk_declaration=eff_risk_decl,
+        stack=stack,
         baseline_obligations=cfg.get("assurance", {}).get("obligations", [])
         if isinstance(cfg, dict) and isinstance(cfg.get("assurance"), dict)
         else None,
@@ -407,27 +429,70 @@ def route_task(
         if is_rule_doc:
             doc_rule_hits.extend(doc_reasons)
 
+    semantic = evaluate_semantic_risk(
+        root_res,
+        intent=intent,
+        raw_user_prompt=raw_user_prompt,
+        agent_summary=agent_summary,
+        changed=actual_changed,
+        affected=affected_files,
+        stack=stack,
+        doc_rule_hits=doc_rule_hits,
+        risk_declaration=eff_risk_decl,
+        uncertain_graph=uncertain_graph,
+    )
+    # Merge any AST-derived signals from diff_risk without duplicating
+    seen_sig_keys = {(s.get("category"), s.get("signal"), s.get("source")) for s in semantic["risk_signals"]}
+    for s in diff_risk.get("risk_signals") or []:
+        key = (s.get("category"), s.get("signal"), s.get("source"))
+        if key not in seen_sig_keys:
+            semantic["risk_signals"].append(s)
+            seen_sig_keys.add(key)
+            if s.get("detail") and s["detail"] not in semantic["risk_reasons"]:
+                semantic["risk_reasons"].append(s["detail"])
+
+    combined_prompt_text = " ".join(
+        part
+        for part in (
+            semantic["raw_user_prompt_redacted"] or "",
+            redact_prompt_text(intent),
+            semantic["agent_summary_redacted"] or "",
+        )
+        if part
+    )
+    doc_example_suppressed = bool(semantic["doc_example_suppressed"])
+
     high_risk_domain = bool(
-        _HIGH_RISK_DOMAIN_RE.search(intent)
-        or sql_files
-        or verifier_files
-        or formal_files
-        or doc_rule_hits
-        or any(
-            o.get("domain") in ("external_effects", "reliability", "concurrency", "verifier_policy", "formal")
-            for o in diff_risk["obligations"]
-            if o.get("required", True)
+        not doc_example_suppressed
+        and (
+            semantic["high_risk_domain"]
+            or _HIGH_RISK_DOMAIN_RE.search(combined_prompt_text)
+            or sql_files
+            or verifier_files
+            or formal_files
+            or doc_rule_hits
+            or any(
+                o.get("domain")
+                in ("external_effects", "reliability", "concurrency", "verifier_policy", "formal")
+                for o in diff_risk["obligations"]
+                if o.get("required", True)
+            )
         )
     )
-    needs_migration = bool(sql_files or _SQL_MIGRATION_RE.search(intent))
-    is_release_intent = bool(_RELEASE_RE.search(intent) or deliverable == "release_ready")
-    is_incident_intent = bool(_INCIDENT_RE.search(intent))
-    has_ui_signal = bool(ui_files or _UI_RE.search(intent))
+    needs_migration = bool(
+        not doc_example_suppressed and (sql_files or _SQL_MIGRATION_RE.search(combined_prompt_text))
+    )
+    is_release_intent = bool(_RELEASE_RE.search(combined_prompt_text) or deliverable == "release_ready")
+    is_incident_intent = bool(_INCIDENT_RE.search(combined_prompt_text))
+    has_ui_signal = bool(ui_files or _UI_RE.search(combined_prompt_text))
     has_code_signal = bool(
-        code_files or _FEATURE_RE.search(intent) or _BUGFIX_RE.search(intent) or _REFACTOR_RE.search(intent)
+        code_files
+        or _FEATURE_RE.search(combined_prompt_text)
+        or _BUGFIX_RE.search(combined_prompt_text)
+        or _REFACTOR_RE.search(combined_prompt_text)
     )
 
-    has_edit_verb = bool(_EDIT_ACTION_RE.search(intent))
+    has_edit_verb = bool(_EDIT_ACTION_RE.search(combined_prompt_text))
     starts_readonly = bool(_READONLY_RE.match(intent.strip()))
     is_readonly_intent = bool(
         (starts_readonly or _READONLY_RE.search(intent) or intent.strip().endswith("?"))
@@ -437,10 +502,11 @@ def route_task(
         and not (needs_migration and not starts_readonly)
         and not is_release_intent
         and not is_incident_intent
+        and (starts_readonly or not semantic["high_risk_domain"])
     )
 
     is_trivial_docs_candidate = bool(
-        _TRIVIAL_DOCS_RE.search(intent)
+        (_TRIVIAL_DOCS_RE.search(combined_prompt_text) or doc_example_suppressed)
         and not high_risk_domain
         and not is_release_intent
         and not is_incident_intent
@@ -597,8 +663,24 @@ def route_task(
             workflows.append("release")
         reasons.append("Release intent cannot be downgraded to patch_ready without authorized override")
 
+    # Enforce monotone semantic risk floor (never lower below computed semantic floor)
+    sem_floor = semantic["risk_floor"]
+    if not is_readonly_intent and sem_floor in RISK_ORDER and RISK_ORDER[sem_floor] > RISK_ORDER[det_risk]:
+        det_risk = sem_floor
+        if sem_floor in ("high", "critical") and "assurance" not in workflows:
+            if "lifecycle" not in workflows:
+                workflows = ["lifecycle", *workflows]
+            workflows.append("assurance")
+            ver_app = "required"
+            ver_reasons.append(
+                f"Semantic/structural risk floor ({sem_floor}) requires assurance verification"
+            )
+
     # Apply monotone agent_hints (agents may escalate workflows/stages/risk/deliverable, NEVER weaken)
-    hints_applied: dict[str, Any] = {"accepted": [], "rejected": []}
+    hints_applied: dict[str, Any] = {
+        "accepted": [],
+        "rejected": list(semantic.get("downgrade_rejected") or []),
+    }
     if isinstance(agent_hints, dict):
         hint_wfs = agent_hints.get("workflows")
         if isinstance(hint_wfs, list):
@@ -740,12 +822,18 @@ def route_task(
         if enf_rank[policy["enforcement"]] > enf_rank[enf_mode]:
             enf_mode = policy["enforcement"]
 
+    risk_reasons = list(dict.fromkeys(list(semantic["risk_reasons"]) + reasons))
     route_obj: dict[str, Any] = {
         "schema": ROUTE_SCHEMA,
         "workflows": composed["workflows"],
         "stages": stages,
         "risk": det_risk,
         "risk_floor": det_risk,
+        "risk_reasons": risk_reasons,
+        "risk_signals": list(semantic["risk_signals"]),
+        "raw_user_prompt_redacted": semantic["raw_user_prompt_redacted"],
+        "raw_user_prompt_digest": semantic["raw_user_prompt_digest"],
+        "doc_example_suppressed": doc_example_suppressed,
         "deliverable": det_deliverable,
         "verification_applicability": ver_app,
         "verification_applicability_reasons": ver_reasons,
@@ -766,6 +854,8 @@ def route_task(
         "agent_hints_applied": hints_applied,
         "task_id": task_id,
     }
+    if semantic["agent_summary_redacted"] is not None:
+        route_obj["agent_summary"] = semantic["agent_summary_redacted"]
     route_obj["route_digest"] = _compute_route_digest(route_obj)
     return route_obj
 
@@ -941,6 +1031,9 @@ def reclassify_task(
     task_snapshot: dict[str, Any],
     *,
     intent: str | None = None,
+    raw_user_prompt: str | None = None,
+    risk_declaration: dict[str, Any] | None = None,
+    new_evidence: dict[str, Any] | None = None,
     base: str | None = None,
     changed_override: list[str] | None = None,
     checkpoint_event: dict[str, Any] | None = None,
@@ -949,19 +1042,36 @@ def reclassify_task(
     root_res = Path(root).resolve()
     old_route = task_snapshot.get("route") if isinstance(task_snapshot.get("route"), dict) else {}
     eff_intent = intent if intent is not None else str(task_snapshot.get("intent", ""))
+    eff_raw_prompt = (
+        raw_user_prompt
+        if raw_user_prompt is not None
+        else (task_snapshot.get("raw_user_prompt_redacted") or old_route.get("raw_user_prompt_redacted"))
+    )
     eff_base = base if base is not None else task_snapshot.get("base")
     eff_deliverable = old_route.get("deliverable")
+    eff_risk_decl = risk_declaration
+    if (
+        eff_risk_decl is None
+        and isinstance(new_evidence, dict)
+        and isinstance(new_evidence.get("risk_declaration"), dict)
+    ):
+        eff_risk_decl = new_evidence["risk_declaration"]
 
     merged_changed: list[str] | None = list(changed_override) if changed_override is not None else None
-    if isinstance(checkpoint_event, dict):
-        ev_files = checkpoint_event.get("changed") or checkpoint_event.get("files") or []
-        if ev_files:
-            base_list = merged_changed if merged_changed is not None else list(old_route.get("changed", []))
-            merged_changed = sorted(set(base_list) | {str(f) for f in ev_files})
+    for ev_src in (checkpoint_event, new_evidence):
+        if isinstance(ev_src, dict):
+            ev_files = ev_src.get("changed") or ev_src.get("files") or []
+            if ev_files:
+                base_list = (
+                    merged_changed if merged_changed is not None else list(old_route.get("changed", []))
+                )
+                merged_changed = sorted(set(base_list) | {str(f) for f in ev_files})
 
     new_route = route_task(
         root_res,
         intent=eff_intent,
+        raw_user_prompt=eff_raw_prompt,
+        risk_declaration=eff_risk_decl,
         base=eff_base,
         deliverable=eff_deliverable,
         changed_override=merged_changed,
@@ -1070,6 +1180,25 @@ def reclassify_task(
         }
     )
 
+    # Preserve inspectable risk reasons & signals monotonically
+    old_risk_reasons = list(old_route.get("risk_reasons") or [])
+    new_route["risk_reasons"] = list(
+        dict.fromkeys(old_risk_reasons + list(new_route.get("risk_reasons") or []))
+    )
+    seen_rs = {
+        (s.get("category"), s.get("signal"), s.get("source"), s.get("detail"))
+        for s in (new_route.get("risk_signals") or [])
+        if isinstance(s, dict)
+    }
+    merged_rs = list(new_route.get("risk_signals") or [])
+    for s in old_route.get("risk_signals") or []:
+        if isinstance(s, dict):
+            k = (s.get("category"), s.get("signal"), s.get("source"), s.get("detail"))
+            if k not in seen_rs:
+                merged_rs.append(s)
+                seen_rs.add(k)
+    new_route["risk_signals"] = merged_rs
+
     escalated = (
         RISK_ORDER[new_route["risk"]] > RISK_ORDER.get(old_risk, 0)
         or set(new_route["workflows"]) - set(old_route.get("workflows", [])) != set()
@@ -1083,6 +1212,7 @@ def reclassify_task(
     )
     new_route["reclassified"] = True
     new_route["escalated"] = escalated
+    new_route["replan_required"] = escalated
     new_route["reclassified_from_digest"] = old_route.get("route_digest")
     if escalated:
         new_route["stop_sensitive_changes"] = True
@@ -1090,6 +1220,56 @@ def reclassify_task(
             f"Mid-flight escalation from workflows={old_route.get('workflows')} risk={old_risk} "
             f"to workflows={new_route['workflows']} risk={new_route['risk']}"
         )
+        stage_states = (
+            task_snapshot.get("stage_states") if isinstance(task_snapshot.get("stage_states"), dict) else {}
+        )
+        inv_stages: list[str] = []
+        inv_evidence: list[dict[str, Any]] = []
+        for sid, st_state in sorted(stage_states.items()):
+            if not isinstance(st_state, dict) or st_state.get("status") != "completed":
+                continue
+            step_name = sid.split(":", 1)[-1]
+            if RISK_ORDER[new_route["risk"]] > RISK_ORDER.get(old_risk, 0) or step_name in (
+                "scope",
+                "plan",
+                "author",
+                "implement",
+                "fix",
+                "change",
+                "verify",
+                "review",
+                "validate",
+                "signoff",
+                "release",
+                "readiness",
+                "post_verify",
+            ):
+                inv_stages.append(sid)
+                inv_evidence.append(
+                    {
+                        "stage": sid,
+                        "checkpoint_id": st_state.get("checkpoint_id"),
+                        "artifact_sha256": st_state.get("sha256"),
+                        "validity": "stale",
+                        "reason": (
+                            f"Invalidated by mid-flight risk/scope elevation ({old_risk} -> {new_route['risk']}); "
+                            "replan and re-verification required"
+                        ),
+                    }
+                )
+        if task_snapshot.get("completion_receipt_id"):
+            inv_evidence.append(
+                {
+                    "receipt_ref": task_snapshot["completion_receipt_id"],
+                    "validity": "stale",
+                    "reason": f"Invalidated by mid-flight risk/scope elevation ({old_risk} -> {new_route['risk']})",
+                }
+            )
+        new_route["invalidated_stages"] = inv_stages
+        new_route["invalidated_evidence"] = inv_evidence
+    else:
+        new_route["invalidated_stages"] = []
+        new_route["invalidated_evidence"] = []
     new_route["route_digest"] = _compute_route_digest(new_route)
     return new_route
 
@@ -1104,6 +1284,7 @@ def override_route(
     authority: str = "maintainer",
     trust_level: str = "interactive_user",
     channel_verified: bool | None = None,
+    require_verified_channel: bool = False,
     signature: dict[str, Any] | None = None,
     key_env: str | None = None,
 ) -> dict[str, Any]:
@@ -1122,6 +1303,7 @@ def override_route(
         if sid not in stage_ids:
             raise ValueError(f"Unknown stage in route override: {sid!r}")
 
+    sig_verified = False
     if skips:
         if authority not in OVERRIDE_AUTHORITIES:
             raise ValueError(
@@ -1131,7 +1313,6 @@ def override_route(
             raise ValueError(
                 f"Untrusted override channel {trust_level!r} cannot skip stages; requires one of {TRUSTED_OVERRIDE_LEVELS}"
             )
-        sig_verified = False
         if trust_level == "signed_external" or signature is not None:
             from .governance import verify_record_signature
 
@@ -1149,7 +1330,9 @@ def override_route(
             }
             verify_record_signature(sig_payload, signature, key_env=eff_key)
             sig_verified = True
-        if channel_verified is False and not sig_verified:
+        if (
+            channel_verified is False or (require_verified_channel and channel_verified is not True)
+        ) and not sig_verified:
             raise ValueError("Unverified override channel cannot skip required stages")
         if not isinstance(rationale, str) or len(rationale.strip()) < 10:
             raise ValueError("Skipping required stages requires a substantive rationale (>= 10 characters)")
@@ -1193,11 +1376,17 @@ def override_route(
     route["skipped_stages"] = skipped_objs
     if "review_policy" in route:
         route["review_policy"] = normalize_review_policy(route["review_policy"])
+    override_basis = (
+        "interactive_user_verified"
+        if (sig_verified or channel_verified is True)
+        else "agent_relay_unverified"
+    )
     overrides = list(route.get("overrides", []))
     overrides.append(
         {
             "authority": authority,
             "trust_level": trust_level,
+            "approval_basis": override_basis,
             "rationale": rationale.strip(),
             "added": adds,
             "skipped": skips,
