@@ -171,10 +171,10 @@ class SkillSyncAndAgentsMdTests(unittest.TestCase):
             with self.subTest(command=command):
                 cli.parse_args(shlex.split(command))
         guides = {entry["id"]: render_guidance(entry, "guided") for entry in catalog(self.td)}
-        plan = guides["testing.strategy"]["verification_plan_example"]
+        plan = guides["testing.strategy"]["guided_details"]["verification_plan_example"]
         result = validate_verification_plan(plan, mandatory_obligations=["OBL-MODEL-REPLAY"])
         self.assertTrue(result["valid"], result)
-        guide = guides["verification.evidence"]
+        guide = guides["verification.evidence"]["guided_details"]
         for example in guide["examples"]:
             self.assertTrue((REPO_ROOT / "examples" / example).is_file(), example)
         for template in guide["check_templates"]:

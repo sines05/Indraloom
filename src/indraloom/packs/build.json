@@ -185,14 +185,8 @@
       "A method and independent oracle for every required evidence ID"
     ],
     "steps": [
-      "Collect route.required_evidence and current obligations. Draft one entry per critical rule. The example below covers one replay obligation only. Replace all example IDs, define the other checks, and keep rollback separate. Revisit the plan after scope or risk changes.",
-      "Cross workflows before writing happy paths: interleave cancellation, dispute, partial refund, release, retry and timeout where applicable. Exercise all actors, branches and disabled actions. Check conservation per object and currency, not just aggregate totals.",
-      "Cedar-style differential random testing: derive an executable reference from approved rules, independently of production helpers. Prove the relevant theorem in Lean where appropriate. Generate valid, boundary and invalid cases with a recorded seed. Feed identical inputs to both implementations; compare outputs, errors and observable effects. Report compared vs generated vs discarded counts. Shrink the first divergence, store the failing input, replay before and after the fix. A reference copied from the candidate is not independent.",
-      "Quint-style model-based testing: define initial state, actions, guards, effects and invariants. Run TLC on a bounded instance. Map each model action to a real API call and each state variable to a measured field (refinement mapping). Replay enabled AND disabled actions on fresh fixtures. Compare the complete projection and enabledness at each step. A rejected action must not mutate state. Never send expected states to the driver.",
-      "Use Z3 to search for a violation of arithmetic bounds. Verify a SAT witness against the domain; UNSAT only rules out violations under the encoded assumptions. Check reachable positive examples to detect vacuous constraints. Record any unknown or timeout. Use Lean for general proofs, not as a substitute for implementation replay.",
-      "For concurrency synchronize independent workers with a barrier. Capture invocation, completion and commit history. Check that a permitted serial history explains the results. Inject failures before and after commit; retry the same request, vary payloads and check durable effects. A synchronous loop inside Promise.all is not contention.",
-      "For permissions vary role, object owner and account state. Assert both the response and absence of forbidden side effects. For UI use real browser input and assert a resulting visible change. Include layout and accessibility checks separately.",
-      "Challenge each oracle with a known bad implementation. Preserve a regression for each counterexample. Do not count infrastructure failures as killed mutants or a model proof as tested application behavior."
+      "Map each rule to an independent oracle, methods and controls.",
+      "Read indraloom show testing.strategy --level guided for the full procedure and examples."
     ],
     "checks": [
       "Is every required evidence ID mapped to a method that can actually satisfy it?",
@@ -208,38 +202,50 @@
       "e2e",
       "qa"
     ],
-    "verification_plan_example": {
-      "schema": "indraloom.verification_plan/v1",
-      "stage": "pre_code",
-      "entries": [
-        {
-          "requirement_id": "REQ-OWNERSHIP",
-          "invariant_id": "INV-ONE-OWNER",
-          "risk": "high",
-          "obligation_ids": [
-            "OBL-MODEL-REPLAY"
-          ],
-          "required_methods": [
-            "tlc",
-            "model_replay"
-          ],
-          "independent_oracle": "Reachable states and enabled actions from the reviewed lease specification",
-          "tool_spec": {
-            "tool": "TLC and SQLite replay",
-            "fixture": "One pending job",
-            "data": "Two competing workers",
-            "bounds": "One lease generation"
-          },
-          "positive_controls": [
-            "The current owner completes once"
-          ],
-          "negative_controls": [
-            "Removing the owner guard allows the wrong worker to complete"
-          ],
-          "artifact_kind": "TLC graph and implementation replay trace",
-          "exit_criteria": "All mapped actions exercised, no divergence and the guard mutant is detected"
-        }
-      ]
+    "guided_details": {
+      "procedure": [
+        "Collect route.required_evidence and current obligations. Draft one entry per critical rule. The example below covers one replay obligation only. Replace all example IDs, define the other checks, and keep rollback separate. Revisit the plan after scope or risk changes.",
+        "Cross workflows before writing happy paths: interleave cancellation, dispute, partial refund, release, retry and timeout where applicable. Exercise all actors, branches and disabled actions. Check conservation per object and currency, not just aggregate totals.",
+        "Cedar-style differential random testing: derive an executable reference from approved rules, independently of production helpers. Prove the relevant theorem in Lean where appropriate. Generate valid, boundary and invalid cases with a recorded seed. Feed identical inputs to both implementations; compare outputs, errors and observable effects. Report compared vs generated vs discarded counts. Shrink the first divergence, store the failing input, replay before and after the fix. A reference copied from the candidate is not independent.",
+        "Quint-style model-based testing: define initial state, actions, guards, effects and invariants. Run TLC on a bounded instance. Map each model action to a real API call and each state variable to a measured field (refinement mapping). Replay enabled AND disabled actions on fresh fixtures. Compare the complete projection and enabledness at each step. A rejected action must not mutate state. Never send expected states to the driver.",
+        "Use Z3 to search for a violation of arithmetic bounds. Verify a SAT witness against the domain; UNSAT only rules out violations under the encoded assumptions. Check reachable positive examples to detect vacuous constraints. Record any unknown or timeout. Use Lean for general proofs, not as a substitute for implementation replay.",
+        "For concurrency synchronize independent workers with a barrier. Capture invocation, completion and commit history. Check that a permitted serial history explains the results. Inject failures before and after commit; retry the same request, vary payloads and check durable effects. A synchronous loop inside Promise.all is not contention.",
+        "For permissions vary role, object owner and account state. Assert both the response and absence of forbidden side effects. For UI use real browser input and assert a resulting visible change. Include layout and accessibility checks separately.",
+        "Challenge each oracle with a known bad implementation. Preserve a regression for each counterexample. Do not count infrastructure failures as killed mutants or a model proof as tested application behavior."
+      ],
+      "verification_plan_example": {
+        "schema": "indraloom.verification_plan/v1",
+        "stage": "pre_code",
+        "entries": [
+          {
+            "requirement_id": "REQ-OWNERSHIP",
+            "invariant_id": "INV-ONE-OWNER",
+            "risk": "high",
+            "obligation_ids": [
+              "OBL-MODEL-REPLAY"
+            ],
+            "required_methods": [
+              "tlc",
+              "model_replay"
+            ],
+            "independent_oracle": "Reachable states and enabled actions from the reviewed lease specification",
+            "tool_spec": {
+              "tool": "TLC and SQLite replay",
+              "fixture": "One pending job",
+              "data": "Two competing workers",
+              "bounds": "One lease generation"
+            },
+            "positive_controls": [
+              "The current owner completes once"
+            ],
+            "negative_controls": [
+              "Removing the owner guard allows the wrong worker to complete"
+            ],
+            "artifact_kind": "TLC graph and implementation replay trace",
+            "exit_criteria": "All mapped actions exercised, no divergence and the guard mutant is detected"
+          }
+        ]
+      }
     }
   },
   {
@@ -254,13 +260,8 @@
       "Evidence ledger"
     ],
     "steps": [
-      "Inspect the project stack and lockfile first. Run the full preflight and repair from SKILL.md. Use the declared package manager and frozen install in a disposable environment. Never modify production dependencies or silently waive unavailable methods.",
-      "Python: use project-local pytest and Hypothesis for generated tests. Native property, stateful and fault checks require a driver that reads a JSON case from stdin and returns JSON with boolean ok and nonempty witness. Bind actual domains, actions and faults. pytest by itself is only a command.",
-      "TypeScript: restore with npm ci when package-lock.json is authoritative. If missing, in a disposable npm fixture run npm install -D vitest@3.2.6 fast-check@4.3.0 @stryker-mutator/core@9.3.0 @stryker-mutator/vitest-runner@9.3.0. For browser tests install @playwright/test and run npx playwright install chromium. Respect existing project versions and lockfile. Run npx vitest run, npx stryker run and npx playwright test with project configs. Keep seeds, compared cases, interaction counts, effects, reports and surviving mutants.",
-      "When using a plugin, implement the JSON protocol. Do not point a plugin directly at a test CLI. Read request.check.id and request.out; return matching id, status, count, summary and typed details. Check actual artifacts, not labels. An example config is not a driver or an assurance manifest. Use the native adapter whenever possible.",
-      "Java: JUnit 5, jqwik, PIT. Rust: cargo test, proptest, cargo-mutants. Go: go test -race and bounded fuzz targets. These are tool choices, not automatic typed imports. Use project-native install instructions and verify adapter compatibility before claiming coverage.",
-      "For each required obligation bind check IDs to its invariant_id in the manifest. Keep policy enforcement on. Run the checks against the current task snapshot. For mutation, require a green baseline, genuine test failures on mutants and a survivor count. For formal replay use deterministic scalar state, one initial state and explicit action mappings. Disclose uncovered behavior.",
-      "On mismatch inspect the obligation reason and allowed adapters, not just process exit codes. Report requirement, method, actual cases/bounds, controls, result and evidence reference. Distinguish unexecuted, inconclusive, failed and inapplicable. Never call a partial run a release."
+      "Bind each obligation to a typed check and capture its result.",
+      "Read indraloom show verification.evidence --level guided for the full procedure and examples."
     ],
     "checks": [
       "Can the independent reviewer reproduce the failing negative control and the clean result?",
@@ -273,20 +274,31 @@
       "checks",
       "done"
     ],
-    "examples_base": "https://github.com/sines05/Indraloom/tree/v2.3.4/examples/",
-    "examples": [
-      "exploration/driver.py",
-      "ts_verification/README.md",
-      "acceptance/ts_sqlite_marketplace/formal/Replay.toml.example",
-      "assurance/recovery/model/LeaseReplay.json",
-      "assurance/budget/indraloom.toml"
-    ],
-    "check_templates": [
-      "[[checks]]\nid = \"roundtrip\"\nkind = \"property\"\ndriver = \"driver.py\"\nseed = 17\ncases = 12\ndomains = { value = [\"\", \"ASCII\", \"雪\", \"a/b\"], repeat = [0, 1, 7] }",
-      "[[checks]]\nid = \"queue\"\nkind = \"stateful\"\ndriver = \"driver.py\"\nactions = [\"push\", \"pop\"]\ndepth = 3",
-      "[[checks]]\nid = \"retry\"\nkind = \"fault\"\ndriver = \"driver.py\"\nfaults = [\"timeout\", \"disconnect\"]",
-      "[[checks]]\nid = \"lifecycle\"\nkind = \"tlc\"\nfile = \"formal/MarketplaceLifecycle.tla\"\ncfg = \"formal/MarketplaceLifecycle.cfg\"\nreplay = \"formal/MarketplaceReplay.json\"\nreplay_argv = [\"node\", \"cli.ts\", \"model-replay\"]",
-      "[[checks]]\nid = \"checkout\"\nkind = \"journey\"\npath = \"index.html\"\nsteps = [{action = \"click\", selector = \"#submit\"}, {action = \"expect_text\", selector = \"#status\", value = \"Confirmed\"}]"
-    ]
+    "guided_details": {
+      "procedure": [
+        "Inspect the project stack and lockfile first. Run the full preflight and repair from SKILL.md. Use the declared package manager and frozen install in a disposable environment. Never modify production dependencies or silently waive unavailable methods.",
+        "Python: use project-local pytest and Hypothesis for generated tests. Native property, stateful and fault checks require a driver that reads a JSON case from stdin and returns JSON with boolean ok and nonempty witness. Bind actual domains, actions and faults. pytest by itself is only a command.",
+        "TypeScript: restore with npm ci when package-lock.json is authoritative. If missing, in a disposable npm fixture run npm install -D vitest@3.2.6 fast-check@4.3.0 @stryker-mutator/core@9.3.0 @stryker-mutator/vitest-runner@9.3.0. For browser tests install @playwright/test and run npx playwright install chromium. Respect existing project versions and lockfile. Run npx vitest run, npx stryker run and npx playwright test with project configs. Keep seeds, compared cases, interaction counts, effects, reports and surviving mutants.",
+        "When using a plugin, implement the JSON protocol. Do not point a plugin directly at a test CLI. Read request.check.id and request.out; return matching id, status, count, summary and typed details. Check actual artifacts, not labels. An example config is not a driver or an assurance manifest. Use the native adapter whenever possible.",
+        "Java: JUnit 5, jqwik, PIT. Rust: cargo test, proptest, cargo-mutants. Go: go test -race and bounded fuzz targets. These are tool choices, not automatic typed imports. Use project-native install instructions and verify adapter compatibility before claiming coverage.",
+        "For each required obligation bind check IDs to its invariant_id in the manifest. Keep policy enforcement on. Run the checks against the current task snapshot. For mutation, require a green baseline, genuine test failures on mutants and a survivor count. For formal replay use deterministic scalar state, one initial state and explicit action mappings. Disclose uncovered behavior.",
+        "On mismatch inspect the obligation reason and allowed adapters, not just process exit codes. Report requirement, method, actual cases/bounds, controls, result and evidence reference. Distinguish unexecuted, inconclusive, failed and inapplicable. Never call a partial run a release."
+      ],
+      "examples_base": "https://github.com/sines05/Indraloom/tree/v2.3.4/examples/",
+      "examples": [
+        "exploration/driver.py",
+        "ts_verification/README.md",
+        "acceptance/ts_sqlite_marketplace/formal/Replay.toml.example",
+        "assurance/recovery/model/LeaseReplay.json",
+        "assurance/budget/indraloom.toml"
+      ],
+      "check_templates": [
+        "[[checks]]\nid = \"roundtrip\"\nkind = \"property\"\ndriver = \"driver.py\"\nseed = 17\ncases = 12\ndomains = { value = [\"\", \"ASCII\", \"雪\", \"a/b\"], repeat = [0, 1, 7] }",
+        "[[checks]]\nid = \"queue\"\nkind = \"stateful\"\ndriver = \"driver.py\"\nactions = [\"push\", \"pop\"]\ndepth = 3",
+        "[[checks]]\nid = \"retry\"\nkind = \"fault\"\ndriver = \"driver.py\"\nfaults = [\"timeout\", \"disconnect\"]",
+        "[[checks]]\nid = \"lifecycle\"\nkind = \"tlc\"\nfile = \"formal/MarketplaceLifecycle.tla\"\ncfg = \"formal/MarketplaceLifecycle.cfg\"\nreplay = \"formal/MarketplaceReplay.json\"\nreplay_argv = [\"node\", \"cli.ts\", \"model-replay\"]",
+        "[[checks]]\nid = \"checkout\"\nkind = \"journey\"\npath = \"index.html\"\nsteps = [{action = \"click\", selector = \"#submit\"}, {action = \"expect_text\", selector = \"#status\", value = \"Confirmed\"}]"
+      ]
+    }
   }
 ]

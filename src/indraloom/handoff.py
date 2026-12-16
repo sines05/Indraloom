@@ -161,7 +161,7 @@ def assurance_packet(
                 {"id": g["id"], "title": g["title"], "checks": g["checks"], "steps": g["steps"]}
             )
         else:
-            loaded_guides.append(g)
+            loaded_guides.append({k: v for k, v in g.items() if k != "guided_details"})
 
     obligation_ids = [o["id"] for o in obligations]
     prohibited_shortcuts = [
