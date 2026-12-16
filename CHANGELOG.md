@@ -1,6 +1,15 @@
 # Changelog
 
 All notable changes to Indraloom are documented here.
+
+## [2.3.4] - 2026-12-16
+
+### Agent verification guidance
+
+- Select complementary checks by failure mode before coding. The packaged Skill now covers formal proofs, Cedar-style differential testing, Quint-style trace replay, concurrency, fault injection, and mutation controls.
+- Run `indraloom show testing.strategy --level guided` for a structured verification plan and `indraloom show verification.evidence --level guided` for tool selection, typed check templates and runnable example locations.
+- Correct CLI and adapter examples and check them against the parser and validators. Update project integrations after upgrading the CLI to refresh installed skills.
+
 ## [2.3.3] - 2026-12-16
 
 ### Verification hardening and performance

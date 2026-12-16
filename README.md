@@ -2,7 +2,7 @@
 
 **Let intelligence create. Let evidence decide.**
 
-Indraloom is a local-first engineering runtime for coding agents and humans covering persistent SDLC task lifecycles (`task route|start|next|questions|ask|answer|rules|finish|audit`), external host supervision (`supervise`), external zero-repo-trace personal installation (`--scope external`), state migration (`migrate`), UI/design verification, 8-layer testing and formal verification (V1–V8, M0–M5), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.3.3.
+Indraloom is a local-first engineering runtime for coding agents and humans covering persistent SDLC task lifecycles (`task route|start|next|questions|ask|answer|rules|finish|audit`), external host supervision (`supervise`), external zero-repo-trace personal installation (`--scope external`), state migration (`migrate`), UI/design verification, 8-layer testing and formal verification (V1–V8, M0–M5), and boundary governance. No LLM, server, or API key required. Python 3.11+, MIT, v2.3.4.
 
 Named after Indra's net in Huayan Buddhism: each jewel reflects the others. Intelligence stays dynamic and free while evidence at the boundary remains objective, replayable, and tamper-evident.
 

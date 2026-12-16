@@ -154,6 +154,33 @@ class SkillSyncAndAgentsMdTests(unittest.TestCase):
         self.assertTrue(sync["in_sync"], sync)
         self.assertEqual(sync["packaged_sha256"], sync["repo_sha256"])
 
+    def test_guided_skill_commands_plan_and_templates(self) -> None:
+        import re
+        import shlex
+        import tomllib
+
+        from indraloom.catalog import catalog, render_guidance
+        from indraloom.cli import parser
+        from indraloom.config import validate_check
+
+        skill = (REPO_ROOT / "integrations/skills/indraloom/SKILL.md").read_text()
+        cli = parser()
+        commands = re.findall(r"`indraloom ([^`]+)`", skill)
+        self.assertTrue(commands)
+        for command in commands:
+            with self.subTest(command=command):
+                cli.parse_args(shlex.split(command))
+        guides = {entry["id"]: render_guidance(entry, "guided") for entry in catalog(self.td)}
+        plan = guides["testing.strategy"]["verification_plan_example"]
+        result = validate_verification_plan(plan, mandatory_obligations=["OBL-MODEL-REPLAY"])
+        self.assertTrue(result["valid"], result)
+        guide = guides["verification.evidence"]
+        for example in guide["examples"]:
+            self.assertTrue((REPO_ROOT / "examples" / example).is_file(), example)
+        for template in guide["check_templates"]:
+            check = tomllib.loads(template)["checks"][0]
+            validate_check(check["id"], check)
+
     def test_host_installed_skill_sync_and_drift_detection(self) -> None:
         repo = self.td / "skill_host_repo"
         _init_repo(repo)
