@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -83,6 +84,7 @@ _TRUSTED_INTERACTIVE_SOURCES = frozenset(
 
 APPROVAL_BASIS_INTERACTIVE_USER_VERIFIED = "interactive_user_verified"
 APPROVAL_BASIS_AGENT_RELAY_UNVERIFIED = "agent_relay_unverified"
+APPROVAL_BASIS_CONVERSATIONAL = "conversational"
 APPROVAL_BASIS_DELEGATION_VERIFIED = "delegation_verified"
 APPROVAL_BASIS_SELF_REVIEW = "self_review"
 APPROVAL_BASIS_INDEPENDENT_REVIEW = "independent_review"
@@ -1333,6 +1335,19 @@ def sign_delegation_artifact(
     return sign_record_payload(payload, key_env), eff_nonce
 
 
+def conversational_allowed(task: dict[str, Any], *, stage: str = "") -> bool:
+    """Local patch work only. Never infer a personal session in CI."""
+    route = task.get("route") or {}
+    return (
+        not os.getenv("CI")
+        and os.getenv("INDRALOOM_APPROVAL_MODE", "conversational") == "conversational"
+        and route.get("deliverable") == "patch_ready"
+        and route.get("policy_mode") != "team-enforce"
+        and task.get("mode") != "team-enforce"
+        and stage.rsplit(":", 1)[-1] not in _EXPLICIT_ONLY_STEPS
+    )
+
+
 def record_delegation(
     root: Path,
     task_id: str,
@@ -1420,6 +1435,8 @@ def record_delegation(
         )
     )
     basis = APPROVAL_BASIS_DELEGATION_VERIFIED if is_verified else APPROVAL_BASIS_AGENT_RELAY_UNVERIFIED
+    if not is_verified and src_low == "user_reply" and conversational_allowed(task_now):
+        basis = "conversational"
 
     with locked_dir(tdir):
         snap = _project_from_events(_read_events_unlocked(tdir))["snapshot"]
@@ -1655,6 +1672,11 @@ def verify_delegation(
     }
 
 
+def delegation_basis(dlg: dict[str, Any]) -> str:
+    kind = "conversational" if dlg.get("approval_basis") == "conversational" else "delegation"
+    return f"{kind}:{dlg['delegation_id']}"
+
+
 def delegation_covering(
     task: dict[str, Any],
     stage_spec: dict[str, Any],
@@ -1662,6 +1684,7 @@ def delegation_covering(
     now_utc: datetime | None = None,
     expected_subject_digest: str | None = None,
     require_verified: bool = False,
+    allow_conversational: bool = False,
     key_env: str | None = None,
 ) -> dict[str, Any] | None:
     """Return the newest active, non-expired delegation covering this approval stage, or None."""
@@ -1693,6 +1716,17 @@ def delegation_covering(
         if not (dlg.get("scope") == "all" or listed):
             continue
         if require_verified:
+            if (
+                allow_conversational
+                and conversational_allowed(task)
+                and step not in _EXPLICIT_ONLY_STEPS
+                and not stage_spec.get("destructive")
+                and dlg.get("approval_basis") == "conversational"
+                and dlg.get("source") == "user_reply"
+                and dlg.get("verified") is False
+                and dlg.get("task_id") == task["task_id"]
+            ):
+                return dlg
             if (
                 dlg.get("approval_basis") != APPROVAL_BASIS_DELEGATION_VERIFIED
                 or dlg.get("verified") is not True
@@ -2001,7 +2035,7 @@ def get_task_readiness(root: Path, task_id: str, *, now_utc: datetime | None = N
 def _validate_sub_decision_values(
     q: dict[str, Any],
     red_answer: Any,
-) -> tuple[dict[str, Any], list[str]]:
+) -> dict[str, Any]:
     """Strictly validate typed/domain-valid sub-decision answers and reject strings/unknowns/blanks."""
     sub_parts = [str(p) for p in q.get("sub_decisions", [])]
     if not isinstance(red_answer, dict):
@@ -2047,10 +2081,53 @@ def _validate_sub_decision_values(
                 raise ValueError(f"Sub-decision {k!r} value {val_clean!r} not in allowed domain {allowed}")
         cleaned[k] = val_clean
 
-    prev_parts = dict(q.get("answered_parts") or {})
-    merged_parts = {**prev_parts, **cleaned}
-    remaining = [part for part in sub_parts if part not in merged_parts]
-    return merged_parts, remaining
+    return cleaned
+
+
+def _has_conversational_answer_content(value: Any) -> bool:
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and text.lower() != "default_accepted" and not _is_goal_mode_claim(text)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            field = key.strip().lower()
+            marker = item.strip().lower() if isinstance(item, str) else ""
+            if not field or (field in ("goal_mode", "default_accepted") and item is True):
+                return False
+            if field in ("status", "trust_level") and marker == "proposal":
+                return False
+            if field == "source" and marker in (_PROPOSAL_ONLY_SOURCES | _SPOOFED_SOURCES):
+                return False
+        return bool(value) and all(_has_conversational_answer_content(item) for item in value.values())
+    if isinstance(value, list):
+        return bool(value) and all(_has_conversational_answer_content(item) for item in value)
+    return type(value) in (bool, int, float)
+
+
+def _prior_sub_decision_parts(
+    question: dict[str, Any], decisions: list[dict[str, Any]], *, conversational: bool
+) -> dict[str, Any]:
+    parts = dict(question.get("answered_parts") or {})
+    if conversational:
+        return parts
+
+    # Do not let a verified reply adopt parts that were only relayed in a local conversation.
+    conversational_parts: set[str] = set()
+    for decision in decisions:
+        if decision.get("question_ref") != question["question_id"] or decision.get("validity") not in (
+            "partial",
+            "valid",
+            "superseded",
+        ):
+            continue
+        answer = decision.get("normalized_answer")
+        if not isinstance(answer, dict):
+            continue
+        if decision.get("trust_level") == APPROVAL_BASIS_CONVERSATIONAL:
+            conversational_parts.update(answer)
+        elif decision.get("trust_level") != "proposal":
+            conversational_parts.difference_update(answer)
+    return {key: value for key, value in parts.items() if key not in conversational_parts}
 
 
 def record_decision(
@@ -2155,10 +2232,9 @@ def record_decision(
         q_digest = compute_question_digest(q)
 
         is_declined = bool(declined or (isinstance(red_answer, dict) and red_answer.get("declined") is True))
-        merged_sub_parts: dict[str, Any] = dict(q.get("answered_parts") or {})
-        computed_remaining: list[str] = []
+        sub_parts: dict[str, Any] = {}
         if q.get("sub_decisions") and not is_declined:
-            merged_sub_parts, computed_remaining = _validate_sub_decision_values(q, red_answer)
+            sub_parts = _validate_sub_decision_values(q, red_answer)
 
         src_low = source.strip().lower()
         is_expired = bool(q.get("expiry") and _parse_utc(q["expiry"]) <= now)
@@ -2303,8 +2379,20 @@ def record_decision(
             elif is_elevated_auth and not is_declined and channel_verified is not True:
                 channel_untrusted = True
 
+        conversational = (
+            src_low == "user_reply"
+            and conversational_allowed(cur_snap, stage=q["stage"])
+            and role == q["required_authority"] == "user"
+            and trust_level == "interactive_user"
+            and not require_verified_channel
+            and not (sig_verified or host_challenge_verified or delegation_verified)
+            and not claims_default_accepted
+            and (isinstance(red_answer, str) or bool(sub_parts))
+            and _has_conversational_answer_content(red_answer)
+        )
         # Determine effective trust_level and validity
         remaining_unknowns: list[str] = []
+        merged_sub_parts: dict[str, Any] = {}
         if is_expired:
             eff_trust = "proposal"
             validity = "expired"
@@ -2323,6 +2411,7 @@ def record_decision(
             validity = "needs_confirmation"
         elif (
             require_trusted_authority
+            and not conversational
             and not (sig_verified or host_challenge_verified or delegation_verified)
             and (
                 is_cli_unverified
@@ -2339,13 +2428,21 @@ def record_decision(
                 and trust_level == "proposal"
                 else trust_level
             )
+            if conversational:
+                eff_trust = APPROVAL_BASIS_CONVERSATIONAL
+                dec_approval_basis = APPROVAL_BASIS_CONVERSATIONAL
             if is_declined:
                 validity = "declined"
             else:
-                if unresolved_parts:
-                    remaining_unknowns = [str(p) for p in unresolved_parts if str(p).strip()]
-                elif q.get("sub_decisions"):
-                    remaining_unknowns = computed_remaining
+                remaining_unknowns = [str(p) for p in unresolved_parts or [] if str(p).strip()]
+                if sub_parts:
+                    merged_sub_parts = _prior_sub_decision_parts(q, decisions, conversational=conversational)
+                    merged_sub_parts.update(sub_parts)
+                    remaining_unknowns.extend(
+                        part
+                        for part in q["sub_decisions"]
+                        if part not in merged_sub_parts and part not in remaining_unknowns
+                    )
                 validity = "partial" if remaining_unknowns else "valid"
 
         # Handle supersession when a valid decision revises an earlier decision

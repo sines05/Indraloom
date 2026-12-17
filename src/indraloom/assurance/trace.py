@@ -64,6 +64,16 @@ ALLOWED_ATTRIBUTE_KEYS = frozenset(
         "status",
         "conn_id",
         "tx_id",
+        "resource_key",
+        "commit_status",
+        "retry_id",
+        "invoke_ns",
+        "return_ns",
+        "kill_point",
+        "durable_snapshot_ref",
+        "replica_id",
+        "fault_site",
+        "actor_id",
     }
 )
 
@@ -158,6 +168,12 @@ class VirtualClock:
         if delta_ns < 0:
             raise ValueError("VirtualClock cannot move backward")
         self._now_ns += delta_ns
+        return self._now_ns
+
+    def advance_to_ns(self, target_ns: int) -> int:
+        if target_ns < self._now_ns:
+            raise ValueError("VirtualClock cannot move backward")
+        self._now_ns = target_ns
         return self._now_ns
 
 

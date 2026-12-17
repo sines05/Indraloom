@@ -284,6 +284,7 @@ def _apply_event(state: dict[str, Any] | None, ev: dict[str, Any]) -> dict[str, 
         snap["attempt"] = int(payload["attempt"])
         snap["workflow_instance_id"] = payload["workflow_instance_id"]
         snap["intent"] = payload["intent"]
+        snap["explicit_requirements"] = payload.get("explicit_requirements", [])
         snap["intent_revision"] = int(payload["intent_revision"])
         snap["intent_digest"] = payload["intent_digest"]
         if "base" in payload:
@@ -789,6 +790,26 @@ def _sync_workflows_started(root: Path, task_id: str, workflow_names: list[str])
         run_workflow(root, "start", wf_name, task_id=task_id)
 
 
+def intent_requirements(intent: str) -> list[dict[str, str]]:
+    """Pin separate requested deliverables before the agent can summarize them away."""
+    from .assurance.discover import decompose_intent_rules
+
+    # Split additive requests without splitting conjunctions in a guard or a formula.
+    text = re.sub(
+        r"(?i)\s+(?:and|và)\s+(?=(?:also\s+)?(?:implement|add|support|create|provide|build|thêm|triển khai|hỗ trợ)\b)",
+        "\n",
+        intent,
+    )
+    clauses = [r for r in decompose_intent_rules(text)["rules"] if r["classification"] == "explicit"]
+    result = []
+    for r in clauses:
+        behavior = r["accepted_behavior"] or r["origin_span"]["text"]
+        if len(clauses) == 1 and not re.search(r"(?i)\b(?:must|shall|phải)\b|\w+\(\)", behavior):
+            continue  # single simple change is already covered by the task-level check
+        result.append({"id": "REQ-" + r["rule_digest"][:12], "text": behavior})
+    return result
+
+
 def create_task(
     root: Path,
     *,
@@ -909,6 +930,7 @@ def create_task(
         "baseline_inputs": baseline_inputs,
         "baseline_inputs_digest": core_digest(baseline_inputs),
         "intent": red_intent,
+        "explicit_requirements": intent_requirements(red_intent),
         "intent_revision": 1,
         "intent_digest": intent_digest,
         "source": redact_task_payload(str(source), sentinels=sentinels),
@@ -1653,6 +1675,7 @@ def _bump_attempt_unlocked(
             "attempt": new_attempt,
             "workflow_instance_id": f"wf-{task_id}-a{new_attempt}",
             "intent": eff_intent,
+            "explicit_requirements": intent_requirements(eff_intent),
             "intent_revision": new_intent_rev,
             "intent_digest": new_intent_digest,
             "base": eff_base,
@@ -1851,6 +1874,12 @@ def _summarize_verification_report(task_id: str, report: dict[str, Any]) -> dict
             "failed_obligations": list(ass_raw.get("failed_obligations") or []),
             "unbound_obligations": list(ass_raw.get("unbound_obligations") or []),
             "unmet_messages": list(ass_raw.get("unmet_messages") or []),
+            "unmet_obligations": list(ass_raw.get("unmet_obligations") or []),
+            "obligations": [
+                {k: o.get(k) for k in ("id", "method", "status", "reasons")}
+                for o in ass_raw.get("obligations", [])
+                if o.get("status") != "pass"
+            ],
         }
 
     return {

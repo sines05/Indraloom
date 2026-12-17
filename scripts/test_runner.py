@@ -41,6 +41,9 @@ HEAVY_FORMAL_MODULES = frozenset(
         "tests.test_v232_acceptance_ts_sqlite",
         "tests.test_v232_formal_marketplace",
         "tests.test_v232_hardening_install_probes",
+        "tests.test_v24_w00_baseline_slice",
+        "tests.test_v24_w04_replay_concurrency",
+        "tests.test_v24_acceptance_av_vr",
     }
 )
 
@@ -60,6 +63,8 @@ HEAVY_E2E_BENCH_MODULES = frozenset(
         "tests.test_v23_checkpoints_completion",
         "tests.test_v231_p0_p1_fixes",
         "tests.test_v231_delegation_spec_review",
+        "tests.test_v24_acceptance_ev_cp",
+        "tests.test_v24_adaptive_a01_a08",
     }
 )
 
@@ -102,6 +107,14 @@ FAST_CORE_MODULES = frozenset(
         "tests.test_v232_hardening_cache_runner",
         "tests.test_v232_hardening_install_skill",
         "tests.test_v232_hardening_review_repair",
+        "tests.test_v24_w01_claims_provenance",
+        "tests.test_v24_w02_interactions",
+        "tests.test_v24_w03_adaptive_planner",
+        "tests.test_v24_w05_semantic_mutation",
+        "tests.test_v24_regression_contracts",
+        "tests.test_v24_w06_review_traceability",
+        "tests.test_v24_w07_freshness_repair_completion",
+        "tests.test_v24_w08_compat_migration",
         "tests.compat.test_v1_compat",
     }
 )

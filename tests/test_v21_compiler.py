@@ -219,9 +219,13 @@ class ObligationCompilerV21Tests(unittest.TestCase):
         self.assertTrue((self.root / rev["approval_path"]).is_file())
 
         # Bind genuine typed checks for all assessed obligations and verify gate passes once approved
+        (self.root / "retry.py").write_text(
+            "import json, sqlite3, sys\nreq=json.load(sys.stdin)\nwith sqlite3.connect(req['database']) as db:\n    if req['op']=='setup':\n        db.execute('CREATE TABLE effects(id TEXT PRIMARY KEY)')\n    else:\n        db.execute('INSERT OR IGNORE INTO effects VALUES (?)',(req['case_id'],))\nprint(json.dumps({'ok':True}))\n"
+        )
         (self.root / "drv.py").write_text(
             "import json, sys\nreq = json.load(sys.stdin)\n"
             "w = dict(req)\n"
+            "if 'actions' in req: w['steps']=[{'action':a,'state':i+1} for i,a in enumerate(req['actions'])]\n"
             "if 'fault' in req:\n    w['injected'] = req['fault']\n"
             "print(json.dumps({'ok': True, 'witness': w}))\n",
             encoding="utf-8",
@@ -254,7 +258,7 @@ class ObligationCompilerV21Tests(unittest.TestCase):
             'driver = "drv.py"\nactions = ["step"]\ndepth = 1\n'
             "[[checks]]\n"
             'id = "flt_chk"\nkind = "fault"\n'
-            'driver = "drv.py"\nfaults = ["timeout"]\n'
+            'driver = "retry.py"\nprotocol = "sqlite_retry"\nfaults = ["response_lost_after_commit"]\nobserve_sql = "SELECT count(*) FROM effects"\n'
             "[[checks]]\n"
             'id = "cal_chk"\nkind = "calibration"\n'
             f"argv = {json.dumps([sys.executable, 'cal.py', '{target}'])}\n"
@@ -291,6 +295,7 @@ class ObligationCompilerV21Tests(unittest.TestCase):
                                 "OBL-LOGIC-CORE",
                                 "OBL-VERIFIER-CHALLENGE",
                                 "OBL-RESOLVE-UNRESOLVED",
+                                "OBL-ESCALATE-FULL-REVIEW",
                             ],
                             "witnesses": [],
                             "critical": True,

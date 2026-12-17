@@ -24,7 +24,7 @@ from .checkpoints import (
     _spec_review_targets,
     _stage_role,
 )
-from .config import review_settings
+from .config import REVIEW_MODES, review_settings
 from .contracts import canon_digest, normalize_review_policy
 from .core import _inputs, digest as core_digest, require_pass, resolve_report_path
 from .governance import verify_record_signature
@@ -34,6 +34,7 @@ from .tasks import _task_dir, load_task
 REVIEW_PLAN_SCHEMA = "indraloom.review_plan/v1"
 REVIEW_RECORD_SCHEMA = "indraloom.review_record/v1"
 REVIEW_FINDING_SCHEMA = "indraloom.review_finding/v1"
+FINDINGS_STORE_SCHEMA = "indraloom.review_findings_store/v1"
 
 REVIEW_SCOPES: tuple[str, ...] = ("spec_review", "code_review")
 REVIEW_DOMAINS: tuple[str, ...] = (
@@ -44,9 +45,18 @@ REVIEW_DOMAINS: tuple[str, ...] = (
     "ux",
     "oracle_formal",
 )
+REVIEW_PERSPECTIVES: tuple[str, ...] = ("spec", "domain", "verification", "product")
+REVIEW_DOMAIN_PERSPECTIVES: dict[str, str] = {
+    "spec": "spec",
+    "oracle_formal": "verification",
+    "ux": "product",
+    "data_money": "domain",
+    "concurrency": "domain",
+    "auth": "domain",
+}
 REVIEW_SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low")
 BLOCKING_REVIEW_SEVERITIES = frozenset({"critical", "high"})
-REVIEW_FINDING_STATUSES: tuple[str, ...] = ("open", "resolved", "waived")
+REVIEW_FINDING_STATUSES: tuple[str, ...] = ("open", "resolved", "waived", "reopened")
 REVIEW_BASES: tuple[str, ...] = (
     "independent_agent_review",
     "independent_human_review",
@@ -331,6 +341,22 @@ def _validate_waiver(waiver: dict[str, Any] | None, binding: dict[str, Any]) -> 
     }
 
 
+def local_auto_review(root: Path, task: dict[str, Any], mode: str) -> bool:
+    """Only local patch reviews may disclose a missing runner instead of claiming independence."""
+    from .decisions import conversational_allowed
+    from .storage import active_enforcement_mode
+
+    route = task["route"]
+    return (
+        mode == "auto"
+        and route.get("policy_mode") == "local-enforce"
+        and task.get("mode") == "local-enforce"
+        and conversational_allowed(task)
+        and active_enforcement_mode(root) != "team-enforce"
+        and route.get("review_policy", {}).get("min_reviewers", 1) <= 1
+    )
+
+
 def resolve_review_config(
     root: Path,
     *,
@@ -346,8 +372,10 @@ def resolve_review_config(
     validated_waiver = _validate_waiver(waiver, binding or {"root": str(root_res)})
 
     if requested_mode is not None:
-        if requested_mode not in ("auto", "human", "off"):
+        if requested_mode not in REVIEW_MODES:
             raise ValueError(f"Invalid requested review mode: {requested_mode!r}")
+        if cfg_mode == "required" and requested_mode in ("auto", "off"):
+            raise ValueError("cannot_weaken_required_review_config")
         if requested_mode == "off":
             if cfg_mode != "off" and validated_waiver is None:
                 raise ValueError(
@@ -355,7 +383,7 @@ def resolve_review_config(
                     "review cannot be silently turned 'off' without explicit [review] config or authorized waiver"
                 )
             eff_mode = "off"
-        elif cfg_mode == "human" and requested_mode == "auto" and validated_waiver is None:
+        elif cfg_mode == "human" and requested_mode in ("auto", "required") and validated_waiver is None:
             # Never silently weaken human-required review config to auto without authorized waiver.
             raise ValueError("cannot_weaken_human_review_config_without_authorized_waiver")
         else:
@@ -477,6 +505,64 @@ def select_review_domains(
     return selected
 
 
+def select_review_perspectives(
+    task: dict[str, Any],
+    *,
+    review_scope: str = "code_review",
+    changed_files: list[str] | None = None,
+    explicit_perspectives: list[str] | None = None,
+) -> list[str]:
+    """Select independent review perspective lenses without rigid domain hardcoding."""
+    if explicit_perspectives is not None:
+        cleaned: list[str] = []
+        for raw_p in explicit_perspectives:
+            p = str(raw_p or "").strip().lower()
+            if p not in REVIEW_PERSPECTIVES:
+                raise ValueError(f"Unsupported review perspective {raw_p!r}; expected {REVIEW_PERSPECTIVES}")
+            if p not in cleaned:
+                cleaned.append(p)
+        if not cleaned:
+            raise ValueError("At least one review perspective must be selected")
+        return cleaned
+
+    selected: list[str] = ["spec", "verification", "domain"]
+    intent_low = str(task.get("intent") or "").lower()
+    files_low = [str(f).lower() for f in (changed_files or [])]
+    if (
+        review_scope == "spec_review"
+        or any(k in intent_low for k in ("ui", "ux", "page", "screen", "workflow", "product", "user"))
+        or any(pat in fp for fp in files_low for pat in (".html", ".tsx", ".jsx", ".css", "ui", "view"))
+    ):
+        selected.append("product")
+    return selected
+
+
+def compute_finding_fingerprint(
+    *,
+    review_scope: str,
+    domain: str,
+    perspective: str,
+    summary: str,
+    location: str | None = None,
+) -> str:
+    """Compute a stable cross-diff finding fingerprint (excluding commit diff_sha256 & subject_digest)."""
+    norm_summary = re.sub(r"\s+", " ", str(summary or "").strip().lower())
+    norm_loc = re.sub(r"\s+", " ", str(location or "").strip().lower())
+    return (
+        "RFP-"
+        + canon_digest(
+            REVIEW_FINDING_SCHEMA,
+            {
+                "review_scope": str(review_scope or "code_review").strip().lower(),
+                "domain": str(domain or "").strip().lower(),
+                "perspective": str(perspective or "").strip().lower(),
+                "location": norm_loc,
+                "summary_core": norm_summary,
+            },
+        )[:16]
+    )
+
+
 def build_review_finding(
     *,
     finding_id: str | None = None,
@@ -491,6 +577,8 @@ def build_review_finding(
     location: str | None = None,
     counterexample: str | dict[str, Any] | None = None,
     reviewer: str | None = None,
+    perspective: str | None = None,
+    fingerprint: str | None = None,
     waiver_ref: str | None = None,
     resolution_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -498,6 +586,11 @@ def build_review_finding(
     dom = str(domain or "").strip().lower()
     if dom not in REVIEW_DOMAINS:
         raise ValueError(f"Invalid finding domain {domain!r}; expected one of {REVIEW_DOMAINS}")
+    persp = str(perspective or REVIEW_DOMAIN_PERSPECTIVES.get(dom, "domain")).strip().lower()
+    if persp not in REVIEW_PERSPECTIVES:
+        raise ValueError(
+            f"Invalid finding perspective {perspective!r}; expected one of {REVIEW_PERSPECTIVES}"
+        )
     sev = str(severity or "").strip().lower()
     if sev not in REVIEW_SEVERITIES:
         raise ValueError(f"Invalid finding severity {severity!r}; expected one of {REVIEW_SEVERITIES}")
@@ -545,10 +638,24 @@ def build_review_finding(
             )[:12]
         )
 
+    stable_fp = (
+        str(fingerprint).strip()
+        if isinstance(fingerprint, str) and fingerprint.strip()
+        else compute_finding_fingerprint(
+            review_scope=review_scope,
+            domain=dom,
+            perspective=persp,
+            summary=sum_clean,
+            location=location,
+        )
+    )
+
     rec: dict[str, Any] = {
         "schema": REVIEW_FINDING_SCHEMA,
         "id": fid,
+        "fingerprint": stable_fp,
         "domain": dom,
+        "perspective": persp,
         "severity": sev,
         "summary": sum_clean,
         "repro": eff_repro if has_repro else "",
@@ -589,6 +696,8 @@ def validate_review_finding(finding: dict[str, Any]) -> dict[str, Any]:
         location=finding.get("location"),
         counterexample=finding.get("counterexample"),
         reviewer=finding.get("reviewer"),
+        perspective=finding.get("perspective"),
+        fingerprint=finding.get("fingerprint"),
         waiver_ref=finding.get("waiver_ref"),
         resolution_evidence=finding.get("resolution_evidence"),
     )
@@ -600,13 +709,14 @@ def plan_independent_review(
     *,
     review_scope: str = "code_review",
     domains: list[str] | None = None,
+    perspectives: list[str] | None = None,
     changed_files: list[str] | None = None,
     host_supports_subagents: bool = True,
     requested_mode: str | None = None,
     waiver: dict[str, Any] | None = None,
     spec_ref: str | None = None,
 ) -> dict[str, Any]:
-    """Build a non-blocking read-only independent review plan split by domain and review_scope."""
+    """Build a non-blocking read-only independent review plan split by domain, perspective, and review_scope."""
     if review_scope not in REVIEW_SCOPES:
         raise ValueError(f"Unsupported review_scope {review_scope!r}; expected {REVIEW_SCOPES}")
     root_res = Path(root).resolve()
@@ -623,6 +733,12 @@ def plan_independent_review(
         changed_files=changed_files,
         explicit_domains=domains,
     )
+    selected_perspectives = select_review_perspectives(
+        task,
+        review_scope=review_scope,
+        changed_files=changed_files,
+        explicit_perspectives=perspectives,
+    )
 
     if rev_cfg["waived"]:
         planned_basis = "waived"
@@ -636,10 +752,12 @@ def plan_independent_review(
     roles: list[dict[str, Any]] = []
     for dom in selected_domains:
         prof = _DOMAIN_PROFILES[dom]
+        persp = REVIEW_DOMAIN_PERSPECTIVES.get(dom, "domain")
         roles.append(
             {
                 "role_id": f"reviewer:{review_scope}:{dom}",
                 "domain": dom,
+                "perspective": persp,
                 "title": prof["title"],
                 "review_scope": review_scope,
                 "read_only": True,
@@ -664,13 +782,14 @@ def plan_independent_review(
         "read_only": True,
         "host_supports_subagents": bool(host_supports_subagents),
         "planned_review_basis": planned_basis,
-        "independent_required": bool(rev_policy.get("independent_required")),
+        "independent_required": bool(rev_policy.get("independent_required")) or rev_cfg["mode"] == "required",
         "waived": bool(rev_cfg["waived"]),
         "waiver": rev_cfg["waiver"],
         "release_eligible": bool(rev_cfg["release_eligible"] and planned_basis != "self_review"),
         "diff_sha256": binding["diff_sha256"],
         "subject_digest": binding["subject_digest"],
         "domains": selected_domains,
+        "perspectives": selected_perspectives,
         "roles": roles,
     }
 
@@ -718,7 +837,7 @@ def satisfies_independent_review_obligation(
         for f in (record.get("findings") or [])
         if isinstance(f, dict)
         and str(f.get("severity") or "").lower() in BLOCKING_REVIEW_SEVERITIES
-        and str(f.get("status") or f.get("disposition") or "open").lower() == "open"
+        and str(f.get("status") or f.get("disposition") or "open").lower() in ("open", "reopened")
     ]
     if open_blocking:
         reasons.append(f"open_blocking_review_findings:{len(open_blocking)}")
@@ -732,6 +851,7 @@ def run_independent_review(
     *,
     review_scope: str = "code_review",
     domains: list[str] | None = None,
+    perspectives: list[str] | None = None,
     changed_files: list[str] | None = None,
     reviewer_runners: dict[str, Callable[[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     findings: list[dict[str, Any]] | None = None,
@@ -755,6 +875,7 @@ def run_independent_review(
         task_id,
         review_scope=review_scope,
         domains=domains,
+        perspectives=perspectives,
         changed_files=changed_files,
         host_supports_subagents=host_supports_subagents,
         requested_mode=requested_mode,
@@ -812,7 +933,7 @@ def run_independent_review(
         len(executed_roles) == len(plan_obj["roles"])
         and host_supports_subagents
         and eff_reviewer.lower() not in trusted_low
-        and plan_obj["mode"] == "auto"
+        and plan_obj["mode"] in ("auto", "required")
         and review_basis in (None, "independent_agent_review")
     ):
         eff_basis = "independent_agent_review"
@@ -843,8 +964,8 @@ def run_independent_review(
                 f"Finding {nf['id']!r} digest binding does not match current snapshot "
                 f"(diff_sha256={diff_sha256[:12]}, subject_digest={subject_digest[:12]})"
             )
-        if nf["status"] != "open":
-            raise ValueError("New findings must be open; use a verified disposition")
+        if nf["status"] not in ("open", "reopened"):
+            raise ValueError("New findings must be open or reopened; use a verified disposition")
         if nf["id"] in seen_fids:
             raise ValueError(f"Duplicate finding ID: {nf['id']}")
         seen_fids.add(nf["id"])
@@ -886,6 +1007,7 @@ def run_independent_review(
         "diff_sha256": diff_sha256,
         "subject_digest": subject_digest,
         "domains": plan_obj["domains"],
+        "perspectives": plan_obj["perspectives"],
         "roles": executed_roles,
         "findings": normalized_findings,
         "reported_ids": sorted(seen_fids),
@@ -903,25 +1025,114 @@ def run_independent_review(
         )
         if live["subject_digest"] != subject_digest or live["diff_sha256"] != diff_sha256:
             raise ValueError("Review snapshot changed during execution")
+        rdir = _reviews_dir(root_res, task_id, create=True)
         previous = load_review_record(root_res, task_id, review_scope)
-        carried = {f["id"]: f for f in (previous or {}).get("findings", [])}
+        store = load_findings_store(root_res, task_id)
+        carried: dict[str, dict[str, Any]] = {
+            f["id"]: dict(f)
+            for f in (previous or {}).get("findings", [])
+            if isinstance(f, dict) and f.get("id")
+        }
+        # Rehydrate any unresolved findings for this review_scope from unified findings.json store
+        by_fp: dict[str, dict[str, Any]] = {}
+        for sf in store.get("findings") or []:
+            if isinstance(sf, dict) and sf.get("id"):
+                fp = str(sf.get("fingerprint") or "")
+                if fp:
+                    by_fp[fp] = dict(sf)
+                if sf.get("review_scope") == review_scope and sf["id"] not in carried:
+                    carried[sf["id"]] = dict(sf)
+        for c_f in carried.values():
+            fp = str(c_f.get("fingerprint") or "")
+            if fp and fp not in by_fp:
+                by_fp[fp] = dict(c_f)
+
         for finding in normalized_findings:
-            prior = carried.get(finding["id"])
-            if prior and prior["status"] == "open" and prior["severity"] in BLOCKING_REVIEW_SEVERITIES:
+            fp = str(finding.get("fingerprint") or "")
+            prior = carried.get(finding["id"]) or (by_fp.get(fp) if fp else None)
+            if (
+                prior
+                and prior.get("status") in ("open", "reopened")
+                and prior.get("severity") in BLOCKING_REVIEW_SEVERITIES
+            ):
                 if prior["domain"] != finding["domain"] or REVIEW_SEVERITIES.index(
                     finding["severity"]
                 ) > REVIEW_SEVERITIES.index(prior["severity"]):
                     raise ValueError("Cannot downgrade or reassign an unresolved blocking finding")
+            elif prior and prior.get("status") == "resolved":
+                finding["status"] = "reopened"
+                finding["disposition"] = "reopened"
+                finding["reopened_from_id"] = prior["id"]
+                finding["reopened_at"] = recorded_at
             finding["verification_offset"] = record["verification_count"]
             carried[finding["id"]] = finding
         record["findings"] = list(carried.values())
-        _save_review(_reviews_dir(root_res, task_id, create=True), record)
+        _save_review(rdir, record, task_id=task_id)
     return record
 
 
-def _save_review(rdir: Path, record: dict[str, Any]) -> None:
+def load_findings_store(root: Path, task_id: str) -> dict[str, Any]:
+    """Load unified `<task_dir>/reviews/findings.json` store preserving cross-diff findings."""
+    root_res = Path(root).resolve()
+    rdir = _reviews_dir(root_res, task_id, create=False)
+    fpath = rdir / "findings.json"
+    if fpath.is_symlink():
+        raise ValueError("Unsafe findings.json symlink")
+    if not fpath.is_file():
+        return {"schema": FINDINGS_STORE_SCHEMA, "task_id": task_id, "findings": []}
+    data = json.loads(fpath.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != FINDINGS_STORE_SCHEMA:
+        raise ValueError("Invalid findings.json store schema")
+    return data
+
+
+def _sync_findings_store(
+    rdir: Path,
+    task_id: str,
+    review_scope: str,
+    scope_findings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    fpath = rdir / "findings.json"
+    if fpath.is_symlink():
+        raise ValueError("Unsafe findings.json symlink")
+    if fpath.is_file():
+        store = json.loads(fpath.read_text(encoding="utf-8"))
+        if not isinstance(store, dict) or store.get("schema") != FINDINGS_STORE_SCHEMA:
+            store = {"schema": FINDINGS_STORE_SCHEMA, "task_id": task_id, "findings": []}
+    else:
+        store = {"schema": FINDINGS_STORE_SCHEMA, "task_id": task_id, "findings": []}
+
+    existing_list = [dict(f) for f in (store.get("findings") or []) if isinstance(f, dict) and f.get("id")]
+    by_id: dict[str, dict[str, Any]] = {f["id"]: f for f in existing_list}
+    for nf in scope_findings:
+        if isinstance(nf, dict) and nf.get("id"):
+            fid = str(nf["id"])
+            old = by_id.get(fid)
+            # Never allow erasing an unresolved blocking finding via a stale or downgraded overwrite
+            if (
+                old
+                and old.get("status") in ("open", "reopened")
+                and old.get("severity") in BLOCKING_REVIEW_SEVERITIES
+            ):
+                if REVIEW_SEVERITIES.index(nf.get("severity", old["severity"])) > REVIEW_SEVERITIES.index(
+                    old["severity"]
+                ):
+                    raise ValueError("Cannot downgrade severity of an unresolved blocking finding")
+            by_id[fid] = {**nf, "review_scope": nf.get("review_scope") or review_scope}
+
+    store_out = {
+        "schema": FINDINGS_STORE_SCHEMA,
+        "task_id": task_id,
+        "updated_at": _utc_now(),
+        "findings": list(by_id.values()),
+    }
+    atomic_write_json(fpath, store_out)
+    return store_out
+
+
+def _save_review(rdir: Path, record: dict[str, Any], *, task_id: str | None = None) -> None:
     blocking = [f for f in record["findings"] if f["severity"] in BLOCKING_REVIEW_SEVERITIES]
-    record["open_blocking_count"] = sum(f["status"] == "open" for f in blocking)
+    record["open_blocking_count"] = sum(f["status"] in ("open", "reopened") for f in blocking)
     record["waived"] = record["review_basis"] == "waived" or any(f["status"] == "waived" for f in blocking)
     ok, gaps = satisfies_independent_review_obligation(record)
     record["satisfies_independent_review"] = ok
@@ -931,6 +1142,9 @@ def _save_review(rdir: Path, record: dict[str, Any]) -> None:
     record.pop("record_digest", None)
     record["record_digest"] = canon_digest(REVIEW_RECORD_SCHEMA, record)
     atomic_write_json(rdir / f"{record['review_scope']}.json", record)
+    _sync_findings_store(
+        rdir, task_id or str(record.get("task_id") or ""), record["review_scope"], record["findings"]
+    )
     with (rdir / "history.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
 
@@ -959,7 +1173,7 @@ def load_review_record(
             for line in history.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
                 if row.get("review_scope") == review_scope:
-                    prior.update({f["id"]: f for f in row["findings"] if f["status"] == "open"})
+                    prior.update({f["id"]: f for f in row["findings"] if f["status"] in ("open", "reopened")})
         if obj is None:
             if prior:
                 raise ValueError("Missing review record with finding history")
@@ -1163,7 +1377,7 @@ def update_finding_status(
             raise ValueError(f"Finding {finding_id!r} not found in {review_scope!r} for task {task_id!r}")
 
         rec["findings"] = new_findings
-        _save_review(rdir, rec)
+        _save_review(rdir, rec, task_id=task_id)
 
     return {"finding": updated_finding, "record": rec}
 
@@ -1177,7 +1391,7 @@ def list_open_review_findings(
     current_snapshot_only: bool = False,
     task: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """List open review findings from persisted review records and legacy task review_blockers."""
+    """List open and reopened review findings from review records, unified findings.json, and legacy review_blockers."""
     root_res = Path(root).resolve()
     task_obj = task if task is not None else load_task(root_res, task_id)
     scopes = [review_scope] if review_scope is not None else list(REVIEW_SCOPES)
@@ -1201,7 +1415,7 @@ def list_open_review_findings(
                 continue
             st = str(f.get("status") or f.get("disposition") or "open").lower()
             sev = str(f.get("severity") or "").lower()
-            if st != "open":
+            if st not in ("open", "reopened"):
                 continue
             if blocking_only and sev not in BLOCKING_REVIEW_SEVERITIES:
                 continue
@@ -1213,9 +1427,38 @@ def list_open_review_findings(
             if current_snapshot_only and f_stale:
                 continue
             fid = str(f.get("id") or "")
-            if fid and scope == "code_review":
+            if fid:
                 seen_ids.add(fid)
             out.append({**f, "review_scope": scope, "review_id": rec.get("review_id"), "stale": f_stale})
+
+    # Include any persistent unresolved findings in unified findings.json store (cross-diff / cross-replan safety)
+    try:
+        store = load_findings_store(root_res, task_id)
+    except ValueError:
+        store = {"findings": []}
+    for f in store.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        f_scope = str(f.get("review_scope") or "code_review")
+        if review_scope is not None and f_scope != review_scope:
+            continue
+        st = str(f.get("status") or f.get("disposition") or "open").lower()
+        sev = str(f.get("severity") or "").lower()
+        fid = str(f.get("id") or "")
+        if st not in ("open", "reopened") or not fid or fid in seen_ids:
+            continue
+        if blocking_only and sev not in BLOCKING_REVIEW_SEVERITIES:
+            continue
+        live = bindings.get(f_scope) or compute_review_binding(
+            root_res, task_id, review_scope=f_scope, task=task_obj
+        )
+        f_stale = bool(
+            f.get("diff_sha256") != live["diff_sha256"] or f.get("subject_digest") != live["subject_digest"]
+        )
+        if current_snapshot_only and f_stale:
+            continue
+        seen_ids.add(fid)
+        out.append({**f, "review_scope": f_scope, "stale": f_stale})
 
     # Include legacy task.review_blockers entries not already represented
     if review_scope is None or review_scope == "code_review":
@@ -1273,7 +1516,7 @@ def evaluate_review_gate(
     task_obj = task if task is not None else load_task(root_res, task_id)
     rev_cfg = resolve_review_config(root_res)
     rev_pol = normalize_review_policy((task_obj.get("route") or {}).get("review_policy"))
-    indep_required = bool(rev_pol.get("independent_required"))
+    indep_required = bool(rev_pol.get("independent_required")) or rev_cfg["mode"] == "required"
 
     records = list_review_records(root_res, task_id)
     open_blocking = list_open_review_findings(
@@ -1284,6 +1527,29 @@ def evaluate_review_gate(
     waived_scopes: list[str] = []
     reasons: list[str] = []
 
+    if indep_required:
+        from .checkpoints import load_stage_checkpoint
+
+        for stage in task_obj["route"]["stages"]:
+            scope = _stage_role(stage)
+            if scope not in REVIEW_SCOPES:
+                continue
+            checkpoint = load_stage_checkpoint(root_res, task_id, stage["id"]) or {}
+            if checkpoint.get("review_level") == "self_review":
+                self_review_scopes.append(scope)
+                if not local_auto_review(root_res, task_obj, rev_cfg["mode"]):
+                    reasons.append(f"self_review_cannot_satisfy_independent_review:{scope}")
+            if checkpoint.get("review_level") != "agent_independent":
+                continue
+            record = records.get(scope) or {}
+            identity = checkpoint.get("review_identity") or {}
+            if (
+                not record
+                or not record.get("record_digest")
+                or record.get("record_digest") != identity.get("runner_record_digest")
+                or not satisfies_independent_review_obligation(record)[0]
+            ):
+                reasons.append(f"missing_review_runner_evidence:{scope}")
     for scope, rec in sorted(records.items()):
         live = compute_review_binding(root_res, task_id, review_scope=scope, task=task_obj)
         is_stale = bool(

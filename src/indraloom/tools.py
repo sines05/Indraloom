@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
-from .process import execute
+from .process import execute, sanitize_command
 
 
 def _result(status, summary, details, count=0):
@@ -89,6 +89,9 @@ def tool(check: dict, root: Path, out: Path) -> dict:
     run = execute(argv, root, out, check.get("timeout", 60), env, stdin, sandbox=check.get("sandbox"))
     witness = run.get("witness") if isinstance(run.get("witness"), dict) else {}
     details = {k: v for k, v in run.items() if k not in ("stdout", "stderr")}
+    details.setdefault("sanitized_command", sanitize_command(argv))
+    details["argv"] = list(details["sanitized_command"])
+    details["provenance_level"] = "runner_observed"
     details.setdefault("exit_code", run.get("code"))
     details.setdefault("log_digests", run.get("log_digests", {}))
     details["error_type"] = witness.get("error_type")

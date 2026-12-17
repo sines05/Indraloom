@@ -368,6 +368,56 @@ class DelegationSpecReviewTests(unittest.TestCase):
         self.assertEqual(fin["receipt"]["reviews"][0]["level"], "agent_independent")
         self.assertEqual(fin["receipt"]["reviews"][0]["reviewers"], ["review-subagent-1"])
 
+    def test_local_auto_review_fallback(self) -> None:
+        from unittest.mock import patch
+        from indraloom.review import evaluate_review_gate
+
+        repo = self._repo("local-auto")
+        with patch.dict(os.environ, INDRALOOM_ENFORCEMENT="local-enforce"):
+            tid = start_task(repo, intent=HIGH_INTENT, actor="alice")["task_id"]
+        stage = "assurance:review"
+        self._advance_to(repo, tid, stage)
+        delegate_test_stages(repo, tid, [stage])
+        findings = [
+            {
+                "finding": "Retry after commit must not double charge",
+                "evidence": "Spec section 2: unique request key",
+                "severity": "info",
+                "disposition": "verified",
+            }
+        ]
+        artifact = self._put(
+            repo, tid, "self.json", {"stage": stage, "stage_role": "spec_review", "findings": findings}
+        )
+        review = build_agent_review(
+            repo,
+            tid,
+            stage=stage,
+            level="self_review",
+            findings=findings,
+            self_review_reason="Host runner unavailable",
+        )
+
+        def submit():
+            return submit_checkpoint(
+                repo, tid, stage=stage, approve=True, artifact=artifact, review_identity=review, actor="alice"
+            )
+
+        with patch.dict(os.environ, CI="true"):
+            with self.assertRaisesRegex(ValueError, "self_review_cannot"):
+                submit()
+        with patch.dict(os.environ, CI="", INDRALOOM_APPROVAL_MODE="conversational"):
+            with patch("indraloom.checkpoints.review_settings", return_value={"mode": "required"}):
+                with self.assertRaisesRegex(ValueError, "self_review_cannot"):
+                    submit()
+            cp = submit()["checkpoint"]
+            self.assertEqual(cp["review_level"], "self_review")
+            gate = evaluate_review_gate(repo, tid)
+            self.assertTrue(gate["self_review_used"])
+            self.assertFalse(gate["reasons"], gate)
+        with patch.dict(os.environ, CI="true"):
+            self.assertTrue(evaluate_review_gate(repo, tid)["reasons"])
+
     def test_self_review_is_not_an_independent_checkpoint(self) -> None:
         repo = self._repo("independent")
         task = start_task(repo, intent=HIGH_INTENT, actor="alice")
@@ -386,6 +436,34 @@ class DelegationSpecReviewTests(unittest.TestCase):
             submit_checkpoint(
                 repo, tid, stage=stage, approve=True, artifact=artifact, review_identity=review, actor="alice"
             )
+
+        from indraloom.review import run_independent_review, plan_independent_review
+
+        unsigned = build_agent_review(repo, tid, stage=stage, reviewer="other", findings=[])
+        with self.assertRaisesRegex(ValueError, "missing_review_runner_evidence"):
+            submit_checkpoint(
+                repo,
+                tid,
+                stage=stage,
+                approve=True,
+                artifact=artifact,
+                review_identity=unsigned,
+                actor="alice",
+            )
+        roles = plan_independent_review(repo, tid, review_scope="spec_review")["roles"]
+        record = run_independent_review(
+            repo,
+            tid,
+            review_scope="spec_review",
+            reviewer_id="other",
+            reviewer_runners={r["domain"]: lambda role: [] for r in roles},
+        )
+        accepted = submit_checkpoint(
+            repo, tid, stage=stage, approve=True, artifact=artifact, review_identity=unsigned, actor="alice"
+        )
+        self.assertEqual(
+            accepted["checkpoint"]["review_identity"]["runner_record_digest"], record["record_digest"]
+        )
 
     def test_agent_review_rejects_reviewer_equal_author(self) -> None:
         repo, tid = self._feature_at_review("selfrev", None)

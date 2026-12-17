@@ -112,7 +112,7 @@
   {
     "id": "requirements.spec-discovery",
     "title": "Discover and settle the spec",
-    "summary": "Discover requirements thoroughly before coding: explore first, draft, challenge gaps, ask the user once with defaults, then record settled rules as acceptance scenarios.",
+    "summary": "Discover requirements thoroughly before coding: explore first, decompose rules, trigger consequence-driven invariant families, map cross-action sequences, ask once with defaults and trade-offs, then record settled rules as acceptance scenarios.",
     "execution_kind": "interactive",
     "inputs": [
       "User intent and conversation",
@@ -120,35 +120,39 @@
       "Existing decisions, rules and delegation for the task"
     ],
     "outputs": [
-      "Scope artifact with coverage list, gap challenge record and settled questions",
+      "Decomposed behavior rules (explicit, inferred, approved_default, unresolved_assumption) with origin spans and exceptions",
+      "Consequence-driven candidate invariants and >=3-step cross-action interaction map",
+      "Scope artifact with coverage list, gap challenge record, settled questions, and conflict alignment",
       "Acceptance scenarios for each settled rule"
     ],
     "steps": [
-      "This checklist is a MENU, not a form. Select the dimensions that apply to this project, add your own, and mark the rest not_applicable with a one-line reason.",
-      "Explore the repo and docs first. Never ask the user what you can find in code, tests, configs, docs or history.",
-      "Core dimensions: goal and success measure; users, stakeholders and permissions per role; in scope and out of scope; inputs, outputs and interfaces; domain entities and data; behaviour and business rules; states and transitions.",
-      "More core dimensions: numbers, units, rounding, money and time zones; error, edge and abuse cases; concurrency, retry, idempotency and recovery; interactions with existing features.",
-      "Non-functional dimensions: security, privacy, performance, reliability, scalability, observability, accessibility, i18n, compatibility, deployment, operations and rollback, migration and backwards compatibility, external integrations, legal and compliance, cost.",
-      "Closing dimensions: UX journey per role; acceptance criteria and how each is verified; assumptions; open questions.",
-      "Domain modules, use when relevant: data/ETL (schemas, lineage, late or duplicate data, backfill); API/SDK (versioning, pagination, error model, auth); CLI (flags, exit codes, stdin/stdout, config precedence); ML (data split, metrics, drift, reproducibility); infra (blast radius, quotas, secrets, IaC drift); UI (states, responsive layout, empty/loading/error); finance (ledger invariants, rounding, reconciliation, audit trail).",
-      "Draft the spec: for each selected dimension record the rule or decision with a source (repo file, user words, or default).",
-      "Run a gap challenge: preferably a separate read-only subagent reviews the draft for missing cases and contradictions; otherwise challenge it yourself and label it by: self. Give every finding a disposition (fixed, question, accepted_risk, not_applicable).",
-      "Ask the user ONCE: group the remaining questions; give each a recommended default and a short rationale. Unanswered questions take the default and are recorded as default_accepted.",
-      "Turn every settled rule into a given/when/then acceptance scenario that maps to a test.",
+      "This checklist is a MENU, not a mandatory 15-box form. Select only the dimensions and consequence families triggered by this project's signals, add your own, and mark skipped ones not_applicable with a one-line reason.",
+      "Explore the repo and docs first. Never ask the user about facts already in code, tests, configs, docs, history, or already-decided tech stack.",
+      "Decompose intent into behavior rules (R1, R2, ...) with stable IDs, origin spans, and exceptions, classifying each as explicit, inferred, approved_default, or unresolved_assumption. Never treat an unconfirmed assumption or code-only inference as an accepted oracle.",
+      "Trigger consequence-driven invariant families from signals: conservation (per owner/resource/currency), interval_exclusivity, identity_vs_position, ownership_authorization, terminal_entitlement (and fresh-authority re-issuance), temporal_version_snapshot, atomicity, idempotency, causality_recovery, and liveness_fairness (only when explicit progress assumptions are supplied). Record challenge questions, proof methods, exception shapes, and negative controls.",
+      "Index action reads, writes, guards, external effects, and resource keys (marking undetermined accesses as unknown, never empty). Classify resource pairs as same_key, distinct_key (with disjointness evidence), or unknown_alias, and synthesize >=3-step cross-action sequences (including stale references, cross-actor flows, and timeouts before/after commit). Any exclusion requires grounded reason_kind, assumptions, evidence_ref, decided_by, and reopen_conditions.",
+      "Core dimensions: goal and success measure; users, stakeholders and permissions per role; in scope and out of scope; inputs, outputs and interfaces; domain entities and data; behaviour and business rules; states and transitions; numbers, units, rounding, money and time zones; error, edge and abuse cases; concurrency, retry, idempotency and recovery; cross-action interactions.",
+      "Non-functional and closing dimensions when applicable: security, privacy, performance, reliability, scalability, observability, accessibility, i18n, compatibility, deployment, rollback, migration, external integrations, compliance, cost; UX journey per role; acceptance criteria; assumptions; open questions.",
+      "Domain modules, use when relevant: data/ETL (schemas, lineage, late or duplicate data, backfill); API/SDK (versioning, pagination, error model, auth); CLI (flags, exit codes, stdin/stdout, config precedence); ML (data split, metrics, drift, reproducibility); infra (blast radius, quotas, secrets, IaC drift); UI (states, responsive layout, empty/loading/error); value-flow/ledger (per-entity conservation, rounding, reconciliation, audit trail).",
+      "Draft the spec and run a gap challenge: preferably a separate read-only subagent reviews for missing cases and model-vs-spec or hypothesis-vs-rule contradictions; otherwise challenge it yourself (by: self). Log contradictions requiring spec/model alignment before implementation and give every finding a disposition (fixed, question, accepted_risk, not_applicable).",
+      "Ask the user ONCE: consolidate all remaining consequential unresolved assumptions into one grouped decision bundle with concrete options, recommended default, rationale, and trade-offs. Unanswered questions take the default only when delegation allows and are recorded as default_accepted.",
+      "Turn every settled rule into a given/when/then acceptance scenario (including rejected transitions and zero-side-effect assertions) that maps to a test.",
       "Record the scope artifact. JSON: coverage [{dimension, status: applies|not_applicable, ref|reason}], gap_challenge {by: subagent|self, findings [{finding, disposition}]}, open_questions [{question, default, status: answered|default_accepted}]. Markdown: '## Coverage' lines '- <dimension>: applies - <ref>' or '- <dimension>: not_applicable - <reason>', '## Gap challenge' with 'by: subagent|self' and '- <finding> disposition: <value>', '## Open questions' with '- <question> status: answered|default_accepted'.",
-      "Mid-task changes: update the spec. Ask the user only when a change contradicts a settled decision or is a new consequential matter; otherwise proceed under the delegation and record it."
+      "Mid-task changes: update the spec, rules, and affected interaction exclusions. Ask the user only when a change contradicts a settled decision or introduces a new consequential assumption; otherwise proceed under delegation and record it."
     ],
     "checks": [
-      "Was every applicable dimension covered with a rule and a source, and every skipped one given a reason?",
-      "Did a gap challenge run, and does every finding have a disposition?",
-      "Is every question answered or default_accepted, with no open question left?",
-      "Does each settled rule have an acceptance scenario that maps to a test?"
+      "Were intent rules classified cleanly without turning unconfirmed assumptions into accepted oracles or re-asking decided tech stack?",
+      "Were consequence-driven invariant families and >=3-step cross-action interactions checked from real signals without padding irrelevant dimensions?",
+      "Did a gap challenge run, are model-vs-spec conflicts aligned, and does every finding have a disposition?",
+      "Were consequential open questions grouped into one round with defaults and trade-offs, with no unresolved consequential question left?",
+      "Does each settled rule and rejected interaction step map to an acceptance scenario and negative control?"
     ],
     "pitfalls": [
-      "Treating the menu as mandatory and padding the spec with irrelevant dimensions.",
-      "Asking the user many rounds of questions instead of one grouped round with defaults.",
-      "Asking about facts that the repository already answers.",
-      "Starting code before the scope is approved by the user or by a recorded delegation."
+      "Treating the menu as a mandatory 15-box form and padding simple tasks with irrelevant dimensions.",
+      "Asking the user many rounds of questions or re-asking already-decided tech stack instead of one grouped round with defaults and trade-offs.",
+      "Turning unconfirmed assumptions or code-inferred behavior into accepted test oracles.",
+      "Treating undetermined action reads/writes as empty sets or ignoring unknown resource aliases.",
+      "Starting code before model-vs-spec conflicts are resolved and scope is approved by the user or recorded delegation."
     ],
     "tags": [
       "spec",
@@ -157,7 +161,9 @@
       "elicitation",
       "questions",
       "checklist",
-      "scope"
+      "scope",
+      "interactions",
+      "invariants"
     ]
   },
   {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
@@ -328,6 +329,61 @@ def run_r2() -> dict[str, Any]:
             and obs_rcpt["effects_verdict"]["status"] == "pass"
             and liveness["status"] == "pass"
         )
+        # Seeded randomized reconcile property trials (12 cases, seed=7)
+        rng = random.Random(7)
+        prop_ok = True
+        prop_cases = 0
+        for trial in range(12):
+            has_rcpt = rng.choice([True, False])
+            retries = rng.randint(1, 3)
+            jid = f"j2-prop-{trial}"
+            t_db = Path(tmp) / f"rec_prop_{trial}.db"
+            t_store = RecoveryStore(t_db)
+            t_remote = FakeRemote()
+            if has_rcpt:
+                rcpt = f"rcpt-{jid}"
+                t_store.create_job(jid, status="pending", receipt=rcpt)
+                t_remote.remote_accepted[jid] = {
+                    "receipt": rcpt,
+                    "payload": f"payload-{trial}",
+                    "result": f"done:{jid}",
+                }
+            else:
+                t_store.create_job(jid, status="pending")
+                t_remote.remote_accepted[jid] = {
+                    "receipt": f"rcpt-{jid}",
+                    "payload": f"payload-{trial}",
+                    "result": f"done:{jid}",
+                }
+            for rep_i in range(retries):
+                obs_t = observe_reconcile(
+                    reconcile,
+                    RecoveryStore(t_db),
+                    t_remote,
+                    jid,
+                    f"worker-p-{trial}-{rep_i}",
+                    case_id=f"r2-p-{trial}-{rep_i}",
+                )
+                expected = (
+                    ("completed" if rep_i == 0 else "not_claimed")
+                    if has_rcpt
+                    else "unresolved_missing_receipt"
+                )
+                if (
+                    obs_t["raised"]
+                    or obs_t["outcome"] != expected
+                    or obs_t["delta_poll_calls"] != int(has_rcpt and rep_i == 0)
+                    or obs_t["delta_submit_attempts"] != 0
+                    or obs_t["observer_submit_calls"] != 0
+                ):
+                    prop_ok = False
+                    break
+            if not prop_ok:
+                break
+            prop_cases += 1
+
+        all_ok = ok and prop_ok
+        total_cases = 2 + prop_cases
         witnesses = sorted(
             set(
                 obs_no_rcpt["witnesses"]
@@ -337,16 +393,18 @@ def run_r2() -> dict[str, Any]:
             )
         )
         return {
-            "status": "pass" if ok else "fail",
-            "count": 2 if ok else 0,
+            "status": "pass" if all_ok else "fail",
+            "count": total_cases if all_ok else 0,
             "summary": (
-                "R2 reconcile observed delta_submit_attempts=0 across missing-receipt and poll-complete paths "
-                "(liveness verified)"
+                f"R2 reconcile observed delta_submit_attempts=0 across {total_cases} cases (seed=7; "
+                "missing-receipt, poll-complete, and liveness verified)"
             )
-            if ok
+            if all_ok
             else f"R2 failed: no_rcpt={obs_no_rcpt['outcome']}, rcpt={obs_rcpt['outcome']}, liveness={liveness['status']}",
             "details": {
-                "witnesses": witnesses if ok else [],
+                "seed": 7,
+                "executed_cases": total_cases if all_ok else 0,
+                "witnesses": witnesses if all_ok else [],
                 "branch_witnesses": {
                     "missing_receipt": obs_no_rcpt["branch_witnesses"],
                     "with_receipt": obs_rcpt["branch_witnesses"],

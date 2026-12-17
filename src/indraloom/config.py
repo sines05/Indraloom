@@ -9,6 +9,9 @@ KINDS = {
     "vstack-anchors": ("upstream", "upstream"),
     "json_parity": ("parity", "parity"),
     "python_mutation": ("mutants", "mutate"),
+    "semantic_mutation": ("mutants", "semantic_check"),
+    "history": ("assurance.schedule", "history_check"),
+    "custom": ("plugin", "custom_check"),
     "hypothesis": ("hypotheses", "hypothesis"),
     "journey": ("journey", "journey"),
     "delegates": ("delegation", "delegate"),
@@ -39,7 +42,10 @@ FIELDS = {
     "command": "argv env stdin require sandbox",
     "junit": "argv env stdin expected_ids sandbox",
     "alignment": "reference candidate cases projection normalizer error_taxonomy effect_mode seed",
-    "differential": "reference candidate cases",
+    "differential": "reference candidate cases protocol distinguishing_mutant",
+    "semantic_mutation": "source argv operators claim_id mutants",
+    "history": "argv contract initial_state transitions max_ops max_states",
+    "custom": "method declaration artifact positive negative",
     "golden": "argv cases",
     "metamorphic": "argv cases",
     "mutation": "baseline mutated fingerprint stdin",
@@ -50,8 +56,8 @@ FIELDS = {
     "visual": "candidate expected threshold",
     "browser": "path widths height tokens baseline_dir threshold",
     "property": "driver seed cases domains max_cases",
-    "fault": "driver faults max_cases",
-    "stateful": "driver actions depth max_cases",
+    "fault": "driver faults max_cases protocol observe_sql strict_observations",
+    "stateful": "driver actions depth max_cases strict_observations reuse_process_per_trace sequences include_interactions",
 }
 
 
@@ -100,6 +106,13 @@ def validate_check(name: str, c: dict) -> list[str]:
         if kind in ("command", "junit") and "sandbox" in c:
             if c["sandbox"] not in ("bwrap", "env"):
                 raise ValueError(f"{name}: sandbox must be 'bwrap' or 'env'")
+    elif kind in ("semantic_mutation", "history"):
+        strings(c.get("argv"), name + ".argv")
+        if kind == "history" and not isinstance(c.get("transitions"), list):
+            raise ValueError(f"{name}: history requires a finite transition table")
+    elif kind == "custom":
+        if not isinstance(c.get("declaration"), dict) or not str(c.get("method", "")).startswith("custom:"):
+            raise ValueError(f"{name}: expected custom: method and declaration")
     elif kind == "calibration":
         strings(c.get("argv"), name + ".argv")
         for field in ("positive", "negative"):
@@ -154,7 +167,7 @@ def validate_check(name: str, c: dict) -> list[str]:
     return strings(c.get("needs", []), name + ".needs", True)
 
 
-REVIEW_MODES = ("auto", "human", "off")
+REVIEW_MODES = ("auto", "required", "human", "off")
 
 
 def _validate_review(raw) -> dict:
@@ -182,7 +195,22 @@ def review_settings(root: Path) -> dict:
     return _validate_review(raw) if raw is not None else {"mode": "auto", "reason": None}
 
 
+def verification_config_missing(root: Path) -> bool:
+    """Recommend initialization only when neither policy exists."""
+    from .storage import external_config_file
+
+    return not (root / "indraloom.toml").exists() and not external_config_file(root).exists()
+
+
 def load(root: Path) -> dict:
+    from .capabilities import apply_registered_discovery
+
+    groups = _load_policy(root)
+    apply_registered_discovery(root, groups)
+    return groups
+
+
+def _load_policy(root: Path) -> dict:
     from .storage import external_config_file, is_external_runtime, merge_configs_monotone
 
     root = Path(root).resolve()
@@ -285,6 +313,7 @@ def load(root: Path) -> dict:
                 "allowed_authorities",
                 "allowed_approvers",
                 "trusted_producers",
+                "trusted_verifiers",
                 "trusted_formal_producers",
                 "allow_local_formal_plugins",
                 "revoked_digests",
@@ -305,6 +334,9 @@ def load(root: Path) -> dict:
                 ),
                 "allowed_approvers": strings(
                     tp_raw.get("allowed_approvers", []), "trust_policy.allowed_approvers", allow_empty=True
+                ),
+                "trusted_verifiers": strings(
+                    tp_raw.get("trusted_verifiers", []), "trust_policy.trusted_verifiers", allow_empty=True
                 ),
                 "trusted_producers": strings(
                     tp_raw.get("trusted_producers", []), "trust_policy.trusted_producers", allow_empty=True
@@ -357,6 +389,8 @@ def load(root: Path) -> dict:
             "manifest": manifest_data["manifest_path"],
             "manifest_digest": manifest_data["manifest_digest"],
             "requirements": manifest_data["requirements"],
+            "requirement_specs": manifest_data["requirement_specs"],
+            "interaction_inputs": manifest_data["interaction_inputs"],
             "invariants": manifest_data["invariants"],
             "obligations": manifest_data["obligations"],
             "approvals_dir": approvals_dir_norm,

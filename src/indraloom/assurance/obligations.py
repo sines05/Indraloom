@@ -11,6 +11,7 @@ from ..config import identifier, strings
 from ..verification_plan import format_evidence_mismatch_guidance, validate_runner_provenance
 from .coverage import _INFRA_ERROR_TYPES, classify_mutant_challenge, evaluate_coverage
 from .evidence_types import (
+    EXTENDED_OBLIGATION_FAMILIES,
     METHOD_REGISTRY,
     OBLIGATION_FAMILIES,
     canonical_obligation_id,
@@ -331,6 +332,17 @@ def load_assurance_manifest(root: Path, rel_path: str) -> dict:
         "manifest_digest": manifest_digest,
         "requirements": req_ids,
         "requirement_specs": requirement_specs,
+        "interaction_inputs": {
+            k: data[k]
+            for k in (
+                "action_model",
+                "interactions",
+                "exclusions",
+                "current_assumptions",
+                "current_model_digest",
+            )
+            if k in data
+        },
         "invariants": inv_ids,
         "obligations": obligations,
         "referenced_files": referenced_files,
@@ -340,7 +352,7 @@ def load_assurance_manifest(root: Path, rel_path: str) -> dict:
 def get_obligation_contract(oid: str) -> dict | None:
     """Return domain-neutral guidance and evidence contract for an obligation family ID."""
     canon = canonical_obligation_id(oid)
-    spec = OBLIGATION_FAMILIES.get(canon)
+    spec = OBLIGATION_FAMILIES.get(canon) or EXTENDED_OBLIGATION_FAMILIES.get(canon)
     if spec is None:
         return None
     return {"id": canon, **spec}
@@ -434,10 +446,12 @@ def _negative_control_valid(ev: dict, *, require_mutant_evidence: bool) -> tuple
         if det.get("errors", 0) and int(det.get("errors", 0)) > 0:
             return False, "negative_control_infra_crash:mutant_errors"
 
+    if det.get("oracle_insufficient") is True or ev.get("oracle_insufficient") is True:
+        return False, "oracle_insufficient"
     if not require_mutant_evidence:
         return True, None
-    if kind in ("calibration", "python_mutation", "mutation"):
-        if kind == "python_mutation" and det.get("killed") == 0:
+    if kind in ("calibration", "python_mutation", "semantic_mutation", "mutation"):
+        if kind in ("python_mutation", "semantic_mutation", "mutation") and det.get("killed") == 0:
             return False, "negative_control_no_killed_mutants"
         return True, None
     if kind == "plugin":
@@ -471,6 +485,8 @@ def evaluate_obligations(
     has_approvals_dir = assurance_cfg.get("approvals_dir") is not None
     trust_policy = assurance_cfg.get("trust_policy")
     checks_config = assurance_cfg.get("checks_config")
+    if not isinstance(checks_config, dict) and isinstance(context, dict):
+        checks_config = context.get("checks_config")
     unbound_raw = assurance_cfg.get("unbound_required_obligations") or []
     unbound_set = {str(u) for u in unbound_raw}
     eff_context = dict(context or {"plan_digest": plan_digest, "profile": profile})
@@ -489,6 +505,7 @@ def evaluate_obligations(
     unmet_messages: list[str] = []
     unverified_tools: set[str] = set()
     rows: list[dict] = []
+    all_provenance_levels: dict[str, str] = {}
 
     for conflict in assurance_cfg.get("merge_conflicts") or []:
         cid = str(conflict.get("id", "UNKNOWN"))
@@ -510,6 +527,40 @@ def evaluate_obligations(
         ob_failed = False
         ob_unmet = False
         ob_reasons: list[str] = []
+        discovery = assurance_cfg.get("discovery", {}).get(oid)
+        if discovery:
+            details = evidence_by_id.get(discovery["check"], {}).get("details") or {}
+            if discovery["issue"]:
+                ob_unmet = True
+                ob_reasons.append(discovery["issue"])
+            elif details.get("verifier_digest") == discovery["script_sha256"]:
+                ob_unmet = True
+                ob_reasons.append("discovery_requires_independent_checker")
+        if canon_oid == "OBL-CROSS-ACTION-INTERACTION" or "OBL-CROSS-ACTION-INTERACTION" in ob.get(
+            "covers", []
+        ):
+            campaign = assurance_cfg.get("interaction_summary", {}).get("campaign", {})
+            if campaign:
+                seen_traces = {
+                    tuple(seq)
+                    for c in ob.get("checks", [])
+                    for e in [evidence_by_id.get(c) or {}]
+                    if e.get("status") == "pass"
+                    and e.get("plan") == plan_digest
+                    and e.get("kind") == "stateful"
+                    for seq in (e.get("details") or {}).get("executed_sequences", [])
+                    if isinstance(seq, list) and all(isinstance(a, str) for a in seq)
+                }
+                # Never treat a fault or actor variant as executed merely from its action names.
+                missing_traces = [
+                    s for s in campaign["action_traces"] if tuple(s["steps"]) not in seen_traces
+                ]
+                if missing_traces:
+                    ob_unmet = True
+                    ob_reasons.append("unobserved_interaction:" + missing_traces[0]["sequence_id"])
+                if campaign["status"] == "inconclusive":
+                    ob_unmet = True
+                    ob_reasons.append("interaction_budget_exhausted")
         if type(raw_mc) is not int or raw_mc < 1:
             min_count = 1
             ob_unmet = True
@@ -606,11 +657,29 @@ def evaluate_obligations(
                     ob_reasons.append(diag)
 
             for rcode in sat.get("reason_codes", []):
-                if rcode.startswith(("unknown_method_token:", "portable_missing_formal_tool:")):
+                if rcode == "oracle_insufficient" or rcode.startswith(
+                    ("unknown_method_token:", "portable_missing_formal_tool:")
+                ):
                     if rcode not in ob_reasons:
                         ob_reasons.append(rcode)
                 elif "requirements_tree" in ob and rcode not in ob_reasons:
                     ob_reasons.append(rcode)
+            for cid in raw_checks:
+                ev_c = evidence_by_id.get(cid)
+                if isinstance(ev_c, dict):
+                    det_c = ev_c.get("details") if isinstance(ev_c.get("details"), dict) else {}
+                    if (
+                        ev_c.get("oracle_insufficient") is True or det_c.get("oracle_insufficient") is True
+                    ) and "oracle_insufficient" not in ob_reasons:
+                        ob_reasons.append("oracle_insufficient")
+                    is_legacy_v23 = (
+                        str(ev_c.get("schema_version") or det_c.get("schema_version") or "")
+                        in ("2.3", "2.3.0", "2.3.4")
+                        or det_c.get("legacy_v23") is True
+                    )
+                    if is_legacy_v23 and sat["verdict"] != "pass":
+                        if "insufficient_for_new_claim" not in ob_reasons:
+                            ob_reasons.append("insufficient_for_new_claim")
 
             if sat["verdict"] == "fail":
                 ob_failed = True
@@ -672,7 +741,11 @@ def evaluate_obligations(
                 ob_reasons.append(f"stale_negative_control:{ncid}")
             elif ev.get("status") == "fail":
                 ob_failed = True
-                ob_reasons.append(f"surviving_negative_control:{ncid}")
+                ev_det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                if ev.get("oracle_insufficient") is True or ev_det.get("oracle_insufficient") is True:
+                    ob_reasons.append("oracle_insufficient")
+                else:
+                    ob_reasons.append(f"surviving_negative_control:{ncid}")
             elif ev.get("status") != "pass":
                 ob_unmet = True
                 ob_reasons.append(f"inconclusive_negative_control:{ncid}")
@@ -682,7 +755,9 @@ def evaluate_obligations(
                     ev,
                     expected_subject=eff_context.get("subject_digest"),
                     expected_policy=eff_context.get("policy_digest"),
+                    check_config=checks_config.get(ncid) if isinstance(checks_config, dict) else None,
                     require_full_provenance=bool(eff_context.get("require_strict_provenance")),
+                    trust_policy=trust_policy,
                 )
                 if not control["valid"]:
                     ob_unmet = True
@@ -708,13 +783,18 @@ def evaluate_obligations(
             status = "pass"
 
         reason_codes.extend(ob_reasons)
+        row_prov_levels = dict(sat.get("provenance_levels", {})) if isinstance(sat, dict) else {}
+        all_provenance_levels.update(row_prov_levels)
         row = {
             "id": oid,
             "invariant_id": ob["invariant_id"],
+            "method": ob.get("method", "verify"),
             "status": status,
             "observed_witnesses": sorted(observed_w),
             "missing_witnesses": missing_w,
             "reasons": ob_reasons,
+            "provenance_levels": row_prov_levels,
+            "provenance_summary": sorted(set(row_prov_levels.values())),
         }
         if family_contract is not None:
             row["guidance"] = family_contract["guidance"]
@@ -821,5 +901,7 @@ def evaluate_obligations(
         "unmet_obligations": unmet,
         "unmet_messages": unmet_messages,
         "reason_codes": sorted(set(reason_codes)),
+        "provenance_levels": all_provenance_levels,
+        "provenance_summary": sorted(set(all_provenance_levels.values())),
         "obligations": rows,
     }

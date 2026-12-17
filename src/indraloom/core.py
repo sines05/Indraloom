@@ -379,6 +379,7 @@ def plan(
             diff_source=ctx["diff_source"],
             config=config,
             context=ctx,
+            action_model=((compiled_plan or {}).get("interaction_inputs") or {}).get("action_model"),
         )
         if compiled_plan is not None:
             verify_compiled_plan(
@@ -391,6 +392,30 @@ def plan(
             )
             if compiled_plan.get("digest") != compiled["digest"]:
                 raise ValueError("Supplied compiled_plan digest does not match trusted context")
+        from .process import sanitize_command
+
+        checks_config: dict[str, dict] = {}
+        for cid in sorted(checks):
+            chk = checks[cid]
+            chk_entry: dict[str, object] = {"id": cid, "kind": chk["kind"]}
+            if isinstance(chk.get("argv"), list):
+                chk_entry["argv"] = sanitize_command([str(a) for a in chk["argv"]])
+            if isinstance(chk.get("driver"), str):
+                chk_entry["driver"] = chk["driver"]
+            if isinstance(chk.get("replay"), str):
+                chk_entry["replay"] = chk["replay"]
+            if isinstance(chk.get("replay_argv"), list):
+                chk_entry["replay_argv"] = sanitize_command([str(a) for a in chk["replay_argv"]])
+            if isinstance(chk.get("reference"), list):
+                chk_entry["reference"] = sanitize_command([str(a) for a in chk["reference"]])
+            if isinstance(chk.get("candidate"), list):
+                chk_entry["candidate"] = sanitize_command([str(a) for a in chk["candidate"]])
+            if isinstance(chk.get("options"), dict):
+                chk_entry["options"] = chk["options"]
+            if chk["kind"] == "custom":
+                chk_entry.update(method=chk["method"], declaration=chk["declaration"])
+            checks_config[cid] = chk_entry
+
         manifest_obs = [o for o in compiled["obligations"] if o.get("source") == "manifest"]
         p_ass = {
             "mode": ass["mode"],
@@ -404,14 +429,20 @@ def plan(
             "compiled_digest": compiled["digest"],
             "assessed_obligations": [o for o in compiled["obligations"] if o.get("source") == "assessed"],
             "unbound_required_obligations": compiled["unbound_required_obligations"],
+            "checks_config": checks_config,
+            "formal_selection": compiled.get("formal_selection"),
+            "interaction_summary": compiled.get("interaction_summary", {}),
+            "binding_plan": compiled.get("binding_plan"),
         }
         for opt_k in (
             "requirements",
+            "requirement_specs",
             "invariants",
             "approvals_dir",
             "approvals_dir_exists",
             "approvals_digest",
             "trust_policy",
+            "discovery",
         ):
             if opt_k in ass and ass[opt_k] is not None:
                 p_ass[opt_k] = ass[opt_k]
@@ -541,6 +572,7 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
                 "policy_digest": p.get("policy"),
                 "plan_digest": p.get("digest"),
                 "profile": profile,
+                "checks_config": p["assurance"].get("checks_config"),
             },
         )
         decision["assurance"] = ass_res
@@ -613,6 +645,15 @@ def _execute(
                     return cached
         eff_env = iso_env if iso_env is not None else current_isolated_env()
         eff_check = c
+        if kind == "stateful" and c.get("include_interactions"):
+            campaign = p.get("assurance", {}).get("interaction_summary", {}).get("campaign", {})
+            sequences = list(c.get("sequences", []))
+            for row in campaign.get("action_traces", []):
+                if set(row["steps"]) <= set(c["actions"]) and row["steps"] not in sequences:
+                    sequences.append(row["steps"])
+            eff_check = {**c, "sequences": sequences}
+        if kind == "custom":
+            eff_check = {**c, "trust_policy": p.get("assurance", {}).get("trust_policy", {})}
         if eff_env and kind in ("command", "junit"):
             eff_check = {**c, "env": {**eff_env, **c.get("env", {})}}
         ctx_mgr = (

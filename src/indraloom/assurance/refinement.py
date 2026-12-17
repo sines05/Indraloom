@@ -31,6 +31,14 @@ def validate_versioned_mapping(mapping: dict) -> dict:
     proj = mapping.get("state_projection")
     if not isinstance(proj, list) or not proj or not all(isinstance(x, str) and x.strip() for x in proj):
         raise ValueError("mapping.state_projection must be a nonempty list of strings")
+    if "policy_digest" in mapping and mapping["policy_digest"] is not None:
+        if not isinstance(mapping["policy_digest"], str) or not mapping["policy_digest"].strip():
+            raise ValueError("mapping.policy_digest must be a nonblank string when provided")
+    if "assumptions" in mapping and mapping["assumptions"] is not None:
+        if not isinstance(mapping["assumptions"], list) or not all(
+            isinstance(x, str) and x.strip() for x in mapping["assumptions"]
+        ):
+            raise ValueError("mapping.assumptions must be a list of nonblank strings when provided")
     return mapping
 
 
@@ -124,6 +132,70 @@ def import_itf_trace(itf_source: dict | Path, *, mapping: dict, opt_in: bool = F
             "mapping_version": mapping["model_version"],
             "model_digest": mapping["model_digest"],
         },
+    }
+
+
+def itf_to_replay_traces(
+    itf_sources: list[dict | Path],
+    *,
+    mapping: dict,
+    opt_in: bool = False,
+) -> dict:
+    """Convert one or more Quint/Apalache ITF traces into verify_model_to_code_replay trace format."""
+    if not opt_in:
+        raise ValueError("ITF trace import is opt-in and requires opt_in=True")
+    validate_versioned_mapping(mapping)
+    traces: list[list[dict]] = []
+    action_map: dict[str, str] = {}
+    for raw_name, raw_act in mapping["actions"].items():
+        if isinstance(raw_act, dict):
+            action_map[raw_name] = str(raw_act.get("api") or raw_act.get("op") or raw_name)
+        else:
+            action_map[raw_name] = str(raw_act)
+
+    for src in itf_sources:
+        imported = import_itf_trace(src, mapping=mapping, opt_in=True)
+        if imported.get("status") != "ok" or not isinstance(imported.get("trace"), dict):
+            return {
+                "status": "inconclusive",
+                "reason": imported.get("reason", "invalid_itf_trace"),
+                "traces": [],
+                "action_map": action_map,
+            }
+        tr_obj = imported["trace"]
+        init_obs = dict(tr_obj["initial_observation"])
+        if isinstance(src, Path):
+            raw_doc = loads_strict(src.read_bytes())
+        else:
+            raw_doc = src
+        raw_states = raw_doc.get("states", [])
+        steps: list[dict] = []
+        for idx, st in enumerate(tr_obj["steps"]):
+            raw_st = raw_states[idx + 1] if idx + 1 < len(raw_states) else {}
+            st_meta = raw_st.get("#meta") if isinstance(raw_st.get("#meta"), dict) else {}
+            raw_action = raw_st.get("action") or st_meta.get("action")
+            enabled_val = raw_st.get("enabled")
+            if type(enabled_val) is not bool:
+                enabled_val = True
+            exp_state = {**st["observation"], "enabled": enabled_val}
+            step_entry: dict[str, Any] = {
+                "action": str(raw_action),
+                "args": {k: v for k, v in st["action"].items() if k != "op"},
+                "expected_state": exp_state,
+                "trace_kind": str(st_meta.get("trace_kind") or "successful_walk"),
+            }
+            if idx == 0:
+                step_entry["initial_state"] = init_obs
+            steps.append(step_entry)
+        traces.append(steps)
+
+    return {
+        "status": "ok",
+        "traces": traces,
+        "action_map": action_map,
+        "model_digest": mapping["model_digest"],
+        "model_version": mapping["model_version"],
+        "assumptions": list(mapping.get("assumptions") or []),
     }
 
 

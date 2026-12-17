@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .catalog import catalog, render_guidance, search
-from .config import KINDS, load
+from .config import KINDS, load, verification_config_missing
 from .core import explain, plan, run
 from .workflow import list_workflows, workflow
 
@@ -76,6 +76,17 @@ def parser():
         help="explicitly write starter config/manifest into repo checkout even in external mode",
     )
     commands.add_parser("inspect", help="list installed capabilities and configured checks")
+    capability_p = commands.add_parser("capability", help="manage worktree discovery capabilities")
+    capability_sub = capability_p.add_subparsers(dest="capability_action", required=True)
+    register_p = capability_sub.add_parser("register", help="register an analyzer without executing it")
+    register_p.add_argument("manifest", help="manifest path relative to the project root")
+    validate_p = capability_sub.add_parser(
+        "validate", help="check configuration and digests without executing"
+    )
+    validate_p.add_argument("id")
+    run_p = capability_sub.add_parser("run", help="execute a registered analyzer and record its proposals")
+    run_p.add_argument("id")
+    capability_sub.add_parser("list", help="list registered analyzers and recorded proposals (read-only)")
     q = commands.add_parser("search", help="find capability guides")
     q.add_argument("query", nargs="+")
     q.add_argument("--limit", type=int, default=5)
@@ -160,6 +171,8 @@ def parser():
     q.add_argument("--trust-level", default="interactive_user")
     q.add_argument("--actor", default="agent")
     q.add_argument("--approve", action="store_true")
+    q.add_argument("--batch", default=None, help="JSON list or path to JSON list of stage checkpoint dicts")
+    q.add_argument("--allow-partial", action="store_true", help="commit prefix of ready stages in --batch")
 
     rev_cmd = commands.add_parser("review", help="trusted independent review signing helpers")
     rev_sub = rev_cmd.add_subparsers(dest="review_action", required=True)
@@ -339,6 +352,7 @@ def parser():
     tn.add_argument("--level", choices=["native", "assisted", "guided"], default=None)
     tn.add_argument("--budget", type=int, default=3000)
     tn.add_argument("--page", type=int, default=1)
+    tn.add_argument("--cursor", default=None)
     tq = tsk_sub.add_parser("questions", help="list open or historical decision questions for a task")
     tq.add_argument("task_id", nargs="?", default=None)
     tq.add_argument("--all", dest="include_closed", action="store_true")
@@ -404,6 +418,7 @@ def parser():
     tdl.add_argument("--stages", default="", help="comma-separated stage ids (scope=stages or release)")
     tdl.add_argument("--exclude-stages", default="", help="comma-separated stage ids never delegated")
     tdl.add_argument("--signature", help="HMAC signature JSON from the trusted delegation signer")
+    tdl.add_argument("--source", choices=("agent_relay", "user_reply"), default="agent_relay")
     tdl.add_argument("--nonce", help="nonce supplied by the delegation signer")
     tdl.add_argument("--expiry", help="UTC expiry included in the signed delegation")
     tdl.add_argument("--revoke", action="store_true")
@@ -657,6 +672,16 @@ def dispatch(a):
     if not root.is_dir():
         raise ValueError("Project root must be a directory")
     cmd = a.command
+    if cmd == "capability":
+        from .capabilities import list_capabilities, register, run_capability, validate
+
+        if a.capability_action == "register":
+            return register(root, a.manifest)
+        if a.capability_action == "validate":
+            return validate(root, a.id)
+        if a.capability_action == "run":
+            return run_capability(root, a.id)
+        return list_capabilities(root)
     if cmd == "audit":
         from .core import require_pass, resolve_report_path
         from .governance import verify_attestation
@@ -837,7 +862,7 @@ def dispatch(a):
             )
         if cmd == "plan":
             return plan(root, a.base, task=eff_task, profile=a.profile, compiled_plan=cp)
-        return run(
+        res = run(
             root,
             getattr(a, "base", None),
             a.jobs,
@@ -847,6 +872,19 @@ def dispatch(a):
             compiled_plan=cp,
             task_id=eff_task_id,
         )
+        dec = res.get("decision") or {}
+        if dec.get("status") in ("fail", "inconclusive") or (
+            (dec.get("assurance") or {}).get("unbound_required_obligations")
+        ):
+            from .handoff import resolve_next_guidance
+
+            res["guidance"] = resolve_next_guidance(
+                root,
+                task_id=eff_task_id,
+                report=res,
+                require_task=False,
+            )
+        return res
     if cmd == "obligations":
         from .assurance.compiler import compile_assurance_plan
 
@@ -1029,8 +1067,14 @@ def dispatch(a):
     if cmd == "workflow":
         if a.action == "list":
             return {"workflows": list_workflows(root)}
+        if (
+            a.action == "complete"
+            and getattr(a, "batch", None) is not None
+            and not getattr(a, "wf_task_id", None)
+        ):
+            raise ValueError("workflow complete --batch requires --task-id")
         if a.action == "complete" and getattr(a, "wf_task_id", None):
-            from .checkpoints import submit_checkpoint
+            from .checkpoints import submit_checkpoint, submit_checkpoints_batch
 
             rev_id = None
             if getattr(a, "review_approval", None):
@@ -1063,6 +1107,25 @@ def dispatch(a):
                     )
                 if getattr(a, "review_key_env", None) and isinstance(rev_id.get("signature"), dict):
                     rev_id["signature"] = {**rev_id["signature"], "key_env": a.review_key_env}
+            if getattr(a, "batch", None) is not None:
+                raw_batch = str(a.batch).strip()
+                if raw_batch.startswith("["):
+                    batch_items = json.loads(raw_batch)
+                else:
+                    bp = Path(raw_batch) if Path(raw_batch).is_absolute() else (root / raw_batch)
+                    batch_items = json.loads(bp.read_text(encoding="utf-8") if bp.is_file() else raw_batch)
+                if not isinstance(batch_items, list):
+                    raise ValueError("--batch must decode to a JSON array of stage dicts")
+                return submit_checkpoints_batch(
+                    root,
+                    a.wf_task_id,
+                    batch_items,
+                    actor=a.actor,
+                    review_identity=rev_id,
+                    trust_level=a.trust_level,
+                    allow_partial=bool(getattr(a, "allow_partial", False)),
+                    workflow_name=a.name,
+                )
             return submit_checkpoint(
                 root,
                 a.wf_task_id,
@@ -1223,7 +1286,7 @@ def dispatch(a):
             return route_task(root, intent=intent, base=a.base, deliverable=a.deliverable)
         if act == "start":
             intent = sys.stdin.read() if a.intent == "-" else a.intent
-            return start_task(
+            started = start_task(
                 root,
                 intent=intent,
                 task_id=a.task_id,
@@ -1232,13 +1295,27 @@ def dispatch(a):
                 actor=a.actor,
                 request_id=a.request_id,
             )
+            if started["route"]["verification_applicability"] == "required" and verification_config_missing(
+                root
+            ):
+                return {
+                    **started,
+                    "verification_setup": {
+                        "command": "indraloom init",
+                        "reason": "Missing indraloom.toml",
+                        "next": "Define executable checks and bind obligations before verification. Keep this task ID.",
+                    },
+                }
+            return started
         if act == "list":
             return {"tasks": list_tasks(root, active_only=a.active)}
         if act == "status":
+            from .handoff import resolve_next_guidance
+
             task_obj = resolve_task(root, a.task_id)
             ev = evaluate_completion(root, task_obj["task_id"])
             rep_items = build_repair_work_items(root, task_obj["task_id"])
-            return {
+            status_out = {
                 "schema": "indraloom.task.status/v1",
                 "task_id": task_obj["task_id"],
                 "status": task_obj["status"],
@@ -1260,8 +1337,26 @@ def dispatch(a):
                 "delegations": task_obj.get("delegations", []),
                 "task": task_obj,
             }
+            if (
+                ev["completion"] != "granted"
+                or rep_items
+                or ((ev.get("last_verification") or {}).get("status") in ("fail", "inconclusive"))
+            ):
+                status_out["guidance"] = resolve_next_guidance(
+                    root,
+                    task_id=task_obj["task_id"],
+                    require_task=True,
+                )
+            return status_out
         if act == "next":
-            return task_handoff(root, a.task_id, level=a.level, budget=a.budget, page=a.page)
+            return task_handoff(
+                root,
+                a.task_id,
+                level=a.level,
+                budget=a.budget,
+                page=a.page,
+                cursor=getattr(a, "cursor", None),
+            )
         if act == "questions":
             task_obj = resolve_task(root, a.task_id)
             return {
@@ -1404,6 +1499,7 @@ def dispatch(a):
                 root,
                 task_obj["task_id"],
                 statement=a.statement,
+                source=a.source,
                 signature=signature,
                 nonce=a.nonce,
                 expiry=a.expiry,

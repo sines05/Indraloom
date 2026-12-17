@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import os
 from pathlib import Path
 import re
 import secrets
+from tempfile import TemporaryDirectory
 import time
 from typing import Any, Callable
 
 from ..core import digest as core_digest
+from .alignment import verify_reference_independence
 from .coverage import COVERAGE_PLAN_SCHEMA, evaluate_coverage
 from .loop import run_cegis_loop
 from .records import dumps_strict, loads_strict
@@ -257,6 +261,10 @@ def semantic_scenario_key(input_class: str, payload: Any) -> str:
             return ["bool", val]
         if isinstance(val, int):
             return ["int", val]
+        if isinstance(val, Fraction):
+            return ["fraction", val.numerator, val.denominator]
+        if isinstance(val, Decimal):
+            return ["decimal", str(val)]
         if isinstance(val, float):
             return ["float", repr(val)]
         if isinstance(val, str):
@@ -293,10 +301,28 @@ def _uncovered_cells(coverage_plan: dict[str, Any] | None) -> list[dict[str, Any
         return []
     if coverage_plan.get("schema") != COVERAGE_PLAN_SCHEMA:
         return []
-    return [c for c in coverage_plan.get("cells", []) if isinstance(c, dict) and c.get("applicable")]
+    out: list[dict[str, Any]] = []
+    for c in coverage_plan.get("cells", []):
+        if not isinstance(c, dict):
+            continue
+        if "applicable" in c and isinstance(c.get("applicable"), bool):
+            is_app = (
+                c["applicable"]
+                if "plan_status" not in c
+                else (c.get("plan_status") == "applicable" and c["applicable"])
+            )
+        else:
+            is_app = c.get("plan_status") == "applicable"
+        if is_app:
+            out.append(c)
+    return out
 
 
 def _sanitize_case_value(val: Any) -> Any:
+    if isinstance(val, Fraction):
+        return f"{val.numerator}/{val.denominator}" if val.denominator != 1 else val.numerator
+    if isinstance(val, Decimal):
+        return str(val)
     if isinstance(val, str):
         return redact_text(val)
     if isinstance(val, list):
@@ -1228,3 +1254,682 @@ def run_drt_repair_loop(
         max_rounds=max_rounds,
         max_seconds=max_seconds,
     )
+
+
+VALID_ROUNDING_MODES = frozenset(
+    {
+        "ROUND_HALF_EVEN",
+        "ROUND_HALF_UP",
+        "ROUND_DOWN",
+        "ROUND_UP",
+        "ROUND_CEILING",
+        "ROUND_FLOOR",
+        "EXACT",
+    }
+)
+DIFF_INPUT_CLASSES = ("valid", "boundary", "invalid", "malformed_structure", "semantic_contradiction")
+
+
+def to_exact_rational(val: Any) -> Fraction:
+    """Convert int, Fraction, Decimal, rational string ('a/b'), or float to exact Fraction."""
+    if isinstance(val, bool):
+        raise TypeError("Cannot convert bool to exact rational")
+    if isinstance(val, Fraction):
+        return val
+    if isinstance(val, int):
+        return Fraction(val, 1)
+    if isinstance(val, Decimal):
+        return Fraction(val)
+    if isinstance(val, float):
+        return Fraction(val)
+    if isinstance(val, str):
+        return Fraction(val.strip())
+    if isinstance(val, dict) and "num" in val and "den" in val:
+        return Fraction(int(val["num"]), int(val["den"]))
+    raise TypeError(f"Unsupported rational value: {val!r}")
+
+
+def quantize_rational(
+    val: Any,
+    *,
+    quantum: int | Fraction | Decimal = 1,
+    rounding: str = "ROUND_HALF_EVEN",
+) -> int | Fraction:
+    """Round an exact rational to multiples of `quantum` using the declared rounding mode."""
+    if rounding not in VALID_ROUNDING_MODES:
+        raise ValueError(f"Unsupported rounding mode: {rounding!r}")
+    frac = to_exact_rational(val)
+    if rounding == "EXACT":
+        return frac
+    q = to_exact_rational(quantum)
+    if q <= 0:
+        raise ValueError("quantum must be > 0")
+    scaled = frac / q
+    num, den = scaled.numerator, scaled.denominator
+    quot, rem = divmod(abs(num), den)
+    sign = -1 if num < 0 else 1
+    if rem == 0:
+        rounded_units = sign * quot
+    else:
+        twice_rem = rem * 2
+        if rounding == "ROUND_DOWN":
+            rounded_units = sign * quot
+        elif rounding == "ROUND_UP":
+            rounded_units = sign * (quot + 1)
+        elif rounding == "ROUND_CEILING":
+            rounded_units = (quot + 1) if sign > 0 else -quot
+        elif rounding == "ROUND_FLOOR":
+            rounded_units = quot if sign > 0 else -(quot + 1)
+        elif rounding == "ROUND_HALF_UP":
+            rounded_units = sign * (quot + (1 if twice_rem >= den else 0))
+        else:  # ROUND_HALF_EVEN
+            if twice_rem > den:
+                rounded_units = sign * (quot + 1)
+            elif twice_rem < den:
+                rounded_units = sign * quot
+            else:
+                rounded_units = sign * (quot + (1 if quot % 2 == 1 else 0))
+    res = Fraction(rounded_units, 1) * q
+    return res.numerator if res.denominator == 1 else res
+
+
+def _normalize_error_class(raw_err: Any, error_taxonomy: dict[str, str] | None) -> str | None:
+    if raw_err is None:
+        return None
+    s = str(raw_err).strip()
+    if not s:
+        return None
+    if not error_taxonomy:
+        return s
+    if s in error_taxonomy:
+        return error_taxonomy[s]
+    for pattern, mapped in error_taxonomy.items():
+        if pattern in s:
+            return mapped
+    return s
+
+
+def _compare_exact_values(
+    expected: Any,
+    actual: Any,
+    *,
+    exact_rational_mode: bool = True,
+    path: str = "",
+) -> tuple[bool, str | None, Any, Any]:
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        if type(expected) is not type(actual) or expected != actual:
+            return False, path or "<root>", expected, actual
+        return True, None, None, None
+    if (
+        exact_rational_mode
+        and isinstance(expected, (int, Fraction, Decimal))
+        and isinstance(actual, (int, Fraction, Decimal, float))
+    ):
+        if isinstance(actual, float):
+            if Fraction(actual) != Fraction(expected):
+                return False, path or "<root>", expected, actual
+            return True, None, None, None
+        if Fraction(expected) != Fraction(actual):
+            return False, path or "<root>", expected, actual
+        return True, None, None, None
+    if (
+        exact_rational_mode
+        and isinstance(expected, float)
+        and isinstance(actual, (int, Fraction, Decimal, float))
+    ):
+        if Fraction(expected) != Fraction(actual):
+            return False, path or "<root>", expected, actual
+        return True, None, None, None
+    if type(expected) is not type(actual):
+        return False, path or "<root>", expected, actual
+    if isinstance(expected, dict):
+        if set(expected) != set(actual):
+            missing = sorted(set(expected) - set(actual))
+            extra = sorted(set(actual) - set(expected))
+            key = missing[0] if missing else extra[0]
+            sub = f"{path}.{key}" if path else str(key)
+            return False, sub, expected.get(key, "<missing>"), actual.get(key, "<missing>")
+        for k in sorted(expected):
+            sub = f"{path}.{k}" if path else str(k)
+            ok, dp, ev, av = _compare_exact_values(
+                expected[k], actual[k], exact_rational_mode=exact_rational_mode, path=sub
+            )
+            if not ok:
+                return False, dp, ev, av
+        return True, None, None, None
+    if isinstance(expected, list):
+        if len(expected) != len(actual):
+            return False, f"{path or 'root'}.__len__", len(expected), len(actual)
+        for idx, (ei, ai) in enumerate(zip(expected, actual)):
+            ok, dp, ev, av = _compare_exact_values(
+                ei, ai, exact_rational_mode=exact_rational_mode, path=f"{path}[{idx}]"
+            )
+            if not ok:
+                return False, dp, ev, av
+        return True, None, None, None
+    if expected != actual:
+        return False, path or "<root>", expected, actual
+    return True, None, None, None
+
+
+def _execute_diff_side(
+    target: Callable[[Any], Any] | list[str],
+    payload: Any,
+    *,
+    root: Path,
+    out_dir: Path,
+    state_projection: Callable[[Any], Any] | list[str] | None,
+    error_taxonomy: dict[str, str] | None,
+    timeout: float,
+) -> dict[str, Any]:
+    from ..process import execute
+
+    raw_res: Any = None
+    raised_err_class: str | None = None
+    raised_err_msg: str | None = None
+    if callable(target):
+        try:
+            raw_res = target(copy.deepcopy(payload))
+        except Exception as exc:
+            raised_err_class = type(exc).__name__
+            raised_err_msg = str(exc)
+    elif isinstance(target, list):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        proc = execute(
+            target,
+            root,
+            out_dir,
+            timeout=timeout,
+            stdin=dumps_strict(payload),
+        )
+        if proc.get("timed_out") or proc.get("error") or proc.get("truncated"):
+            return {"infra_error": True, "error": proc.get("error") or "runner_timeout_or_error"}
+        stdout = (proc.get("stdout") or "").strip()
+        if proc.get("code") != 0:
+            return {"infra_error": True, "error": "runner_nonzero_exit"}
+        else:
+            try:
+                raw_res = loads_strict(stdout)
+            except (ValueError, UnicodeDecodeError) as exc:
+                return {"infra_error": True, "error": f"invalid_json:{exc}"}
+    else:
+        raise ValueError("Differential target must be callable or command argv list")
+
+    if raised_err_class is not None:
+        return {
+            "infra_error": False,
+            "rejected": True,
+            "error_class": _normalize_error_class(raised_err_class, error_taxonomy),
+            "error": raised_err_msg,
+            "return_value": None,
+            "balances": None,
+            "entitlements": None,
+            "units": None,
+            "state_projection": None,
+        }
+
+    if not isinstance(raw_res, dict):
+        proj_val = state_projection(raw_res) if callable(state_projection) else None
+        return {
+            "infra_error": False,
+            "rejected": False,
+            "error_class": None,
+            "error": None,
+            "return_value": raw_res,
+            "balances": None,
+            "entitlements": None,
+            "units": None,
+            "state_projection": proj_val,
+        }
+
+    err_cls = raw_res.get("error_class")
+    if err_cls is None and raw_res.get("error"):
+        err_cls = str(raw_res["error"])
+    norm_err = _normalize_error_class(err_cls, error_taxonomy)
+    rejected = bool(
+        raw_res.get("rejected")
+        or norm_err is not None
+        or raw_res.get("status") in ("fail", "rejected", "error")
+    )
+    ret_val = raw_res.get("return_value", raw_res.get("value", raw_res.get("result")))
+    if ret_val is None and "observation" in raw_res:
+        ret_val = raw_res.get("observation")
+
+    # Preserve application fields outside the optional observation envelope.
+    envelope = {
+        "value",
+        "return_value",
+        "result",
+        "observation",
+        "rejected",
+        "error",
+        "error_class",
+        "state",
+        "state_projection",
+        "balances",
+        "entitlements",
+        "units",
+    }
+    extra = {k: v for k, v in raw_res.items() if k not in envelope}
+    raw_state = raw_res.get("state_projection", raw_res.get("state"))
+    if callable(state_projection):
+        proj_state = state_projection(raw_res)
+    elif isinstance(state_projection, list):
+        src = raw_state if isinstance(raw_state, dict) else raw_res
+        proj_state = {k: src.get(k) for k in state_projection}
+    else:
+        proj_state = raw_state
+
+    return {
+        "infra_error": False,
+        "rejected": rejected,
+        "error_class": norm_err,
+        "error": raw_res.get("error"),
+        "return_value": ret_val,
+        "application_fields": extra or None,
+        "balances": raw_res.get("balances"),
+        "entitlements": raw_res.get("entitlements"),
+        "units": raw_res.get("units"),
+        "state_projection": proj_state,
+    }
+
+
+def _compare_differential_sides(
+    case_spec: dict[str, Any],
+    ref_out: dict[str, Any],
+    cand_out: dict[str, Any],
+    *,
+    exact_rational_mode: bool = True,
+) -> dict[str, Any]:
+    if ref_out.get("infra_error") or cand_out.get("infra_error"):
+        return {
+            "outcome": "infra_error",
+            "divergence_class": "runner_infra_error",
+            "first_divergence": {
+                "side": "reference" if ref_out.get("infra_error") else "candidate",
+                "step": 0,
+                "path": "runner",
+                "expected": "clean_execution",
+                "actual": ref_out.get("error") or cand_out.get("error"),
+            },
+        }
+
+    cls = str(case_spec.get("input_class") or "valid")
+    if ref_out["rejected"] != cand_out["rejected"]:
+        return {
+            "outcome": "diverged",
+            "divergence_class": "rejection_mismatch",
+            "first_divergence": {
+                "side": "candidate",
+                "step": 0,
+                "path": "rejected",
+                "expected": ref_out["rejected"],
+                "actual": cand_out["rejected"],
+            },
+        }
+    if ref_out["error_class"] != cand_out["error_class"]:
+        return {
+            "outcome": "diverged",
+            "divergence_class": "error_class_mismatch",
+            "first_divergence": {
+                "side": "candidate",
+                "step": 0,
+                "path": "error_class",
+                "expected": ref_out["error_class"],
+                "actual": cand_out["error_class"],
+            },
+        }
+    if (
+        cls == "valid"
+        and ref_out["rejected"]
+        and cand_out["rejected"]
+        and case_spec.get("expect_accept", True)
+    ):
+        return {
+            "outcome": "diverged",
+            "divergence_class": "both_rejected_valid_input",
+            "first_divergence": {
+                "side": "both",
+                "step": 0,
+                "path": "contract.valid",
+                "expected": "accepted_valid",
+                "actual": "both_rejected",
+            },
+        }
+    if cls in ("invalid", "malformed_structure", "semantic_contradiction") and not ref_out["rejected"]:
+        return {
+            "outcome": "diverged",
+            "divergence_class": "invalid_input_unexpectedly_accepted",
+            "first_divergence": {
+                "side": "both",
+                "step": 0,
+                "path": "contract.invalid",
+                "expected": "rejected",
+                "actual": "accepted",
+            },
+        }
+
+    for field in (
+        "return_value",
+        "balances",
+        "entitlements",
+        "units",
+        "state_projection",
+        "application_fields",
+    ):
+        ok, div_path, exp_v, act_v = _compare_exact_values(
+            ref_out.get(field),
+            cand_out.get(field),
+            exact_rational_mode=exact_rational_mode,
+            path=field,
+        )
+        if not ok:
+            return {
+                "outcome": "diverged",
+                "divergence_class": f"{field}_mismatch",
+                "first_divergence": {
+                    "side": "candidate",
+                    "step": 0,
+                    "path": div_path,
+                    "expected": _sanitize_case_value(exp_v),
+                    "actual": _sanitize_case_value(act_v),
+                },
+            }
+
+    if cls in ("invalid", "malformed_structure", "semantic_contradiction"):
+        return {"outcome": "rejected_as_expected", "divergence_class": None, "first_divergence": None}
+    return {"outcome": "matched_valid", "divergence_class": None, "first_divergence": None}
+
+
+def run_differential_campaign(
+    *,
+    reference: Callable[[Any], Any] | list[str],
+    candidate: Callable[[Any], Any] | list[str],
+    cases: list[dict[str, Any]] | None = None,
+    generator: Callable[..., list[dict[str, Any]]] | None = None,
+    seeds: list[int] | None = None,
+    exact_rational_mode: bool = True,
+    rounding: str = "ROUND_HALF_EVEN",
+    state_projection: Callable[[Any], Any] | list[str] | None = None,
+    error_taxonomy: dict[str, str] | None = None,
+    distinguishing_mutant: Callable[[Any], Any] | list[str] | None = None,
+    require_distinguishing_mutant: bool = False,
+    corpus_dir: Path | None = None,
+    root: Path | None = None,
+    out: Path | None = None,
+    reference_source: str | Path | None = None,
+    candidate_source: str | Path | None = None,
+    reference_closure: dict[str, str] | list[str] | None = None,
+    candidate_closure: dict[str, str] | list[str] | None = None,
+    reference_digest: str | None = None,
+    candidate_digest: str | None = None,
+    conservation_only: bool = False,
+    self_calling: bool = False,
+    timeout: float = 30.0,
+    name: str = "differential",
+) -> dict[str, Any]:
+    """Cedar-style generic differential campaign with exact rationals, independence checks, and shrinking."""
+    if rounding not in VALID_ROUNDING_MODES:
+        raise ValueError(f"Unsupported rounding mode: {rounding!r}")
+    eff_root = (root or Path.cwd()).resolve()
+    eff_seeds = list(seeds) if seeds is not None else [7, 11]
+
+    collected_cases: list[dict[str, Any]] = []
+    if cases:
+        for c in cases:
+            collected_cases.append(dict(c))
+    if generator is not None:
+        for seed in eff_seeds:
+            try:
+                gen_items = generator(seed=seed)
+            except TypeError:
+                gen_items = generator(seed=seed, budget=PR_BUDGET, uncovered_cells=[])
+            for item in gen_items:
+                collected_cases.append({**item, "_seed": seed})
+
+    if not collected_cases:
+        return {
+            "schema": DRT_CAMPAIGN_SCHEMA,
+            "target": name,
+            "status": "inconclusive",
+            "reason": "empty_differential_cases",
+            "exact_rational_mode": exact_rational_mode,
+            "rounding": rounding,
+            "general_equivalence_proved": False,
+            "absolute_independence_proved": False,
+            "independence_claim": "observed_closure_only",
+            "counterexamples": [],
+        }
+
+    # Verify reference/candidate independence & optional distinguishing mutant
+    mutant_probe_cases = [
+        c for c in collected_cases if str(c.get("input_class") or "valid") in ("valid", "boundary")
+    ] or collected_cases
+    with TemporaryDirectory(prefix="indraloom-diff-camp-") as tmp_dir:
+        eff_out = (out or Path(tmp_dir)).resolve()
+        eff_out.mkdir(parents=True, exist_ok=True)
+
+        def _mut_equal(ref_p: Any, mut_p: Any) -> bool:
+            r_norm = _execute_diff_side(
+                lambda _x: ref_p,
+                None,
+                root=eff_root,
+                out_dir=eff_out,
+                state_projection=state_projection,
+                error_taxonomy=error_taxonomy,
+                timeout=timeout,
+            )
+            m_norm = _execute_diff_side(
+                lambda _x: mut_p,
+                None,
+                root=eff_root,
+                out_dir=eff_out,
+                state_projection=state_projection,
+                error_taxonomy=error_taxonomy,
+                timeout=timeout,
+            )
+            res_cmp = _compare_differential_sides(
+                {"input_class": "valid"}, r_norm, m_norm, exact_rational_mode=exact_rational_mode
+            )
+            return res_cmp["outcome"] != "diverged"
+
+        indep = verify_reference_independence(
+            reference=reference,
+            candidate=candidate,
+            reference_source=reference_source,
+            candidate_source=candidate_source,
+            reference_closure=reference_closure,
+            candidate_closure=candidate_closure,
+            reference_digest=reference_digest,
+            candidate_digest=candidate_digest,
+            root=eff_root,
+            distinguishing_mutant=distinguishing_mutant,
+            mutant_cases=mutant_probe_cases,
+            comparator=_mut_equal if distinguishing_mutant is not None else None,
+            require_mutant=require_distinguishing_mutant,
+            conservation_only=conservation_only,
+            self_calling=self_calling,
+            timeout=timeout,
+        )
+        if not indep.get("independent"):
+            return {
+                "schema": DRT_CAMPAIGN_SCHEMA,
+                "target": name,
+                "status": "fail" if indep.get("status") == "fail" else "inconclusive",
+                "reason": indep.get("reason", "independence_check_failed"),
+                "same_implementation": bool(indep.get("same_implementation")),
+                "independence": indep,
+                "independence_claim": indep.get("independence_claim", "observed_closure_only"),
+                "absolute_independence_proved": False,
+                "general_equivalence_proved": False,
+                "exact_rational_mode": exact_rational_mode,
+                "rounding": rounding,
+                "counterexamples": [],
+            }
+
+        by_class: dict[str, dict[str, int]] = {
+            cls: {
+                "generated": 0,
+                "compared": 0,
+                "matched_valid": 0,
+                "rejected_as_expected": 0,
+                "diverged": 0,
+                "infra_error": 0,
+            }
+            for cls in DIFF_INPUT_CLASSES
+        }
+        stats = {
+            "compared": 0,
+            "matched_valid": 0,
+            "rejected_as_expected": 0,
+            "diverged": 0,
+            "infra_error": 0,
+        }
+        seen_keys: set[str] = set()
+        counterexamples: list[dict[str, Any]] = []
+        crystallized: list[dict[str, Any]] = []
+
+        def _shrink_payload(spec: dict[str, Any], div_cls: str) -> Any:
+            def _cmp_for_shrink(
+                probe_spec: dict[str, Any], r_raw: Any, c_raw: Any, _w: Any = None
+            ) -> dict[str, Any]:
+                r_norm = _execute_diff_side(
+                    lambda _x: r_raw,
+                    probe_spec.get("input"),
+                    root=eff_root,
+                    out_dir=eff_out,
+                    state_projection=state_projection,
+                    error_taxonomy=error_taxonomy,
+                    timeout=timeout,
+                )
+                c_norm = _execute_diff_side(
+                    lambda _x: c_raw,
+                    probe_spec.get("input"),
+                    root=eff_root,
+                    out_dir=eff_out,
+                    state_projection=state_projection,
+                    error_taxonomy=error_taxonomy,
+                    timeout=timeout,
+                )
+                return _compare_differential_sides(
+                    probe_spec, r_norm, c_norm, exact_rational_mode=exact_rational_mode
+                )
+
+            if callable(reference) and callable(candidate):
+
+                def _wrap(side_fn: Callable[[Any], Any]) -> Callable[[Any], dict[str, Any]]:
+                    def _run(p: Any) -> dict[str, Any]:
+                        try:
+                            out_v = side_fn(p)
+                            return out_v if isinstance(out_v, dict) else {"return_value": out_v}
+                        except Exception as exc:
+                            return {"rejected": True, "error_class": type(exc).__name__, "error": str(exc)}
+
+                    return _run
+
+                return shrink_drt_case(
+                    spec,
+                    expected_divergence_class=div_cls,
+                    targets={"reference": _wrap(reference), "candidate": _wrap(candidate)},
+                    comparator=_cmp_for_shrink,
+                )
+            return copy.deepcopy(spec.get("input"))
+
+        for idx, spec in enumerate(collected_cases):
+            cls = str(spec.get("input_class") or "valid")
+            if cls not in DIFF_INPUT_CLASSES:
+                cls = "valid"
+            by_class[cls]["generated"] += 1
+            payload = spec.get("input") if "input" in spec else spec
+            scen_key = core_digest({"class": cls, "input": payload})
+            if scen_key in seen_keys:
+                continue
+            seen_keys.add(scen_key)
+
+            case_out = eff_out / f"case-{idx:04d}"
+            case_out.mkdir(parents=True, exist_ok=True)
+            ref_out = _execute_diff_side(
+                reference,
+                payload,
+                root=eff_root,
+                out_dir=case_out / "ref",
+                state_projection=state_projection,
+                error_taxonomy=error_taxonomy,
+                timeout=timeout,
+            )
+            cand_out = _execute_diff_side(
+                candidate,
+                payload,
+                root=eff_root,
+                out_dir=case_out / "cand",
+                state_projection=state_projection,
+                error_taxonomy=error_taxonomy,
+                timeout=timeout,
+            )
+            cmp_res = _compare_differential_sides(
+                {**spec, "input_class": cls},
+                ref_out,
+                cand_out,
+                exact_rational_mode=exact_rational_mode,
+            )
+            outcome = cmp_res["outcome"]
+            stats["compared"] += 1
+            by_class[cls]["compared"] += 1
+            if outcome in stats:
+                stats[outcome] += 1
+                by_class[cls][outcome] += 1
+
+            if outcome == "diverged":
+                div_cls = str(cmp_res.get("divergence_class") or "divergence")
+                shrunk = _shrink_payload({**spec, "input": payload, "input_class": cls}, div_cls)
+                first_div = cmp_res.get("first_divergence")
+                case_id = f"diff-{cls}-{idx:04d}-{scen_key[:8]}"
+                ce_rec = {
+                    "schema": DRT_CASE_SCHEMA,
+                    "case_id": case_id,
+                    "target": name,
+                    "input_class": cls,
+                    "seed": spec.get("_seed"),
+                    "divergence_class": div_cls,
+                    "fingerprint": _stable_fingerprint(div_cls, first_div),
+                    "first_divergence": _sanitize_case_value(first_div),
+                    "original_input": _sanitize_case_value(payload),
+                    "minimized_input": _sanitize_case_value(shrunk),
+                    "exact_rational_mode": exact_rational_mode,
+                    "rounding": rounding,
+                    "replay_command": f"indraloom drt replay --case {case_id}",
+                }
+                counterexamples.append(ce_rec)
+                if corpus_dir is not None and len(crystallized) == 0:
+                    crystallized.append(crystallize_drt_case(corpus_dir, ce_rec))
+
+    if stats["diverged"] > 0:
+        status = "fail"
+        reason = counterexamples[0]["divergence_class"]
+    elif stats["infra_error"] > 0 or stats["compared"] == 0:
+        status = "inconclusive"
+        reason = "differential_infra_error_or_empty"
+    else:
+        status = "pass"
+        reason = "differential_campaign_passed"
+
+    return {
+        "schema": DRT_CAMPAIGN_SCHEMA,
+        "target": name,
+        "status": status,
+        "reason": reason,
+        "exact_rational_mode": exact_rational_mode,
+        "rounding": rounding,
+        "general_equivalence_proved": False,
+        "absolute_independence_proved": False,
+        "independence_claim": indep["independence_claim"],
+        "independence": indep,
+        "same_implementation": False,
+        "mutant_distinguished": bool(indep.get("mutant_distinguished")),
+        "seeds_used": eff_seeds,
+        "stats": stats,
+        "by_class": by_class,
+        "counterexamples": counterexamples,
+        "first_divergence": counterexamples[0] if counterexamples else None,
+        "crystallized_cases": crystallized,
+    }

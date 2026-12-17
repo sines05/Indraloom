@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,13 +37,64 @@ def run_bud_1() -> dict:
         and final_s.used + final_s.reserved <= final_s.limit
         and final_s.reserved == 70
     )
+
+    rng = random.Random(7)
+    prop_ok = True
+    executed_prop = 0
+    for trial in range(25):
+        lim = rng.randint(20, 200)
+        used0 = rng.randint(0, lim // 2)
+        res0 = rng.randint(0, lim - used0)
+        s0 = BudgetState(limit=lim, used=used0, reserved=res0)
+        actions = [
+            {
+                "id": f"prop-{trial}-{step_i}",
+                "op": rng.choice(["reserve", "commit", "release"]),
+                "amount": rng.randint(1, lim + 10),
+            }
+            for step_i in range(4)
+        ]
+        s_end, observations = run_actions(s0, actions)
+        used, reserved = used0, res0
+        for action, row in zip(actions, observations, strict=True):
+            amount = action["amount"]
+            op = action["op"]
+            allowed = amount <= (lim - used - reserved if op == "reserve" else reserved)
+            if allowed:
+                reserved += amount if op == "reserve" else -amount
+                if op == "commit":
+                    used += amount
+            if (
+                row["error"] is not None
+                or row["accepted"] is not allowed
+                or row["state"] != {"limit": lim, "used": used, "reserved": reserved}
+            ):
+                prop_ok = False
+                break
+        if not prop_ok:
+            break
+        executed_prop += 1
+        if not (0 <= s_end.used and 0 <= s_end.reserved and s_end.used + s_end.reserved <= s_end.limit):
+            prop_ok = False
+            break
+
+    all_ok = ok and prop_ok
+    total_cases = 1 + executed_prop
     return {
-        "status": "pass" if ok else "fail",
-        "count": 1 if ok else 0,
-        "summary": "REQ-BUD-1 conservation held across init, reserve fold, and double-reserve rejection"
-        if ok
+        "status": "pass" if all_ok else "fail",
+        "count": total_cases if all_ok else 0,
+        "summary": (
+            f"REQ-BUD-1 conservation held across {total_cases} cases (seed=7), "
+            "init, reserve fold, and double-reserve rejection"
+        )
+        if all_ok
         else f"REQ-BUD-1 failed: {obs}",
-        "details": {"witnesses": ["init-valid", "step-preserves", "double-reserve-rejected"] if ok else []},
+        "details": {
+            "evidence_type": "property",
+            "seed": 7,
+            "executed_cases": total_cases if all_ok else 0,
+            "witnesses": ["init-valid", "step-preserves", "double-reserve-rejected"] if all_ok else [],
+        },
     }
 
 

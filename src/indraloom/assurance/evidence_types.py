@@ -11,6 +11,62 @@ from typing import Any, Callable
 
 from ..verification_plan import validate_runner_provenance
 
+PROVENANCE_LEVELS = (
+    "reported",
+    "runner_observed",
+    "independently_checked",
+    "formal_with_mapping",
+)
+
+
+def classify_provenance_level(
+    ev: dict,
+    *,
+    token: str | None = None,
+    check_config: dict | None = None,
+) -> str:
+    """Classify evidence into one of the orthogonal PROVENANCE_LEVELS without linear ranking."""
+    del token
+    if not isinstance(ev, dict):
+        return "reported"
+    ev_kind = str(ev.get("kind", "unknown")).strip().lower()
+    details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+    src_mode = str(ev.get("source_mode") or details.get("source_mode") or "").strip().lower()
+
+    # Imported reports and untrusted plugins stay "reported" and cannot self-elevate.
+    if src_mode == "native_import" or ev_kind == "plugin":
+        return "reported"
+
+    if ev_kind == "fault" and not details.get("commit_observations"):
+        return "reported"
+    if ev_kind in ("tlc", "lean", "z3"):
+        if ev_kind == "tlc":
+            has_mapping = bool(
+                details.get("coverage_scope") == "model_and_code"
+                or details.get("closes_implementation_obligation") is True
+                or (check_config or {}).get("replay")
+            )
+            return "formal_with_mapping" if has_mapping else "runner_observed"
+        return "formal_with_mapping"
+
+    if ev_kind == "alignment":
+        return "independently_checked"
+
+    if ev_kind == "differential":
+        ref_h = details.get("reference_hashes")
+        cand_h = details.get("candidate_hashes")
+        if details.get("independent_oracle") is True or (
+            isinstance(ref_h, dict) and isinstance(cand_h, dict) and ref_h != cand_h
+        ):
+            return "independently_checked"
+        return "runner_observed"
+
+    if details.get("independent_observer") is True:
+        return "independently_checked"
+
+    return "runner_observed"
+
+
 EVIDENCE_TYPES = frozenset(
     {
         "execution",
@@ -107,6 +163,17 @@ OBLIGATION_FAMILIES: dict[str, dict[str, Any]] = {
     },
 }
 
+EXTENDED_OBLIGATION_FAMILIES: dict[str, dict[str, Any]] = {
+    "OBL-CROSS-ACTION-INTERACTION": {
+        "default_method": "stateful+trace",
+        "requires_negative_control": False,
+        "requires_independent_review": False,
+        "scope": "any",
+        "evidence_contract": ("stateful", "trace"),
+        "guidance": "Exercise multi-step cross-action interaction sequences across shared resources, checking guards and rejected side effects.",
+    },
+}
+
 _TRIVIAL_PYTHON_IMPORTS = frozenset({"sys", "os", "math", "json"})
 
 
@@ -156,22 +223,35 @@ def is_toy_command_check(check_or_ev: dict | None) -> bool:
     if check_or_ev.get("kind") != "command":
         return False
     det = check_or_ev.get("details")
-    argv = check_or_ev.get("argv")
-    if argv is None and isinstance(det, dict):
-        argv = det.get("argv")
     if isinstance(det, dict) and det.get("toy_command") is True:
         return True
-    if not isinstance(argv, list) or not argv:
-        return False
-    head = Path(str(argv[0])).name.lower()
-    if head in ("true", ":"):
-        return True
-    if head == "echo" and len(argv) <= 2:
-        return True
-    if ("python" in head or head in ("py", "py3")) and "-c" in argv:
-        idx = argv.index("-c")
-        if idx + 1 < len(argv):
-            return _is_trivial_python_snippet(str(argv[idx + 1]))
+    candidates: list[list] = []
+    for src in (check_or_ev, det if isinstance(det, dict) else None):
+        if src is None:
+            continue
+        for key in ("argv", "sanitized_command"):
+            val = src.get(key)
+            if isinstance(val, list) and val:
+                candidates.append(val)
+    for argv in candidates:
+        head = Path(str(argv[0])).name.lower()
+        if head in ("true", ":"):
+            return True
+        if head == "echo":
+            return True
+        if head in ("sh", "bash", "zsh") and "-c" in argv:
+            idx = argv.index("-c")
+            if idx + 1 < len(argv):
+                script = str(argv[idx + 1]).strip()
+                if script in ("true", ":", "") or (
+                    script.startswith("echo")
+                    and not any(op in script for op in ("|", "&&", "||", ";", ">", "<", "`", "$("))
+                ):
+                    return True
+        if ("python" in head or head in ("py", "py3")) and "-c" in argv:
+            idx = argv.index("-c")
+            if idx + 1 < len(argv) and _is_trivial_python_snippet(str(argv[idx + 1])):
+                return True
     return False
 
 
@@ -196,6 +276,20 @@ def _dedupe_source_refs(refs: list[dict] | None) -> list[dict]:
 
 
 METHOD_REGISTRY: dict[str, dict[str, Any]] = {
+    "history": {
+        "produces": "trace",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("history",),
+        "requires_negative_control": False,
+        "max_claim": "recorded_history_consistency",
+    },
+    "custom": {
+        "produces": "example",
+        "target_kinds": ("artifact",),
+        "allowed_adapters": ("custom",),
+        "requires_negative_control": False,
+        "max_claim": "checker_scoped_observables",
+    },
     "lean": {
         "produces": "model_proof",
         "target_kinds": ("model",),
@@ -269,14 +363,14 @@ METHOD_REGISTRY: dict[str, dict[str, Any]] = {
     "mutation": {
         "produces": "mutation",
         "target_kinds": ("implementation", "checker", "spec"),
-        "allowed_adapters": ("mutation", "python_mutation", "calibration", "plugin"),
+        "allowed_adapters": ("semantic_mutation", "mutation", "python_mutation", "calibration", "plugin"),
         "requires_negative_control": True,
         "max_claim": "mutation_discrimination",
     },
     "mutation_matrix": {
         "produces": "mutation",
         "target_kinds": ("implementation", "checker", "spec", "model"),
-        "allowed_adapters": ("python_mutation", "mutation", "calibration", "plugin"),
+        "allowed_adapters": ("semantic_mutation", "python_mutation", "mutation", "calibration", "plugin"),
         "requires_negative_control": True,
         "max_claim": "mutation_matrix_discrimination",
     },
@@ -397,6 +491,9 @@ METHOD_REGISTRY: dict[str, dict[str, Any]] = {
                 "calibration",
                 "mutation",
                 "python_mutation",
+                "semantic_mutation",
+                "history",
+                "custom",
                 "metamorphic",
                 "differential",
                 "visual",
@@ -499,6 +596,111 @@ METHOD_REGISTRY: dict[str, dict[str, Any]] = {
         ),
         "requires_negative_control": False,
         "max_claim": "full_scope_verification",
+    },
+    "integration": {
+        "produces": "execution",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("command", "junit", "plugin", "regression"),
+        "requires_negative_control": False,
+        "max_claim": "executed_integration_suite",
+    },
+    "regression": {
+        "produces": "example",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("regression", "command", "junit", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "executed_regressions",
+    },
+    "negative": {
+        "produces": "example",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("command", "junit", "calibration", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "negative_input_rejection",
+    },
+    "concurrency": {
+        "produces": "fault",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("fault", "schedule", "stateful", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "bounded_concurrent_contention",
+    },
+    "bounded_stress": {
+        "produces": "fault",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("fault", "schedule", "stateful", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "bounded_stress_invariants",
+    },
+    "fault_injection": {
+        "produces": "fault",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("fault", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "fault_injection_prefix",
+    },
+    "retry": {
+        "produces": "fault",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("fault", "stateful", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "retry_idempotency_prefix",
+    },
+    "crash_recovery": {
+        "produces": "fault",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("fault", "stateful", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "crash_recovery_persistence",
+    },
+    "access_matrix": {
+        "produces": "example",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("stateful", "fault", "plugin", "command"),
+        "requires_negative_control": False,
+        "max_claim": "access_control_matrix",
+    },
+    "negative_control": {
+        "produces": "calibration",
+        "target_kinds": ("checker", "oracle"),
+        "allowed_adapters": ("calibration", "mutation", "python_mutation", "plugin"),
+        "requires_negative_control": True,
+        "max_claim": "negative_control_discrimination",
+    },
+    "browser_e2e": {
+        "produces": "stateful",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("browser", "journey", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "browser_e2e_journey",
+    },
+    "accessibility": {
+        "produces": "example",
+        "target_kinds": ("implementation", "artifact"),
+        "allowed_adapters": ("browser", "journey", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "browser_accessibility_audit",
+    },
+    "spec_review": {
+        "produces": "review",
+        "target_kinds": ("spec", "policy"),
+        "allowed_adapters": ("review", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "independent_spec_review",
+    },
+    "code_review": {
+        "produces": "review",
+        "target_kinds": ("implementation",),
+        "allowed_adapters": ("review", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "independent_code_review",
+    },
+    "adversarial_review": {
+        "produces": "review",
+        "target_kinds": ("spec", "implementation", "policy"),
+        "allowed_adapters": ("review", "plugin"),
+        "requires_negative_control": False,
+        "max_claim": "independent_adversarial_review",
     },
 }
 
@@ -605,7 +807,12 @@ def validate_plugin_evidence_for_token(
         return True, None
 
     if token in ("mutation", "mutation_matrix"):
-        # V3: plugin pretending mutation_matrix must report mutants_tested/killed and never fake empty counts
+        # V3/W01/W05: plugin pretending mutation/mutation_matrix must report mutants_tested/killed,
+        # never fake via witnesses, and never pass when oracle_insufficient is true.
+        if ev.get("oracle_insufficient") is True or details.get("oracle_insufficient") is True:
+            return False, "oracle_insufficient"
+        if type(details.get("critical_survivors")) is int and details["critical_survivors"] > 0:
+            return False, "oracle_insufficient"
         killed = details.get("killed")
         tested = details.get("mutants_tested") or details.get("tested")
         fp = details.get("fingerprint")
@@ -614,14 +821,16 @@ def validate_plugin_evidence_for_token(
             if type(killed) is int and killed >= 1 and (fp is None or (isinstance(fp, str) and fp.strip())):
                 return True, None
             return False, "malformed_evidence"
-        if details.get("witnesses"):
-            return True, None
         return False, "wrong_type"
 
-    if token == "calibration":
-        if details.get("evidence_type") == "calibration" or (
+    if token in ("calibration", "negative_control"):
+        if ev.get("oracle_insufficient") is True or details.get("oracle_insufficient") is True:
+            return False, "oracle_insufficient"
+        if details.get("evidence_type") in ("calibration", "negative_control") or (
             details.get("positive") is not None and details.get("negative") is not None
         ):
+            return True, None
+        if token == "negative_control" and type(details.get("killed")) is int and details["killed"] >= 1:
             return True, None
         return False, "wrong_type"
 
@@ -630,18 +839,116 @@ def validate_plugin_evidence_for_token(
             return True, None
         return False, "wrong_type"
 
-    if token in ("fault", "stateful", "trace", "schedule", "observer"):
+    if token == "property":
+        ev_type = details.get("evidence_type")
+        if ev_type is not None and ev_type not in ("property", "hypothesis"):
+            return False, "wrong_type"
+        has_prop_data = (
+            (type(details.get("executed_cases")) is int and details["executed_cases"] > 0)
+            or bool(details.get("cases"))
+            or (
+                details.get("seed") is not None
+                and bool(details.get("witnesses") or details.get("properties"))
+            )
+        )
+        if has_prop_data:
+            return True, None
+        return False, "wrong_type"
+
+    if token == "differential":
+        if details.get("evidence_type") in ("differential", "alignment"):
+            return True, None
+        has_paths = (
+            (details.get("reference") is not None and details.get("candidate") is not None)
+            or (details.get("reference_id") is not None and details.get("candidate_id") is not None)
+            or (bool(details.get("reference_hashes")) and bool(details.get("candidate_hashes")))
+        )
+        if has_paths and (details.get("compared") is not None or details.get("cases")):
+            return True, None
+        return False, "wrong_type"
+
+    if token == "metamorphic":
+        if details.get("evidence_type") == "metamorphic" or details.get("relations") or details.get("cases"):
+            return True, None
+        return False, "wrong_type"
+
+    if token in ("concurrency", "bounded_stress"):
+        if (
+            details.get("evidence_type") in ("concurrency", "bounded_stress", "schedule", "fault")
+            or details.get("workers") is not None
+            or details.get("connections") is not None
+            or details.get("interleavings") is not None
+            or details.get("intervals") is not None
+            or details.get("history") is not None
+            or details.get("race_detector") is True
+        ):
+            return True, None
+        return False, "wrong_type"
+
+    if token in ("browser", "browser_e2e", "journey"):
+        ev_type = details.get("evidence_type")
+        if token == "browser" and (ev_type == "browser" or details.get("views")):
+            return True, None
+        if (
+            ev_type in ("browser_e2e", "journey")
+            or details.get("interactions") is not None
+            or details.get("actions") is not None
+        ):
+            return True, None
+        return False, "wrong_type"
+
+    if token == "accessibility":
+        if (
+            details.get("evidence_type") == "accessibility"
+            or details.get("violations") is not None
+            or details.get("a11y") is not None
+            or details.get("axe_results") is not None
+        ):
+            return True, None
+        return False, "wrong_type"
+
+    if token == "visual":
+        if (
+            details.get("evidence_type") == "visual"
+            or details.get("diff_ratio") is not None
+            or details.get("baseline")
+        ):
+            return True, None
+        return False, "wrong_type"
+
+    if token in (
+        "fault",
+        "fault_injection",
+        "retry",
+        "crash_recovery",
+        "stateful",
+        "trace",
+        "schedule",
+        "observer",
+    ):
         # Require at least witnesses, trace/seams, or structured evidence_type rather than arbitrary empty plugin
         if (
             details.get("witnesses")
             or details.get("seams")
             or details.get("trace")
-            or details.get("evidence_type") in ("fault", "stateful", "trace", "observer", "schedule")
+            or details.get("branch_witnesses")
+            or details.get("fault_site")
+            or details.get("evidence_type")
+            in (
+                "fault",
+                "fault_injection",
+                "retry",
+                "crash_recovery",
+                "stateful",
+                "trace",
+                "observer",
+                "schedule",
+            )
         ):
             return True, None
         return False, "wrong_type"
 
-    if token in ("review", "approval"):
+    if token in ("review", "approval", "spec_review", "code_review", "adversarial_review"):
         rev_trusted = set(
             (trust_policy or {}).get("trusted_producers")
             or (trust_policy or {}).get("trusted_formal_producers")
@@ -652,9 +959,41 @@ def validate_plugin_evidence_for_token(
             prod = details.get("producer") or details.get("issuer") or details.get("approver")
             if not isinstance(prod, str) or prod not in rev_trusted:
                 return False, "untrusted"
+        if token in ("spec_review", "code_review", "adversarial_review"):
+            if not (
+                details.get("evidence_type") in ("review", "spec_review", "code_review", "adversarial_review")
+                or details.get("findings") is not None
+                or details.get("reviewer") is not None
+                or details.get("producer") is not None
+                or details.get("witnesses")
+            ):
+                return False, "wrong_type"
         return True, None
 
-    return True, None
+    if token in (
+        "examples",
+        "example",
+        "unit",
+        "integration",
+        "regression",
+        "boundary",
+        "negative",
+        "command",
+        "verify",
+        "plugin",
+        "conservation",
+        "idempotency",
+        "sqlite",
+        "schema",
+        "links_schema",
+        "full_verify",
+        "access_matrix",
+    ):
+        if details.get("toy_command") is True and token != "command":
+            return False, "toy_command_rejected"
+        return True, None
+
+    return False, "wrong_type"
 
 
 def _matches_method_token(
@@ -668,6 +1007,27 @@ def _matches_method_token(
     if not isinstance(ev, dict):
         return False, "malformed_evidence"
     ev_kind = str(ev.get("kind", "unknown"))
+    if token.startswith("custom:"):
+        import os
+
+        details = ev.get("details") or {}
+        checker = (check_config or {}).get("declaration", {}).get("independent_checker")
+        if (
+            ev_kind != "custom"
+            or not checker
+            or details.get("checker") != checker
+            or checker not in (trust_policy or {}).get("trusted_verifiers", [])
+            or checker in (trust_policy or {}).get("revoked_ids", [])
+            or details.get("verifier_digest") in (trust_policy or {}).get("revoked_digests", [])
+            or not details.get("verifier_digest")
+            or details["verifier_digest"]
+            not in os.environ.get("INDRALOOM_TRUSTED_CHECKER_SHA256", "").split(",")
+            or details.get("recognized") is not True
+            or details.get("method") != token
+            or (check_config or {}).get("method") != token
+        ):
+            return False, "unsupported_evidence"
+        return True, None
     spec = METHOD_REGISTRY.get(token)
     if spec is None:
         return False, "unknown"
@@ -706,6 +1066,15 @@ def _matches_method_token(
                 return False, "refuted"
         return True, None
 
+    if token in ("mutation", "mutation_matrix", "calibration", "negative_control"):
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        if (
+            ev.get("oracle_insufficient") is True
+            or details.get("oracle_insufficient") is True
+            or (type(details.get("critical_survivors")) is int and details["critical_survivors"] > 0)
+        ):
+            return False, "oracle_insufficient"
+
     if ev_kind == "plugin" and token != "plugin":
         return validate_plugin_evidence_for_token(token, ev, trust_policy=trust_policy)
 
@@ -729,6 +1098,7 @@ def _candidate_rejections(
         expected_policy=context.get("policy_digest"),
         check_config=check_config,
         require_full_provenance=bool(context.get("require_strict_provenance")),
+        trust_policy=trust_policy,
     )["reasons"]
 
 
@@ -761,9 +1131,10 @@ def compile_requirements(
 
         if isinstance(node, str):
             tok = node.strip().lower()
-            if tok not in reg:
+            key = "custom" if tok.startswith("custom:") else tok
+            if key not in reg:
                 return {"kind": "unknown_method", "method": tok, "obligation_id": oid}
-            meta = reg[tok]
+            meta = reg[key]
             return {
                 "kind": "leaf",
                 "method": tok,
@@ -864,6 +1235,7 @@ def satisfies(
     unverified_tools: set[str] = set()
     passing_ev_ids: list[str] = []
     observed_witnesses: set[str] = set()
+    provenance_levels: dict[str, str] = {}
 
     def _collect_req_neg(node: dict) -> bool:
         nk = node.get("kind")
@@ -990,15 +1362,28 @@ def satisfies(
         passing_candidates: list[dict] = []
         for ev in scoped_ev:
             eid = str(ev["id"])
-            ref = {"id": eid, "kind": ev.get("kind"), "digest": _evidence_digest_ref(ev)}
+            chk_cfg = checks_config.get(eid) if isinstance(checks_config, dict) else None
+            prov_level = classify_provenance_level(ev, token=tok, check_config=chk_cfg)
+            ref = {
+                "id": eid,
+                "kind": ev.get("kind"),
+                "digest": _evidence_digest_ref(ev),
+                "provenance_level": prov_level,
+            }
             considered_refs.append(ref)
             if ev.get("status") == "fail":
-                leaf_reasons.append("refuted")
-                rejected_refs.append({**ref, "reason": "refuted"})
+                det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                fail_rc = (
+                    "oracle_insufficient"
+                    if (ev.get("oracle_insufficient") is True or det.get("oracle_insufficient") is True)
+                    else "refuted"
+                )
+                leaf_reasons.append(fail_rc)
+                rejected_refs.append({**ref, "reason": fail_rc})
                 return (
                     "fail",
-                    ["refuted"],
-                    {"kind": "leaf", "method": tok, "status": "fail", "reasons": ["refuted"]},
+                    [fail_rc],
+                    {"kind": "leaf", "method": tok, "status": "fail", "reasons": [fail_rc]},
                 )
             if target_plan is not None and ev.get("plan") != target_plan:
                 leaf_reasons.append("stale")
@@ -1016,7 +1401,6 @@ def satisfies(
                 continue
             seen_subject_ids.add(str(ev_subj or subj or "default"))
             passing_candidates.append(ev)
-            chk_cfg = checks_config.get(eid) if isinstance(checks_config, dict) else None
             rejected = _candidate_rejections(tok, ev, context, trust_policy, chk_cfg)
             if rejected:
                 leaf_reasons.extend(rejected)
@@ -1024,6 +1408,7 @@ def satisfies(
                 rejected_refs.append({**ref, "reason": rejected[0]})
                 continue
             passing_any = True
+            provenance_levels.setdefault(eid, prov_level)
             if eid not in passing_ev_ids:
                 passing_ev_ids.append(eid)
                 det = ev.get("details")
@@ -1100,6 +1485,8 @@ def satisfies(
         "unverified_tools": sorted(unverified_tools),
         "passing_check_ids": passing_ev_ids,
         "observed_witnesses": sorted(observed_witnesses),
+        "provenance_levels": provenance_levels,
+        "provenance_summary": sorted(set(provenance_levels.values())),
         "requires_negative_control": requires_negative_control,
         "node_report": tree_report,
     }
@@ -1818,6 +2205,8 @@ def trace_claim_graph(
     coverage_report: dict | None = None,
     binding_plan: dict | None = None,
     checks_config: dict | list | None = None,
+    reviews: list[dict] | None = None,
+    findings: list[dict] | None = None,
 ) -> dict:
     """Build bidirectional traceability view across intent, decision, requirement, invariant, transition/coverage_cell, code, test, control, evidence, and verdict."""
     plan_obj = report.get("plan", {}) if isinstance(report, dict) else {}
@@ -2011,6 +2400,66 @@ def trace_claim_graph(
         _link("test", eid, "emits_evidence", "evidence", eid)
         if decision.get("status"):
             _link("evidence", eid, "contributes_to", "verdict", f"decision:{decision['status']}")
+
+    # Wire reviews and review findings into claim traceability graph
+    eff_reviews = list(
+        reviews
+        if reviews is not None
+        else ((report.get("reviews") if isinstance(report, dict) else None) or [])
+    )
+    eff_findings = list(
+        findings
+        if findings is not None
+        else ((report.get("findings") if isinstance(report, dict) else None) or [])
+    )
+    rev_by_id: dict[str, dict] = {}
+    find_by_id: dict[str, dict] = {}
+    for rev in eff_reviews:
+        if not isinstance(rev, dict):
+            continue
+        rid_rev = str(rev.get("review_id") or rev.get("id") or "")
+        if not rid_rev:
+            continue
+        rev_by_id[rid_rev] = rev
+        for oid in (rev.get("obligation_ids") or []) or (
+            [rev["obligation_id"]] if rev.get("obligation_id") else []
+        ):
+            _link("obligation", str(oid), "reviewed_by", "review", rid_rev)
+        for inv_id in (rev.get("invariant_ids") or []) or (
+            [rev["invariant_id"]] if rev.get("invariant_id") else []
+        ):
+            _link("invariant", str(inv_id), "reviewed_by", "review", rid_rev)
+        for req_id in (rev.get("requirement_ids") or []) or (
+            [rev["requirement_id"]] if rev.get("requirement_id") else []
+        ):
+            _link("requirement", str(req_id), "reviewed_by", "review", rid_rev)
+        for eid in rev_by_id[rid_rev].get("evidence_refs") or []:
+            _link("evidence", str(eid), "examined_in", "review", rid_rev)
+        for rf in rev.get("findings") or []:
+            if isinstance(rf, dict) and rf.get("id"):
+                eff_findings.append({**rf, "review_id": rf.get("review_id") or rid_rev})
+
+    for rf in eff_findings:
+        if not isinstance(rf, dict) or not rf.get("id"):
+            continue
+        fid = str(rf["id"])
+        find_by_id[fid] = rf
+        if rf.get("review_id"):
+            _link("review", str(rf["review_id"]), "raised_finding", "finding", fid)
+        for oid in (rf.get("obligation_ids") or []) or (
+            [rf["obligation_id"]] if rf.get("obligation_id") else []
+        ):
+            _link("finding", fid, "affects_obligation", "obligation", str(oid))
+        for inv_id in (rf.get("invariant_ids") or []) or (
+            [rf["invariant_id"]] if rf.get("invariant_id") else []
+        ):
+            _link("finding", fid, "affects_invariant", "invariant", str(inv_id))
+        for req_id in (rf.get("requirement_ids") or []) or (
+            [rf["requirement_id"]] if rf.get("requirement_id") else []
+        ):
+            _link("finding", fid, "affects_requirement", "requirement", str(req_id))
+        if rf.get("status"):
+            _link("finding", fid, "finding_status", "verdict", f"finding:{fid}:{rf['status']}")
 
     # Bidirectional BFS traversal when query is specified
     query_str = str(claim_or_check_id).strip() if claim_or_check_id else ""
@@ -2304,6 +2753,8 @@ def trace_claim_graph(
             for o in matched_obs
         ],
         "evidence": list(linked_checks.values()),
+        "reviews": [rev_by_id[rid] for rid in _ids_for("review") if rid in rev_by_id],
+        "findings": [find_by_id[fid] for fid in _ids_for("finding") if fid in find_by_id],
         "layers": {
             "intents": _ids_for("intent"),
             "decisions": _ids_for("decision"),
@@ -2315,6 +2766,8 @@ def trace_claim_graph(
             "tests": _ids_for("test"),
             "controls": _ids_for("control"),
             "evidence": _ids_for("evidence"),
+            "reviews": _ids_for("review"),
+            "findings": _ids_for("finding"),
             "verdicts": _ids_for("verdict"),
         },
         "edges": [

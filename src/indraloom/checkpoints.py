@@ -18,6 +18,7 @@ from .core import _inputs, changes, digest as core_digest, git_repo_state, requi
 from .config import review_settings
 from .decisions import (
     check_rule_provenance_gate,
+    delegation_basis,
     delegation_covering,
     get_rule_provenance,
     get_task_readiness,
@@ -28,7 +29,9 @@ from .governance import sign_record_payload, verify_record_signature
 from .router import VALID_AUTHORITIES, reclassify_task
 from .storage import (
     ExternalArtifactStore,
+    atomic_write_json,
     is_store_ref,
+    locked_dir,
 )
 from .tasks import (
     _read_events_unlocked,
@@ -41,7 +44,11 @@ from .tasks import (
     reclassify_task_session,
     record_task_checkpoint,
 )
-from .verification_plan import VERIFICATION_PLAN_SCHEMA, validate_verification_plan
+from .verification_plan import (
+    VERIFICATION_PLAN_SCHEMA,
+    diff_verification_plans,
+    validate_verification_plan,
+)
 from .workflow import workflow as run_workflow, workflow_preview
 
 CHECKPOINT_SCHEMA = "indraloom.checkpoint/v1"
@@ -1093,8 +1100,20 @@ def validate_independent_review(
         return "fail", fail_reasons, None
     if level == "waived":
         return "fail", ["review_waiver_not_permitted"], None
-    if level == "self_review" and policy.get("independent_required"):
-        return "fail", ["self_review_cannot_satisfy_independent_review"], None
+    if level == "self_review" and (policy.get("independent_required") or review_cfg["mode"] == "required"):
+        from .review import local_auto_review
+
+        if not (
+            review_scope in ("spec_review", "code_review")
+            and local_auto_review(root_res, task, review_cfg["mode"])
+            and review_identity.get("findings")
+            and all(
+                isinstance(f.get(k), str) and f[k].strip()
+                for f in review_identity["findings"]
+                for k in ("finding", "evidence", "severity", "disposition")
+            )
+        ):
+            return "fail", ["self_review_cannot_satisfy_independent_review"], None
     if level in AGENT_REVIEW_LEVELS:
         return _validate_agent_review(
             root_res,
@@ -1310,6 +1329,45 @@ def _validate_agent_review(
         return "stale", [code], None
 
     canon = dict(review_identity)
+    if level == "agent_independent" and (
+        review_mode == "required"
+        or normalize_review_policy(task["route"].get("review_policy"))["independent_required"]
+    ):
+        from .review import (
+            load_review_record,
+            compute_review_binding,
+            satisfies_independent_review_obligation,
+            REVIEW_SCOPES,
+        )
+
+        if review_scope not in REVIEW_SCOPES:
+            return "inconclusive", ["missing_review_runner_evidence"], None
+        record = load_review_record(root_res, task["task_id"], review_scope)
+        if not record:
+            return "inconclusive", ["missing_review_runner_evidence"], None
+        live = compute_review_binding(
+            root_res,
+            task["task_id"],
+            task=task,
+            review_scope=review_scope,
+            spec_ref=review_identity.get("spec_ref"),
+        )
+        valid, reasons = satisfies_independent_review_obligation(
+            record,
+            expected_scope=review_scope,
+            expected_subject_digest=live["subject_digest"],
+            expected_diff_sha256=live["diff_sha256"],
+        )
+        if not valid:
+            return "inconclusive", reasons, None
+        if (
+            record.get("attempt") != task.get("attempt")
+            or record.get("review_basis") != "independent_agent_review"
+            or {r["id"] for r in revs} != {record["reviewer"]}
+            or len(revs) < normalize_review_policy(task["route"].get("review_policy"))["min_reviewers"]
+        ):
+            return "fail", ["review_runner_binding_mismatch"], None
+        canon["runner_record_digest"] = record["record_digest"]
     canon.setdefault("schema", REVIEW_APPROVAL_SCHEMA)
     canon["author"] = str(review_identity.get("author") or trusted_author)
     canon["verified_reviewers"] = [{"id": r["id"], "authority": "agent_reviewer"} for r in revs]
@@ -1400,6 +1458,18 @@ def _validate_review_metadata(
         dependency_checkpoints=dependency_checkpoints,
     )
     return verdict, reasons
+
+
+def _load_discovered_invariants_state(root_res: Path, task_id: str) -> dict[str, Any] | None:
+    tdir = _task_dir(root_res, task_id, create=False)
+    p = tdir / "discovered_invariants.json"
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def compile_stage_inputs(
@@ -1596,6 +1666,15 @@ def compile_stage_inputs(
         input_digests["policy_digest"] = str(cur_ctx["policy"] or task.get("policy_digest") or "")
         input_digests["context_digest"] = str(cur_ctx["context_digest"])
         input_digests["tools"] = canon_digest("indraloom.tools.v1", cur_ctx.get("tool_requirements", []))
+        disc_state = _load_discovered_invariants_state(root_res, task_id)
+        if disc_state is not None and disc_state.get("invariants"):
+            input_digests["discovered_invariants"] = canon_digest(
+                "indraloom.discovered_invariants/v1",
+                {
+                    "invariants": disc_state.get("invariants", []),
+                    "plan_digest": disc_state.get("plan_digest"),
+                },
+            )
         if primary_json and isinstance(primary_json.get("evidence"), list):
             ev_summary = [
                 {"id": e.get("id"), "status": e.get("status"), "plan": e.get("plan")}
@@ -1630,8 +1709,8 @@ def approval_basis(
 ) -> tuple[str | None, str | None]:
     """Return (approval_basis, failure_code) for an approval stage.
 
-    The caller's actor label is metadata, never evidence of authority. Only a verified
-    delegation bound to this task context can authorize an agent-submitted checkpoint.
+    The caller's actor label is metadata, never evidence of authority. A delegation
+    must cover this stage and task context under the current approval policy.
     """
     if not approve:
         return None, "stage_requires_approval"
@@ -1641,6 +1720,7 @@ def approval_basis(
         stage_spec,
         expected_subject_digest=expected_subject_digest,
         require_verified=True,
+        allow_conversational=True,
     )
     if dlg is None:
         raw_dlg = delegation_covering(
@@ -1654,7 +1734,7 @@ def approval_basis(
         ):
             return None, "delegation_unverified"
         return None, "stage_requires_user_approval_or_delegation"
-    return f"delegation:{dlg['delegation_id']}", None
+    return delegation_basis(dlg), None
 
 
 _DIMENSION_STATUS_RE = re.compile(
@@ -1792,6 +1872,7 @@ def _validate_stage_quality_with_review(
     approve: bool = False,
     actor: str | None = None,
     approval_result: tuple[str | None, str | None] | None = None,
+    virtual_checkpoints: dict[str, Any] | None = None,
 ) -> tuple[str, list[str], str | None, dict[str, Any] | None]:
     """Internal detailed validator returning (verdict, reason_codes, review_scope, verified_review_identity)."""
     root_res = Path(root).resolve()
@@ -1858,6 +1939,12 @@ def _validate_stage_quality_with_review(
         cur_sub = core_digest(dict(_inputs(root_res)))
         if primary_json["plan"].get("subject") != cur_sub:
             return "stale", ["subject_changed_since_verification"], None, None
+        disc_state = _load_discovered_invariants_state(root_res, task_id)
+        if disc_state is not None:
+            stale_runs = set(disc_state.get("stale_before_run_ids") or [])
+            rep_run = str(primary_json.get("run") or "").strip()
+            if rep_run and rep_run in stale_runs:
+                return "stale", ["discovered_invariant_requires_fresh_verification"], None, None
         return "pass", [], None, None
 
     ok_sub, sub_reasons = _has_substantive_prose_or_json(primary_text, min_body_lines=1)
@@ -1878,11 +1965,14 @@ def _validate_stage_quality_with_review(
     if role in ("spec_review", "code_review"):
         dep_cps: dict[str, Any] = {}
         for dep in stage_spec.get("needs", []):
-            cp = load_stage_checkpoint(root_res, task_id, dep)
-            if cp is not None:
-                dep_cps[dep] = cp
-            elif dep in completed_checkpoints(task):
-                dep_cps[dep] = completed_checkpoints(task)[dep]
+            if virtual_checkpoints and dep in virtual_checkpoints:
+                dep_cps[dep] = virtual_checkpoints[dep]
+            else:
+                cp = load_stage_checkpoint(root_res, task_id, dep)
+                if cp is not None:
+                    dep_cps[dep] = cp
+                elif dep in completed_checkpoints(task):
+                    dep_cps[dep] = completed_checkpoints(task)[dep]
         v_rev, r_rev, canon_rev = validate_independent_review(
             root_res,
             task,
@@ -2373,7 +2463,1010 @@ def submit_checkpoint(
     post_reclass = reclassify_task(root_res, updated)
     if post_reclass["escalated"]:
         updated = reclassify_task_session(root_res, task_id)
+    if _stage_role(stage_spec) == "verify":
+        _mark_discovered_invariants_reverified(root_res, task_id, primary_artifact)
     return {"checkpoint": cp_record, "task": updated}
+
+
+def load_discovered_invariants(root: Path, task_id: str) -> dict[str, Any] | None:
+    """Load task-scoped discovered invariants and merged verification plan if present."""
+    return _load_discovered_invariants_state(Path(root).resolve(), task_id)
+
+
+def _mark_discovered_invariants_reverified(root_res: Path, task_id: str, report_ref: str) -> None:
+    tdir = _task_dir(root_res, task_id, create=False)
+    p = tdir / "discovered_invariants.json"
+    if p.is_symlink() or not p.is_file():
+        return
+    rep_run = None
+    try:
+        _, _, raw, _ = _resolve_artifact_content(root_res, task_id, report_ref)
+        rep_obj = _try_parse_json(raw)
+        if isinstance(rep_obj, dict):
+            rep_run = rep_obj.get("run")
+    except (OSError, ValueError):
+        rep_run = None
+    with locked_dir(tdir):
+        cur = _load_discovered_invariants_state(root_res, task_id)
+        if not cur:
+            return
+        if rep_run and rep_run in (cur.get("stale_before_run_ids") or []):
+            return
+        cur["pending_reverification"] = False
+        cur["last_verified_run_id"] = rep_run
+        cur["last_verified_at_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        atomic_write_json(p, cur)
+
+
+def _synthesize_plan_entry_for_invariant(invariant: dict[str, Any], inv_id: str) -> dict[str, Any]:
+    req_id = str(invariant.get("requirement_id") or invariant.get("derived_from") or f"REQ-{inv_id}").strip()
+    risk = str(invariant.get("risk") or "high").strip().lower()
+    if risk not in ("low", "medium", "high", "critical"):
+        risk = "high"
+    methods = invariant.get("required_methods") or invariant.get("methods") or ["property", "negative"]
+    if isinstance(methods, str):
+        methods = [m.strip() for m in methods.split("+") if m.strip()]
+    oracle = str(
+        invariant.get("independent_oracle")
+        or invariant.get("oracle")
+        or f"Independent assertion verifying {invariant.get('claim') or invariant.get('predicate') or inv_id}"
+    ).strip()
+    ob_ids = list(
+        invariant.get("obligation_ids")
+        or ([invariant["obligation_id"]] if invariant.get("obligation_id") else [f"OBL-INV-{inv_id}"])
+    )
+    return {
+        "requirement_id": req_id,
+        "invariant_id": inv_id,
+        "risk": risk,
+        "disposition": str(invariant.get("disposition") or "required"),
+        "required_methods": list(methods),
+        "supplemental_methods": list(invariant.get("supplemental_methods") or []),
+        "independent_oracle": oracle,
+        "tool_spec": dict(
+            invariant.get("tool_spec")
+            or {
+                "tool": "pytest+hypothesis",
+                "fixture": "isolated task fixture",
+                "data": "generated edge and boundary inputs",
+                "seed": 17,
+                "bounds": {"max_steps": 12},
+            }
+        ),
+        "positive_controls": list(
+            invariant.get("positive_controls") or [f"valid execution satisfies {inv_id}"]
+        ),
+        "negative_controls": list(
+            invariant.get("negative_controls") or [f"mutated/violating case falsifies {inv_id}"]
+        ),
+        "artifact_kind": str(invariant.get("artifact_kind") or "typed_runner_json"),
+        "exit_criteria": str(
+            invariant.get("exit_criteria")
+            or f"0 violations of {inv_id} with positive/negative controls passing"
+        ),
+        "obligation_ids": ob_ids,
+    }
+
+
+def register_discovered_invariant(
+    root: Path,
+    task_id: str,
+    invariant: dict[str, Any],
+    *,
+    plan_entry: dict[str, Any] | None = None,
+    verification_plan: dict[str, Any] | None = None,
+    actor: str = "agent",
+    reason: str = "",
+    affected_stages: list[str] | None = None,
+) -> dict[str, Any]:
+    """Register a newly discovered invariant (including post-verify), merge plan, and invalidate affected closure.
+
+    Preserves unaffected discovery stages while invalidating verify and downstream stages
+    until re-verified, preventing premature completion.
+    """
+    if not isinstance(invariant, dict):
+        raise ValueError("invariant must be a JSON object")
+    inv_id = str(invariant.get("id") or invariant.get("invariant_id") or "").strip()
+    if not inv_id:
+        raise ValueError("invariant must declare nonblank 'id' or 'invariant_id'")
+    claim_text = str(
+        invariant.get("claim")
+        or invariant.get("predicate")
+        or invariant.get("description")
+        or invariant.get("rule")
+        or ""
+    ).strip()
+    if not claim_text:
+        raise ValueError("invariant must declare nonblank 'claim', 'predicate', 'rule', or 'description'")
+
+    root_res = Path(root).resolve()
+    tdir = _task_dir(root_res, task_id, create=False)
+    task = load_task(root_res, task_id)
+    if task["status"] in ("cancelled",):
+        raise ValueError(f"Cannot register discovered invariant on cancelled task {task_id!r}")
+
+    with locked_dir(tdir):
+        cur_task = load_task(root_res, task_id)
+        existing = _load_discovered_invariants_state(root_res, task_id) or {
+            "schema": "indraloom.discovered_invariants/v1",
+            "task_id": task_id,
+            "invariants": [],
+            "verification_plan": None,
+            "stale_before_run_ids": [],
+            "pending_reverification": False,
+        }
+
+        stale_runs = list(existing.get("stale_before_run_ids") or [])
+        last_ver = cur_task.get("last_verification")
+        if isinstance(last_ver, dict) and isinstance(last_ver.get("run_id"), str) and last_ver["run_id"]:
+            if last_ver["run_id"] not in stale_runs:
+                stale_runs.append(last_ver["run_id"])
+
+        stages_by_id = {st["id"]: st for st in cur_task.get("route", {}).get("stages", [])}
+        stage_states = cur_task.get("stage_states") or {}
+        for sid, info in stage_states.items():
+            if isinstance(info, dict) and info.get("status") == "completed":
+                st_spec = stages_by_id.get(sid, {"id": sid})
+                if _stage_role(st_spec) == "verify" and info.get("artifact"):
+                    try:
+                        _, _, raw_rep, _ = _resolve_artifact_content(root_res, task_id, str(info["artifact"]))
+                        rep_obj = _try_parse_json(raw_rep)
+                        if (
+                            isinstance(rep_obj, dict)
+                            and isinstance(rep_obj.get("run"), str)
+                            and rep_obj["run"]
+                        ):
+                            if rep_obj["run"] not in stale_runs:
+                                stale_runs.append(rep_obj["run"])
+                    except (OSError, ValueError):
+                        pass
+
+        old_plan = existing.get("verification_plan")
+        if old_plan is None:
+            for sid, info in stage_states.items():
+                st_spec = stages_by_id.get(sid, {"id": sid})
+                if (
+                    isinstance(info, dict)
+                    and info.get("status") == "completed"
+                    and _requires_verification_plan(st_spec)
+                    and info.get("artifact")
+                ):
+                    try:
+                        _, _, raw_p, _ = _resolve_artifact_content(root_res, task_id, str(info["artifact"]))
+                        txt_p = raw_p.decode("utf-8", errors="replace")
+                        old_plan = _read_verification_plan(txt_p, _try_parse_json(raw_p))
+                        if old_plan is not None:
+                            break
+                    except (OSError, ValueError):
+                        pass
+
+        new_entry = (
+            dict(plan_entry)
+            if isinstance(plan_entry, dict)
+            else _synthesize_plan_entry_for_invariant(invariant, inv_id)
+        )
+        if not new_entry.get("invariant_id"):
+            new_entry["invariant_id"] = inv_id
+
+        if verification_plan is not None:
+            new_plan = json.loads(json.dumps(verification_plan))
+            if isinstance(new_plan, dict) and isinstance(new_plan.get("entries"), list):
+                if not any(
+                    isinstance(e, dict) and e.get("invariant_id") == inv_id for e in new_plan["entries"]
+                ):
+                    new_plan["entries"].append(new_entry)
+        else:
+            base_plan = (
+                json.loads(json.dumps(old_plan))
+                if isinstance(old_plan, dict)
+                else {
+                    "schema": VERIFICATION_PLAN_SCHEMA,
+                    "stage": "pre_code",
+                    "entries": [],
+                }
+            )
+            entries_list = list(base_plan.get("entries") or [])
+            replaced = False
+            for idx, e in enumerate(entries_list):
+                if isinstance(e, dict) and e.get("invariant_id") == inv_id:
+                    entries_list[idx] = new_entry
+                    replaced = True
+                    break
+            if not replaced:
+                entries_list.append(new_entry)
+            base_plan["entries"] = entries_list
+            new_plan = base_plan
+
+        failed_claims = list(existing.get("failed_claims") or [])
+        if isinstance(last_ver, dict) and last_ver.get("task_id") == task_id:
+            for f_obl in (last_ver.get("assurance") or {}).get("failed_obligations") or []:
+                if f_obl not in failed_claims:
+                    failed_claims.append(f_obl)
+        plan_val = validate_verification_plan(new_plan)
+        if not plan_val["valid"]:
+            raise ValueError(f"Merged verification_plan invalid: {'; '.join(plan_val['errors'])}")
+        plan_diff = diff_verification_plans(old_plan, new_plan, failed_claims=failed_claims or None)
+        if not plan_diff["allowed"]:
+            raise ValueError(f"Plan update rejected: {'; '.join(plan_diff['errors'])}")
+
+        merged_invs: list[dict[str, Any]] = []
+        updated_existing = False
+        inv_record = {
+            **invariant,
+            "id": inv_id,
+            "claim": claim_text,
+            "discovered_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "actor": actor,
+        }
+        for prev in existing.get("invariants") or []:
+            if isinstance(prev, dict) and (prev.get("id") == inv_id or prev.get("invariant_id") == inv_id):
+                merged_invs.append(inv_record)
+                updated_existing = True
+            elif isinstance(prev, dict):
+                merged_invs.append(prev)
+        if not updated_existing:
+            merged_invs.append(inv_record)
+
+        completed_or_stale = {
+            sid
+            for sid, info in stage_states.items()
+            if isinstance(info, dict) and info.get("status") in ("completed", "stale")
+        }
+        discovery_stages = {sid for sid, st in stages_by_id.items() if _stage_role(st) == "discovery"}
+        if affected_stages is not None:
+            seeds = {s for s in affected_stages if s in completed_or_stale and s not in discovery_stages}
+        else:
+            seeds = {
+                sid
+                for sid in completed_or_stale
+                if _stage_role(stages_by_id.get(sid, {"id": sid})) in ("verify", "delivery")
+            }
+            if invariant.get("requires_code_rereview"):
+                seeds |= {
+                    sid
+                    for sid in completed_or_stale
+                    if _stage_role(stages_by_id.get(sid, {"id": sid})) == "code_review"
+                }
+            if not seeds:
+                seeds = {
+                    sid
+                    for sid in completed_or_stale
+                    if _stage_role(stages_by_id.get(sid, {"id": sid})) in ("code_review", "delivery")
+                }
+
+        affected_closure = (
+            [
+                s
+                for s in _downstream_of(cur_task, seeds)
+                if s in completed_or_stale and s not in discovery_stages
+            ]
+            if seeds
+            else []
+        )
+        preserved_ids = [
+            s["id"]
+            for s in cur_task.get("route", {}).get("stages", [])
+            if s["id"] in completed_or_stale and s["id"] not in affected_closure
+        ]
+
+        state_obj = {
+            "schema": "indraloom.discovered_invariants/v1",
+            "task_id": task_id,
+            "invariants": merged_invs,
+            "verification_plan": new_plan,
+            "plan_digest": plan_val["plan_digest"],
+            "stale_before_run_ids": stale_runs,
+            "failed_claims": failed_claims,
+            "pending_reverification": True,
+            "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        atomic_write_json(tdir / "discovered_invariants.json", state_obj)
+
+    append_task_event(
+        root_res,
+        task_id,
+        event_type="invariant_discovered",
+        actor=actor,
+        authority="agent",
+        payload={
+            "invariant_id": inv_id,
+            "claim": claim_text,
+            "plan_digest": plan_val["plan_digest"],
+            "invalidated_stages": affected_closure,
+            "preserved_stages": preserved_ids,
+        },
+        reason=reason or f"Registered discovered invariant {inv_id!r}; requires re-verification",
+    )
+    if affected_closure:
+        updated_task = invalidate_task_checkpoints(
+            root_res,
+            task_id,
+            stages=affected_closure,
+            actor=actor,
+            reason=reason or f"Post-verify invariant {inv_id!r} discovered; re-verification required",
+        )
+    else:
+        updated_task = load_task(root_res, task_id)
+
+    return {
+        "schema": "indraloom.discovered_invariant_registration/v1",
+        "task_id": task_id,
+        "invariant_id": inv_id,
+        "invariant": inv_record,
+        "plan_merged": True,
+        "verification_plan": new_plan,
+        "plan_digest": plan_val["plan_digest"],
+        "plan_diff": plan_diff,
+        "invalidated_stages": affected_closure,
+        "preserved_stages": preserved_ids,
+        "discovered_invariants_count": len(merged_invs),
+        "requires_reverification": True,
+        "task": updated_task,
+    }
+
+
+def _batch_failure_diagnostics(
+    stage_id: str,
+    orig_idx: int,
+    reason_codes: list[str],
+    *,
+    artifact_ref: str = "",
+) -> list[dict[str, Any]]:
+    diags: list[dict[str, Any]] = []
+    for rc in reason_codes:
+        if rc == "verification_plan_invalid":
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}].artifact.verification_plan",
+                    "expected": "valid verification_plan matching VERIFICATION_PLAN_SCHEMA",
+                    "observed": artifact_ref or stage_id,
+                }
+            )
+        elif rc.startswith("missing_section:") or rc == "architecture_plan_missing_required_sections":
+            sec = rc.split(":", 1)[1] if ":" in rc else "required_sections"
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}].artifact.{sec}",
+                    "expected": f"non-empty section {sec!r}",
+                    "observed": "missing",
+                }
+            )
+        elif rc in (
+            "stage_requires_approval",
+            "stage_requires_user_approval_or_delegation",
+            "delegation_unverified",
+        ):
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}].approve",
+                    "expected": "verified user approval or active delegation covering stage",
+                    "observed": rc,
+                }
+            )
+        elif "review" in rc or "reviewer" in rc or "author" in rc:
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}].review_identity",
+                    "expected": "valid independent review record with findings and non-author reviewer",
+                    "observed": rc,
+                }
+            )
+        elif "verify" in rc or "report" in rc or "subject_changed" in rc or "discovered_invariant" in rc:
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}].artifact",
+                    "expected": "fresh full-run passing report.json bound to task_id",
+                    "observed": artifact_ref or rc,
+                }
+            )
+        else:
+            diags.append(
+                {
+                    "reason_code": rc,
+                    "field_path": f"stages[{orig_idx}]",
+                    "expected": "valid stage artifact and satisfied quality/authority gates",
+                    "observed": rc,
+                }
+            )
+    return diags
+
+
+def submit_checkpoints_batch(
+    root: Path,
+    task_id: str,
+    stages: list[dict[str, Any]],
+    *,
+    actor: str = "agent",
+    review_identity: dict[str, Any] | None = None,
+    trust_level: str = "interactive_user",
+    allow_partial: bool = False,
+    workflow_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate and submit a batch of ready/sequential stage checkpoints atomically (unless allow_partial=True)."""
+    root_res = Path(root).resolve()
+
+    def _fail_batch(
+        failing_stage: str | None,
+        failing_idx: int | None,
+        verdict: str,
+        reasons: list[str],
+        diags: list[dict[str, Any]],
+        *,
+        committed: list[dict[str, Any]] | None = None,
+        task_snap: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        comm_list = committed or []
+        return {
+            "schema": "indraloom.checkpoint_batch/v1",
+            "status": "partial"
+            if (allow_partial and comm_list)
+            else ("inconclusive" if verdict == "inconclusive" else "fail"),
+            "ok": False,
+            "task_id": task_id,
+            "submitted_count": len(stages) if isinstance(stages, list) else 0,
+            "committed_count": len(comm_list),
+            "checkpoints": comm_list,
+            "failed_stage": failing_stage,
+            "failing_stage": failing_stage,
+            "failing_index": failing_idx,
+            "verdict": verdict,
+            "reasons": reasons,
+            "diagnostics": diags,
+            "task": task_snap,
+        }
+
+    if not isinstance(stages, list) or not stages:
+        return _fail_batch(
+            None,
+            None,
+            "fail",
+            ["empty_checkpoint_batch"],
+            [
+                {
+                    "reason_code": "empty_checkpoint_batch",
+                    "field_path": "stages",
+                    "expected": "non-empty list of stage dicts",
+                    "observed": stages,
+                }
+            ],
+        )
+
+    drift = check_rebind(root_res, task_id)
+    if drift["rebind_required"]:
+        return _fail_batch(
+            None,
+            None,
+            "fail",
+            ["rebind_required"],
+            [
+                {
+                    "reason_code": "rebind_required",
+                    "field_path": "task",
+                    "expected": "rebound context",
+                    "observed": drift["drifted_fields"],
+                }
+            ],
+        )
+
+    task = load_task(root_res, task_id)
+    reclass = reclassify_task(root_res, task)
+    if reclass["escalated"]:
+        task = reclassify_task_session(root_res, task_id)
+    if task["status"] in ("cancelled", "completed", "paused"):
+        return _fail_batch(
+            None,
+            None,
+            "fail",
+            [f"invalid_task_state:{task['status']}"],
+            [
+                {
+                    "reason_code": "invalid_task_state",
+                    "field_path": "task.status",
+                    "expected": "active or planned task",
+                    "observed": task["status"],
+                }
+            ],
+            task_snap=task,
+        )
+
+    resolved_items: list[tuple[int, dict[str, Any], str, dict[str, Any]]] = []
+    seen_stages: set[str] = set()
+    for orig_idx, item in enumerate(stages):
+        if not isinstance(item, dict):
+            return _fail_batch(
+                None,
+                orig_idx,
+                "fail",
+                ["invalid_batch_item"],
+                [
+                    {
+                        "reason_code": "invalid_batch_item",
+                        "field_path": f"stages[{orig_idx}]",
+                        "expected": "dict",
+                        "observed": type(item).__name__,
+                    }
+                ],
+                task_snap=task,
+            )
+        raw_stage = str(item.get("stage") or item.get("step") or "").strip()
+        item_wf = item.get("workflow_name") or item.get("workflow") or workflow_name
+        if not raw_stage:
+            return _fail_batch(
+                None,
+                orig_idx,
+                "fail",
+                ["missing_stage_identifier"],
+                [
+                    {
+                        "reason_code": "missing_stage_identifier",
+                        "field_path": f"stages[{orig_idx}].stage",
+                        "expected": "nonblank stage ID",
+                        "observed": raw_stage,
+                    }
+                ],
+                task_snap=task,
+            )
+        try:
+            stage_id, stage_spec = _resolve_stage_spec(task, raw_stage, workflow=item_wf)
+        except ValueError as exc:
+            return _fail_batch(
+                raw_stage,
+                orig_idx,
+                "fail",
+                ["unknown_or_ambiguous_stage"],
+                [
+                    {
+                        "reason_code": "unknown_or_ambiguous_stage",
+                        "field_path": f"stages[{orig_idx}].stage",
+                        "expected": "valid stage in task route",
+                        "observed": str(exc),
+                    }
+                ],
+                task_snap=task,
+            )
+        if stage_id in seen_stages:
+            return _fail_batch(
+                stage_id,
+                orig_idx,
+                "fail",
+                ["duplicate_stage_in_batch"],
+                [
+                    {
+                        "reason_code": "duplicate_stage_in_batch",
+                        "field_path": f"stages[{orig_idx}].stage",
+                        "expected": "unique stage per batch",
+                        "observed": stage_id,
+                    }
+                ],
+                task_snap=task,
+            )
+        seen_stages.add(stage_id)
+        resolved_items.append((orig_idx, item, stage_id, stage_spec))
+
+    batch_by_sid = {sid: entry for entry in resolved_items for sid in (entry[2],)}
+    batch_graph = {
+        sid: [dep for dep in spec.get("needs", []) if dep in batch_by_sid]
+        for _, _, sid, spec in resolved_items
+    }
+    try:
+        ordered_sids = list(TopologicalSorter(batch_graph).static_order())
+    except CycleError as exc:
+        return _fail_batch(
+            None,
+            None,
+            "fail",
+            ["cyclic_batch_dependencies"],
+            [
+                {
+                    "reason_code": "cyclic_batch_dependencies",
+                    "field_path": "stages",
+                    "expected": "acyclic dependency order",
+                    "observed": str(exc),
+                }
+            ],
+            task_snap=task,
+        )
+
+    ordered_items = [batch_by_sid[sid] for sid in ordered_sids]
+
+    virtual_task = json.loads(json.dumps(task))
+    virtual_cp_records: dict[str, dict[str, Any]] = {}
+    prepared_commits: list[dict[str, Any]] = []
+    pending_failure: tuple[str, int, str, list[str], list[dict[str, Any]]] | None = None
+
+    for orig_idx, item, stage_id, stage_spec in ordered_items:
+        item_actor = str(item.get("actor") or actor or "agent")
+        item_tl = str(item.get("trust_level") or trust_level or "interactive_user")
+        item_approve = bool(item.get("approve", False))
+        item_req_id = item.get("request_id")
+
+        item_rev: dict[str, Any] | None = item.get("review_identity") or item.get("review_approval")
+        if item_rev is None and isinstance(review_identity, dict):
+            if stage_id in review_identity and isinstance(review_identity[stage_id], dict):
+                item_rev = review_identity[stage_id]
+            else:
+                item_rev = review_identity
+
+        active_lease = (virtual_task.get("leases") or {}).get(stage_id)
+        if active_lease and active_lease.get("status") == "active":
+            exp_dt = datetime.fromisoformat(active_lease["expires_at"])
+            holder = str(active_lease.get("holder") or "")
+            if datetime.now(timezone.utc) >= exp_dt:
+                pending_failure = (
+                    stage_id,
+                    orig_idx,
+                    "fail",
+                    ["step_lease_expired"],
+                    [
+                        {
+                            "reason_code": "step_lease_expired",
+                            "field_path": f"stages[{orig_idx}].stage",
+                            "expected": "unexpired lease",
+                            "observed": active_lease["expires_at"],
+                        }
+                    ],
+                )
+                break
+            if holder and item_actor != holder and item_actor not in ("runtime", "human", "user"):
+                pending_failure = (
+                    stage_id,
+                    orig_idx,
+                    "fail",
+                    ["step_leased_by_other_actor"],
+                    [
+                        {
+                            "reason_code": "step_leased_by_other_actor",
+                            "field_path": f"stages[{orig_idx}].actor",
+                            "expected": holder,
+                            "observed": item_actor,
+                        }
+                    ],
+                )
+                break
+            if stage_spec.get("approval") and item_actor == holder and item_tl != "signed_external":
+                pending_failure = (
+                    stage_id,
+                    orig_idx,
+                    "fail",
+                    ["lease_holder_cannot_self_approve"],
+                    [
+                        {
+                            "reason_code": "lease_holder_cannot_self_approve",
+                            "field_path": f"stages[{orig_idx}].approve",
+                            "expected": "independent or signed approval",
+                            "observed": item_actor,
+                        }
+                    ],
+                )
+                break
+
+        blocked_match = next(
+            (b for b in virtual_task.get("blocked_nodes", []) if b.get("stage") == stage_id),
+            None,
+        )
+        if blocked_match is not None:
+            pending_failure = (
+                stage_id,
+                orig_idx,
+                "fail",
+                ["stage_blocked_by_decision"],
+                [
+                    {
+                        "reason_code": "stage_blocked_by_decision",
+                        "field_path": f"stages[{orig_idx}].stage",
+                        "expected": "unblocked stage",
+                        "observed": blocked_match,
+                    }
+                ],
+            )
+            break
+
+        v_done_cps = completed_checkpoints(virtual_task)
+        v_stale = set(virtual_task.get("stale_checkpoints") or [])
+        unmet_deps = [d for d in stage_spec.get("needs", []) if d not in v_done_cps or d in v_stale]
+        if unmet_deps:
+            pending_failure = (
+                stage_id,
+                orig_idx,
+                "fail",
+                ["missing_dependency"],
+                [
+                    {
+                        "reason_code": "missing_dependency",
+                        "field_path": f"stages[{orig_idx}].stage",
+                        "expected": f"completed dependencies {stage_spec.get('needs', [])}",
+                        "observed": {"missing_or_stale": unmet_deps},
+                    }
+                ],
+            )
+            break
+
+        raw_refs: list[str] = []
+        art = item.get("artifact")
+        arts = item.get("artifacts")
+        if art is not None and art != "":
+            if not isinstance(art, str) or not art.strip():
+                pending_failure = (
+                    stage_id,
+                    orig_idx,
+                    "fail",
+                    ["invalid_artifact_ref"],
+                    [
+                        {
+                            "reason_code": "invalid_artifact_ref",
+                            "field_path": f"stages[{orig_idx}].artifact",
+                            "expected": "nonblank path or store:// ref",
+                            "observed": art,
+                        }
+                    ],
+                )
+                break
+            raw_refs.append(art)
+        if arts is not None:
+            if not isinstance(arts, list) or not all(isinstance(r, str) and r.strip() for r in arts):
+                pending_failure = (
+                    stage_id,
+                    orig_idx,
+                    "fail",
+                    ["invalid_artifact_ref"],
+                    [
+                        {
+                            "reason_code": "invalid_artifact_ref",
+                            "field_path": f"stages[{orig_idx}].artifacts",
+                            "expected": "list of nonblank refs",
+                            "observed": arts,
+                        }
+                    ],
+                )
+                break
+            raw_refs.extend(arts)
+        if not raw_refs:
+            pending_failure = (
+                stage_id,
+                orig_idx,
+                "fail",
+                ["missing_artifact"],
+                [
+                    {
+                        "reason_code": "missing_artifact",
+                        "field_path": f"stages[{orig_idx}].artifact",
+                        "expected": "non-empty artifact or artifacts",
+                        "observed": None,
+                    }
+                ],
+            )
+            break
+        all_refs = list(dict.fromkeys(raw_refs))
+        primary_artifact = all_refs[0]
+
+        approval_result = None
+        if stage_spec.get("approval"):
+            approval_result = approval_basis(virtual_task, stage_spec, approve=item_approve)
+
+        try:
+            verdict, reason_codes, eff_review_scope, canon_review_id = _validate_stage_quality_with_review(
+                root_res,
+                virtual_task,
+                stage_spec,
+                all_refs,
+                review_identity=item_rev,
+                trust_level=item_tl,
+                approve=item_approve,
+                actor=item_actor,
+                approval_result=approval_result,
+                virtual_checkpoints=virtual_cp_records,
+            )
+        except (OSError, ValueError) as exc:
+            pending_failure = (
+                stage_id,
+                orig_idx,
+                "fail",
+                ["artifact_resolution_error"],
+                [
+                    {
+                        "reason_code": "artifact_resolution_error",
+                        "field_path": f"stages[{orig_idx}].artifact",
+                        "expected": "valid project file or bound store:// ref",
+                        "observed": str(exc),
+                    }
+                ],
+            )
+            break
+
+        if verdict != "pass":
+            diags = _batch_failure_diagnostics(
+                stage_id, orig_idx, reason_codes, artifact_ref=primary_artifact
+            )
+            pending_failure = (stage_id, orig_idx, verdict, reason_codes, diags)
+            break
+
+        eff_rev_identity = canon_review_id if canon_review_id is not None else item_rev
+        basis = approval_result[0] if approval_result else None
+
+        art_digests: dict[str, str] = {}
+        for ref in all_refs:
+            _, sha, _, _ = _resolve_artifact_content(root_res, task_id, ref)
+            art_digests[ref] = sha
+
+        dep_digests: dict[str, str] = {}
+        dep_cp_digests: dict[str, str] = {}
+        dep_cp_records: dict[str, Any] = {}
+        for dep in stage_spec.get("needs", []):
+            dep_cp = v_done_cps[dep]
+            dep_digests[dep] = str(dep_cp["sha256"])
+            loaded_dep = virtual_cp_records.get(dep) or load_stage_checkpoint(root_res, task_id, dep)
+            if loaded_dep is not None:
+                dep_cp_digests[dep] = str(loaded_dep["checkpoint_digest"])
+                dep_cp_records[dep] = loaded_dep
+            else:
+                dep_cp_records[dep] = dep_cp
+
+        compiled_inputs = compile_stage_inputs(
+            root_res,
+            virtual_task,
+            stage_spec,
+            artifact_refs=all_refs,
+            review_identity=eff_rev_identity,
+            dependency_checkpoints=dep_cp_records,
+        )
+        cur_ctx = build_verification_context(
+            root_res, base=virtual_task.get("base"), task=virtual_task["intent"]
+        )
+        subject_dig = (
+            cur_ctx.get("subject_digest") or cur_ctx.get("subject") or core_digest(dict(_inputs(root_res)))
+        )
+        cp_id = f"cp-{_canon_digest('indraloom.cp_id.v1', {'task_id': task_id, 'stage': stage_id, 'attempt': virtual_task['attempt'], 'sha': art_digests[primary_artifact]})[:16]}"
+        dec_refs = list(
+            item.get("decision_refs")
+            if item.get("decision_refs") is not None
+            else [d["decision_id"] for d in list_decisions(root_res, task_id) if d.get("validity") == "valid"]
+        )
+        wf_name = stage_spec["workflow"]
+        step_name = stage_spec["step"]
+        cp_body: dict[str, Any] = {
+            "schema": CHECKPOINT_SCHEMA,
+            "checkpoint_id": cp_id,
+            "task_id": task_id,
+            "stage": stage_id,
+            "stage_role": compiled_inputs["stage_role"],
+            "workflow": wf_name,
+            "step": step_name,
+            "attempt": int(virtual_task["attempt"]),
+            "actor": item_actor,
+            "submitting_actor": item_actor,
+            "dependency_digests": dep_digests,
+            "dependency_checkpoint_digests": dep_cp_digests,
+            "rule_version": RULE_VERSION,
+            "artifact_refs": all_refs,
+            "artifact_digests": art_digests,
+            "input_refs": compiled_inputs["input_refs"],
+            "input_digests": compiled_inputs["input_digests"],
+            "inputs_digest": compiled_inputs["inputs_digest"],
+            "decision_refs": dec_refs,
+            "review_identity": eff_rev_identity,
+            "review_scope": eff_review_scope,
+            "evidence_refs": list(
+                item.get("evidence_refs") or ([primary_artifact] if stage_spec.get("verified") else [])
+            ),
+            "subject_digest": subject_dig,
+            "context_digest": cur_ctx["context_digest"],
+            "policy_digest": virtual_task["policy_digest"],
+            "verdict": verdict,
+            "reason_codes": reason_codes,
+        }
+        if basis is not None:
+            cp_body["approval_basis"] = basis
+        if isinstance(eff_rev_identity, dict) and eff_rev_identity.get("review_level"):
+            cp_body["review_level"] = eff_rev_identity["review_level"]
+        cp_record = {**cp_body, "checkpoint_digest": _canon_digest(CHECKPOINT_SCHEMA, cp_body)}
+
+        v_states = dict(virtual_task.get("stage_states") or {})
+        v_states[stage_id] = {
+            "status": "completed",
+            "checkpoint_id": cp_id,
+            "artifact": primary_artifact,
+            "sha256": art_digests[primary_artifact],
+        }
+        virtual_task["stage_states"] = v_states
+        virtual_task["stale_checkpoints"] = [
+            s for s in virtual_task.get("stale_checkpoints", []) if s != stage_id
+        ]
+        virtual_cp_records[stage_id] = cp_record
+
+        prepared_commits.append(
+            {
+                "stage_id": stage_id,
+                "stage_spec": stage_spec,
+                "cp_id": cp_id,
+                "cp_record": cp_record,
+                "primary_artifact": primary_artifact,
+                "sha256": art_digests[primary_artifact],
+                "actor": item_actor,
+                "approve": item_approve,
+                "request_id": item_req_id,
+            }
+        )
+
+    if pending_failure is not None and not allow_partial:
+        f_stage, f_idx, f_verdict, f_reasons, f_diags = pending_failure
+        return _fail_batch(f_stage, f_idx, f_verdict, f_reasons, f_diags, committed=[], task_snap=task)
+
+    committed_records: list[dict[str, Any]] = []
+    updated = task
+    for entry in prepared_commits:
+        stage_id = entry["stage_id"]
+        stage_spec = entry["stage_spec"]
+        cp_record = entry["cp_record"]
+        primary_artifact = entry["primary_artifact"]
+        updated = record_task_checkpoint(
+            root_res,
+            task_id,
+            stage=stage_id,
+            checkpoint_id=entry["cp_id"],
+            artifact=primary_artifact,
+            sha256=entry["sha256"],
+            actor=entry["actor"],
+            request_id=entry["request_id"],
+            checkpoint_record=cp_record,
+        )
+        wf_name = stage_spec["workflow"]
+        step_name = stage_spec["step"]
+        prev = workflow_preview(root_res, wf_name, task_id=task_id)
+        if prev["status"] == "not_started":
+            prev = run_workflow(root_res, "start", wf_name, task_id=task_id)
+        if step_name in prev["ready"]:
+            step_meta = next((s for s in prev["steps"] if s["id"] == step_name), None)
+            wf_approve = bool(step_meta["approval"]) if step_meta else entry["approve"]
+            run_workflow(
+                root_res,
+                "complete",
+                wf_name,
+                step=step_name,
+                artifact=primary_artifact,
+                approve=wf_approve,
+                task_id=task_id,
+            )
+        if _stage_role(stage_spec) == "verify":
+            _mark_discovered_invariants_reverified(root_res, task_id, primary_artifact)
+        committed_records.append(cp_record)
+
+    post_reclass = reclassify_task(root_res, updated)
+    if post_reclass["escalated"]:
+        updated = reclassify_task_session(root_res, task_id)
+
+    if pending_failure is not None:
+        f_stage, f_idx, f_verdict, f_reasons, f_diags = pending_failure
+        return _fail_batch(
+            f_stage,
+            f_idx,
+            f_verdict,
+            f_reasons,
+            f_diags,
+            committed=committed_records,
+            task_snap=updated,
+        )
+
+    return {
+        "schema": "indraloom.checkpoint_batch/v1",
+        "status": "pass",
+        "ok": True,
+        "task_id": task_id,
+        "submitted_count": len(stages),
+        "committed_count": len(committed_records),
+        "checkpoints": committed_records,
+        "failed_stage": None,
+        "failing_stage": None,
+        "failing_index": None,
+        "verdict": "pass",
+        "reasons": [],
+        "diagnostics": [],
+        "task": updated,
+    }
 
 
 def _record_review_blockers(
@@ -2710,12 +3803,90 @@ def check_checkpoints_freshness(
             reason="; ".join(f"{k}:{v}" for k, v in sorted(stale_reasons.items())),
         )
 
+    staleness_report = _build_staleness_report(task, stale_reasons, stale_closure)
     return {
         "task_id": task_id,
         "dag_valid": dag_valid,
         "valid_checkpoints": valid,
         "stale_checkpoints": stale_reasons,
         "stale_closure": stale_closure,
+        "staleness_report": staleness_report,
+    }
+
+
+def _build_staleness_report(
+    task: dict[str, Any],
+    stale_reasons: dict[str, str],
+    stale_closure: list[str],
+) -> dict[str, Any]:
+    """Group stale checkpoints by root cause and compute topological parallel recovery waves (CP01)."""
+    stages = list(task.get("route", {}).get("stages", []))
+    by_id = {st["id"]: st for st in stages if isinstance(st, dict) and st.get("id")}
+    stage_order = [st["id"] for st in stages if isinstance(st, dict) and st.get("id")]
+    order_idx = {sid: idx for idx, sid in enumerate(stage_order)}
+
+    stale_all = set(stale_reasons)
+    if not stale_all:
+        return {
+            "root_causes": [],
+            "affected_by_root": {},
+            "minimal_recovery_order": [],
+            "parallel_ready_groups": [],
+        }
+
+    root_causes: list[dict[str, str]] = []
+    affected_by_root: dict[str, list[str]] = {}
+    for sid, why in sorted(stale_reasons.items(), key=lambda kv: order_idx.get(kv[0], 10**6)):
+        deps_in_stale = any(str(d) in stale_reasons for d in (by_id.get(sid, {}).get("needs") or []))
+        is_cascade = (
+            why == "upstream_dependency_invalidated"
+            or why.startswith("missing_dependency:")
+            or (why == "previously_invalidated" and deps_in_stale)
+        )
+        if is_cascade:
+            continue
+        reason_kind = why.split(":", 1)[0]
+        root_causes.append({"stage": sid, "reason": why, "kind": reason_kind})
+        closure_for_root = [s for s in _downstream_of(task, {sid}) if s in stale_all]
+        affected_by_root[sid] = sorted(
+            set(closure_for_root) | {sid},
+            key=lambda s: (order_idx.get(s, 10**6), s),
+        )
+
+    if not root_causes:
+        for sid, why in sorted(stale_reasons.items(), key=lambda kv: order_idx.get(kv[0], 10**6)):
+            root_causes.append({"stage": sid, "reason": why, "kind": why.split(":", 1)[0]})
+            affected_by_root[sid] = [sid]
+
+    # Compute topological waves over stale_all respecting stage needs
+    in_deps: dict[str, set[str]] = {}
+    rev_deps: dict[str, list[str]] = {sid: [] for sid in stale_all}
+    for sid in stale_all:
+        deps = {str(d) for d in (by_id.get(sid, {}).get("needs") or []) if str(d) in stale_all}
+        in_deps[sid] = deps
+        for d in deps:
+            rev_deps.setdefault(d, []).append(sid)
+
+    minimal_recovery_order: list[str] = []
+    parallel_ready_groups: list[list[str]] = []
+    remaining = set(stale_all)
+    while remaining:
+        wave = sorted(
+            [sid for sid in remaining if not (in_deps.get(sid, set()) & remaining)],
+            key=lambda s: (order_idx.get(s, 10**6), s),
+        )
+        if not wave:
+            # Cycle safeguard: flush remaining in canonical order
+            wave = sorted(remaining, key=lambda s: (order_idx.get(s, 10**6), s))
+        parallel_ready_groups.append(wave)
+        minimal_recovery_order.extend(wave)
+        remaining -= set(wave)
+
+    return {
+        "root_causes": root_causes,
+        "affected_by_root": affected_by_root,
+        "minimal_recovery_order": minimal_recovery_order,
+        "parallel_ready_groups": parallel_ready_groups,
     }
 
 

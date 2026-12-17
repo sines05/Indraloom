@@ -2,6 +2,18 @@
 
 All notable changes to Indraloom are documented here.
 
+## [2.5.0-alpha.1] - 2026-12-17
+
+### Dynamic discovery and adaptive verification
+
+- Register, validate, run and list worktree-local discovery analyzers with `indraloom capability`. Proposals add obligations, not proof. Custom checkers require independent host pinning.
+- Track cross-action interactions, replay and recovery evidence, and give agents more specific guidance when a check cannot substantiate a claim.
+- Keep the full workflow, approval and review checkpoints. The bundled Skill adds deeper requirements discovery, counterexample testing and guidance for maintaining a living specification.
+
+### Preview limitations
+
+Use only trusted analyzers: the temporary working copy is not an OS sandbox. Registrations are local to each worktree and state directory. Refresh installed integrations after upgrading to pick up the revised Skill.
+
 ## [2.3.4] - 2026-12-16
 
 ### Agent verification guidance

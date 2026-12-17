@@ -861,7 +861,10 @@ def execute(
     stdin: str | None = None,
     sandbox: str | None = None,
     redact_sentinels: list[str] | None = None,
+    *,
+    exact_env: bool = False,
 ) -> dict:
+    """Run a bounded process; exact_env disables env inheritance, PATH rewriting and runtime setup."""
     started = time.monotonic()
     executed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sanitized_cmd = (
@@ -892,34 +895,37 @@ def execute(
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         root_path = Path(root)
-        launch_env = build_snapshot_exec_env(root_path, {**os.environ, **(env or {})})
-        resolved_exe = _resolve_executable(argv[0], root_path, launch_env)
-        cmd_base = Path(argv[0]).name.lower()
-        needs_node_prov = False
-        if (root_path / "package.json").is_file() and not (root_path / "node_modules").exists():
-            if resolved_exe is None:
-                needs_node_prov = True
-            elif cmd_base in (_SUPPORTED_NODE_MANAGERS | {"npx"}):
-                try:
-                    _pkg = json.loads((root_path / "package.json").read_text(encoding="utf-8"))
-                    needs_node_prov = isinstance(_pkg, dict) and bool(
-                        _pkg.get("dependencies") or _pkg.get("devDependencies") or _pkg.get("workspaces")
-                    )
-                except (OSError, ValueError):
-                    needs_node_prov = False
-        if needs_node_prov:
-            prov = provision_node_dependencies(
-                root_path,
-                env=launch_env,
-                timeout=min(180.0, max(30.0, float(timeout))),
-            )
-            if not prov.get("ok"):
-                raise ValueError(f"Node dependency provisioning failed: {prov['reason']}")
-            launch_env = build_snapshot_exec_env(root_path, launch_env)
-        result["lockfile_digest"] = _compute_lockfile_digest(root_path)
-        eff_interp, rt_versions = _probe_target_runtime(argv, root_path, launch_env, sandbox, timeout)
-        result["effective_interpreter"] = eff_interp
-        result["runtime_versions"] = rt_versions
+        if exact_env:
+            launch_env = dict(env or {})
+        else:
+            launch_env = build_snapshot_exec_env(root_path, {**os.environ, **(env or {})})
+            resolved_exe = _resolve_executable(argv[0], root_path, launch_env)
+            cmd_base = Path(argv[0]).name.lower()
+            needs_node_prov = False
+            if (root_path / "package.json").is_file() and not (root_path / "node_modules").exists():
+                if resolved_exe is None:
+                    needs_node_prov = True
+                elif cmd_base in (_SUPPORTED_NODE_MANAGERS | {"npx"}):
+                    try:
+                        _pkg = json.loads((root_path / "package.json").read_text(encoding="utf-8"))
+                        needs_node_prov = isinstance(_pkg, dict) and bool(
+                            _pkg.get("dependencies") or _pkg.get("devDependencies") or _pkg.get("workspaces")
+                        )
+                    except (OSError, ValueError):
+                        needs_node_prov = False
+            if needs_node_prov:
+                prov = provision_node_dependencies(
+                    root_path,
+                    env=launch_env,
+                    timeout=min(180.0, max(30.0, float(timeout))),
+                )
+                if not prov.get("ok"):
+                    raise ValueError(f"Node dependency provisioning failed: {prov['reason']}")
+                launch_env = build_snapshot_exec_env(root_path, launch_env)
+            result["lockfile_digest"] = _compute_lockfile_digest(root_path)
+            eff_interp, rt_versions = _probe_target_runtime(argv, root_path, launch_env, sandbox, timeout)
+            result["effective_interpreter"] = eff_interp
+            result["runtime_versions"] = rt_versions
 
         launch_argv = [*_sandbox_prefix(sandbox, root), *argv]
         logs = Path(tempfile.mkdtemp(prefix="process-", dir=out))

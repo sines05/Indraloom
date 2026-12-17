@@ -19,6 +19,8 @@ WORK_ITEM_SCHEMA = "indraloom.work_item/v1"
 COMPLETION_RECEIPT_SCHEMA = "indraloom.completion_receipt/v1"
 RULE_PROVENANCE_SCHEMA = "indraloom.rule_provenance/v1"
 BINDING_PLAN_SCHEMA = "indraloom.binding_plan/v1"
+INTERACTION_MODEL_SCHEMA = "indraloom.interaction_model/v1"
+EXCLUSION_RECORD_SCHEMA = "indraloom.exclusion_record/v1"
 
 _SCHEMA_FILES: dict[str, str] = {
     "indraloom.task/v1": "task.schema.json",
@@ -372,3 +374,216 @@ def build_rule_provenance_table(
     }
     rec = {**body, "table_digest": canon_digest(RULE_PROVENANCE_SCHEMA, body)}
     return validate_contract(RULE_PROVENANCE_SCHEMA, rec)
+
+
+_VALID_EXCLUSION_REASON_KINDS = frozenset(
+    {
+        "unreachable_precondition",
+        "distinct_key",
+        "disjoint_keys",
+        "disjoint_authorities",
+        "formal_proof_non_interference",
+        "mutually_exclusive_guard",
+        "rule_authorized_non_conflict",
+    }
+)
+
+_FORBIDDEN_EXCLUSION_FRAGMENTS = (
+    "too slow",
+    "too_slow",
+    "missing tool",
+    "missing_tool",
+    "no tool",
+    "weak model",
+    "weak_model",
+    "out of time",
+    "out_of_time",
+    "budget",
+    "skip",
+    "ignored",
+    "chưa cài",
+    "quá lâu",
+    "model yếu",
+)
+
+_INTERACTION_MODEL_SCHEMA_SPEC: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["schema", "actions", "interactions", "sequences", "rules", "model_digest"],
+    "properties": {
+        "schema": {"const": INTERACTION_MODEL_SCHEMA},
+        "actions": {"type": "array"},
+        "interactions": {"type": "array"},
+        "sequences": {"type": "array"},
+        "rules": {"type": "array"},
+        "model_digest": {"type": "string", "pattern": r"^[0-9a-f]{64}$"},
+    },
+}
+
+_EXCLUSION_RECORD_SCHEMA_SPEC: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema",
+        "interaction_id",
+        "reason_kind",
+        "assumptions",
+        "evidence_ref",
+        "decided_by",
+        "reopen_conditions",
+        "model_digest",
+        "status",
+        "exclusion_digest",
+    ],
+    "properties": {
+        "schema": {"const": EXCLUSION_RECORD_SCHEMA},
+        "interaction_id": {"type": "string", "minLength": 1},
+        "reason_kind": {"type": "string", "enum": sorted(_VALID_EXCLUSION_REASON_KINDS)},
+        "assumptions": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "evidence_ref": {"type": "string", "minLength": 1},
+        "decided_by": {"type": "string", "minLength": 1},
+        "reopen_conditions": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "model_digest": {"type": "string", "minLength": 1},
+        "rationale": {"type": ["string", "null"]},
+        "status": {"type": "string", "enum": ["active", "reopened"]},
+        "reopen_reasons": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "exclusion_digest": {"type": "string", "pattern": r"^[0-9a-f]{64}$"},
+    },
+}
+
+
+def build_interaction_model(
+    *,
+    actions: list[dict[str, Any]],
+    interactions: list[dict[str, Any]],
+    sequences: list[dict[str, Any]] | None = None,
+    rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build and validate a canonical interaction_model contract with digest."""
+    if not isinstance(actions, list) or not isinstance(interactions, list):
+        raise ValueError("interaction_model requires list actions and list interactions")
+    body = {
+        "schema": INTERACTION_MODEL_SCHEMA,
+        "actions": list(actions),
+        "interactions": list(interactions),
+        "sequences": list(sequences or []),
+        "rules": list(rules or []),
+    }
+    rec = {**body, "model_digest": canon_digest(INTERACTION_MODEL_SCHEMA, body)}
+    return validate_interaction_model(rec)
+
+
+def validate_interaction_model(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate an interaction_model contract payload and its canonical digest."""
+    if not isinstance(payload, dict):
+        raise ValueError("interaction_model payload must be a dict")
+    _check_json_type(payload, _INTERACTION_MODEL_SCHEMA_SPEC, INTERACTION_MODEL_SCHEMA)
+    body = {k: v for k, v in payload.items() if k != "model_digest"}
+    if canon_digest(INTERACTION_MODEL_SCHEMA, body) != payload["model_digest"]:
+        raise ValueError("interaction_model digest mismatch")
+    return payload
+
+
+def _assert_grounded_exclusion_fields(
+    *,
+    interaction_id: str,
+    reason_kind: str,
+    assumptions: list[str],
+    evidence_ref: str,
+    decided_by: str,
+    reopen_conditions: list[str],
+    model_digest: str,
+    rationale: str | None = None,
+) -> None:
+    if not isinstance(interaction_id, str) or not interaction_id.strip():
+        raise ValueError("exclusion_record requires nonblank interaction_id")
+    if not isinstance(reason_kind, str) or not reason_kind.strip():
+        raise ValueError("exclusion_record requires nonblank reason_kind")
+    low_kind = reason_kind.strip().lower()
+    low_rat = (rationale or "").strip().lower()
+    for bad in _FORBIDDEN_EXCLUSION_FRAGMENTS:
+        if bad in low_kind or bad in low_rat:
+            raise ValueError(f"Ungrounded exclusion reason rejected: {reason_kind!r}")
+    if low_kind not in _VALID_EXCLUSION_REASON_KINDS:
+        raise ValueError(
+            f"Unsupported exclusion reason_kind {reason_kind!r}; expected one of {sorted(_VALID_EXCLUSION_REASON_KINDS)}"
+        )
+    if (
+        not isinstance(assumptions, list)
+        or not assumptions
+        or not all(isinstance(a, str) and a.strip() for a in assumptions)
+    ):
+        raise ValueError("exclusion_record requires non-empty list of nonblank assumptions")
+    if not isinstance(evidence_ref, str) or not evidence_ref.strip():
+        raise ValueError("exclusion_record requires nonblank evidence_ref")
+    if not isinstance(decided_by, str) or not decided_by.strip():
+        raise ValueError("exclusion_record requires nonblank decided_by")
+    if (
+        not isinstance(reopen_conditions, list)
+        or not reopen_conditions
+        or not all(isinstance(c, str) and c.strip() for c in reopen_conditions)
+    ):
+        raise ValueError("exclusion_record requires non-empty list of nonblank reopen_conditions")
+    if not isinstance(model_digest, str) or not model_digest.strip():
+        raise ValueError("exclusion_record requires nonblank model_digest")
+
+
+def build_exclusion_record(
+    *,
+    interaction_id: str,
+    reason_kind: str,
+    assumptions: list[str],
+    evidence_ref: str,
+    decided_by: str,
+    reopen_conditions: list[str],
+    model_digest: str,
+    rationale: str | None = None,
+    status: str = "active",
+) -> dict[str, Any]:
+    """Build and validate a grounded interaction exclusion_record contract."""
+    _assert_grounded_exclusion_fields(
+        interaction_id=interaction_id,
+        reason_kind=reason_kind,
+        assumptions=assumptions,
+        evidence_ref=evidence_ref,
+        decided_by=decided_by,
+        reopen_conditions=reopen_conditions,
+        model_digest=model_digest,
+        rationale=rationale,
+    )
+    body: dict[str, Any] = {
+        "schema": EXCLUSION_RECORD_SCHEMA,
+        "interaction_id": interaction_id.strip(),
+        "reason_kind": reason_kind.strip(),
+        "assumptions": [a.strip() for a in assumptions],
+        "evidence_ref": evidence_ref.strip(),
+        "decided_by": decided_by.strip(),
+        "reopen_conditions": [c.strip() for c in reopen_conditions],
+        "model_digest": model_digest.strip(),
+        "status": status,
+    }
+    if rationale is not None:
+        body["rationale"] = rationale.strip()
+    rec = {**body, "exclusion_digest": canon_digest(EXCLUSION_RECORD_SCHEMA, body)}
+    return validate_exclusion_record(rec)
+
+
+def validate_exclusion_record(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate an exclusion_record contract payload and its canonical digest."""
+    if not isinstance(payload, dict):
+        raise ValueError("exclusion_record payload must be a dict")
+    _check_json_type(payload, _EXCLUSION_RECORD_SCHEMA_SPEC, EXCLUSION_RECORD_SCHEMA)
+    _assert_grounded_exclusion_fields(
+        interaction_id=payload["interaction_id"],
+        reason_kind=payload["reason_kind"],
+        assumptions=payload["assumptions"],
+        evidence_ref=payload["evidence_ref"],
+        decided_by=payload["decided_by"],
+        reopen_conditions=payload["reopen_conditions"],
+        model_digest=payload["model_digest"],
+        rationale=payload.get("rationale"),
+    )
+    body = {k: v for k, v in payload.items() if k not in ("exclusion_digest", "reopen_reasons")}
+    if canon_digest(EXCLUSION_RECORD_SCHEMA, body) != payload["exclusion_digest"]:
+        raise ValueError("exclusion_record digest mismatch")
+    return payload

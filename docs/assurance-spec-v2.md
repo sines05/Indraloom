@@ -47,3 +47,11 @@ Declared via `[assurance]` in `indraloom.toml`:
 - **M3 Isolated Build Provenance (`indraloom.assurance.build_provenance/v1`):** Clean temp workspace copy of validated `source_closure`, explicit env whitelist, builder tool version verification, hash-pinned `in-toto` v1 statement (`slsa_claimed=false` under local HMAC), and read-only staging prior to execution. **Trust limits:** local HMAC assumes key secrecy outside the workspace; full multi-party hardware/OIDC SLSA provenance requires an external trusted CI KMS.
 - **M4 Differential Random Testing (`indraloom.assurance.drt.{campaign,case}/v1`):** Three input classes (`valid`, `malformed_structure`, `semantic_contradiction`) with fixed+fresh seeds, shrinking preserving `divergence_class`, append-only crystallization, `reproduce` vs `verify_fix` replay, and CEGIS repair loop. Bounded DRT explores finite seeds and never proves general functional equivalence.
 - **Profiles & Privacy:** `portable` allows smoke verification without Lean/TLC/Z3 while recording unverified tools; `release` blocks (`inconclusive`) whenever pinned tools (`lean` `4.16.0`, `node` `22.23.2`, `tlc`, `z3`, `browser`) or provenance receipts are missing. Trace recorders redact common secret tokens and PII emails (`alice@example.org` -> `[REDACTED_EMAIL]`), while corpus/logs remain stored locally under `.indraloom/` — avoid committing trace logs or raw customer payloads.
+
+## 8. v2.4 Adaptive Claim & Provenance Extensions
+
+v2.4 keeps the core assurance bar fixed regardless of agent strength:
+
+- **Observation & Provenance Integrity:** Legacy v2.3 evidence lacking v2.4 required observation fields is flagged `insufficient_for_new_claim` for selective replay; non-interactive/toy commands and fabricated plugin fields fail closed.
+- **Semantic Mutation & Review Persistence:** Claim-targeted semantic mutants run in isolated temporary copies and fail obligations with `oracle_insufficient` when critical mutants survive; review findings persist across diffs in `reviews/findings.json`, transition recurring defects to `reopened`, and block empty follow-up or relabel erasure.
+- **Details & Boundaries:** See [docs/v24-adaptive-verification.md](v24-adaptive-verification.md).

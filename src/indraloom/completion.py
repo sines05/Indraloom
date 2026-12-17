@@ -11,6 +11,7 @@ from .checkpoints import _stage_role, check_checkpoints_freshness, load_stage_ch
 from .contracts import build_task_binding, canon_digest, normalize_review_policy
 from .core import _inputs, digest as core_digest, plan, require_pass, resolve_report_path
 from .decisions import (
+    conversational_allowed,
     check_rule_provenance_gate,
     get_task_readiness,
     list_decisions,
@@ -457,8 +458,6 @@ def evaluate_completion(
         )
 
     if rev_pol.get("independent_required"):
-        if cp_self_review:
-            reasons.append("self_review_cannot_satisfy_independent_review")
         if not any(
             rs in cp_map
             and rs not in fresh_info["stale_checkpoints"]
@@ -476,6 +475,17 @@ def evaluate_completion(
     )
     reasons.extend(tech_reasons)
 
+    req_coverage = evaluate_requirement_coverage(root_res, tid, task=task, report=rep_obj)
+    for rc_err in req_coverage.get("reasons") or []:
+        if rc_err not in reasons:
+            reasons.append(rc_err)
+    for rid_miss in req_coverage.get("missing_requirements") or []:
+        if f"requirement:{rid_miss}" not in missing:
+            missing.append(f"requirement:{rid_miss}")
+    for rc_act in req_coverage.get("next_actions") or []:
+        if rc_act not in next_actions:
+            next_actions.append(rc_act)
+
     raw_last_ver = task.get("last_verification")
     last_ver = raw_last_ver if isinstance(raw_last_ver, dict) and raw_last_ver.get("task_id") == tid else None
     failure_classifications: list[dict[str, Any]] = []
@@ -490,6 +500,21 @@ def evaluate_completion(
     )
 
     want_release = release_requested or eff_route.get("deliverable") == "release_ready"
+    strict_approval = want_release or not conversational_allowed(task)
+    local_only = strict_approval and (
+        any(
+            d.get("trust_level") == "conversational" and d.get("validity") == "valid"
+            for d in list_decisions(root_res, tid)
+        )
+        or any(
+            str((load_stage_checkpoint(root_res, tid, sid) or {}).get("approval_basis")).startswith(
+                "conversational:"
+            )
+            for sid in cp_map
+        )
+    )
+    if local_only:
+        reasons.append("conversational_approval_requires_confirmation")
     legacy_single_run_eligible = bool(
         tech_verdict == "pass"
         and rep_obj is not None
@@ -508,6 +533,8 @@ def evaluate_completion(
 
     if not want_release:
         rel_auth = "not_requested"
+    elif local_only:
+        rel_auth = "denied"
     elif review_waived or self_review_used:
         rel_auth = "denied"
         reasons.append("waived_review_not_release_eligible")
@@ -572,6 +599,7 @@ def evaluate_completion(
             r.startswith("failed_checks:")
             or r.startswith("verify_report_")
             or r.startswith("open_review_finding:")
+            or r.startswith("stub_or_readonly_coverage:")
             for r in reasons
         )
     )
@@ -648,6 +676,8 @@ def evaluate_completion(
         "missing": missing,
         "open_review_findings": open_review_findings,
         "review_gate": review_gate,
+        "requirement_coverage": req_coverage,
+        "staleness_report": fresh_info.get("staleness_report"),
         "next": next_actions,
         "can_end_turn": can_grant or task["status"] == "blocked",
         "receipt_ref": task.get("completion_receipt_ref") if can_grant else None,
@@ -656,6 +686,208 @@ def evaluate_completion(
         "repair_budget": budget_state,
         "last_verification": last_ver,
         "_evidence_digests": ev_digests,
+    }
+
+
+def _is_write_requirement(req: dict[str, Any]) -> bool:
+    kind = str(req.get("kind") or req.get("type") or req.get("access") or "").strip().lower()
+    if kind in ("write", "mutation", "state_transition", "persist", "stateful"):
+        return True
+    if req.get("writes_state") is True or req.get("mutates_state") is True:
+        return True
+    method = str(req.get("method") or req.get("http_method") or "").strip().upper()
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    methods = req.get("methods") or req.get("http_methods") or []
+    if isinstance(methods, list) and any(
+        str(m).strip().upper() in ("POST", "PUT", "PATCH", "DELETE") for m in methods
+    ):
+        return True
+    return False
+
+
+def _is_stub_or_readonly_evidence(ev: dict[str, Any]) -> bool:
+    det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+    if (
+        det.get("stub") is True
+        or det.get("demo_only") is True
+        or det.get("get_only") is True
+        or det.get("read_only") is True
+    ):
+        return True
+    methods = det.get("http_methods") or ev.get("http_methods")
+    if isinstance(methods, list) and methods:
+        norm = {str(m).strip().upper() for m in methods if str(m).strip()}
+        if (
+            norm
+            and norm <= {"GET", "HEAD", "OPTIONS"}
+            and not (det.get("state_mutations") or det.get("writes_verified"))
+        ):
+            return True
+    return not (
+        det.get("writes_verified") is True
+        or det.get("state_mutations") is True
+        or any(
+            type(det.get(key)) is int and det[key] > 0
+            for key in ("state_mutations", "effect_assertions", "verified_effects")
+        )
+    )
+
+
+def evaluate_requirement_coverage(
+    root: Path,
+    task_id: str,
+    *,
+    task: dict[str, Any] | None = None,
+    report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify every explicitly declared requirement is covered by non-stub/non-readonly passing evidence (CP03/A06)."""
+    root_res = Path(root).resolve()
+    task_obj = task if task is not None else resolve_task(root_res, task_id)
+    route = task_obj.get("route") or {}
+    deliverable = str(route.get("deliverable") or "patch_ready")
+    workflows = list(route.get("workflows") or [])
+
+    if deliverable in ("docs_only", "analysis_only", "answer_only") or workflows == ["trivial-docs"]:
+        return {
+            "schema": "indraloom.requirement_coverage/v1",
+            "task_id": task_obj.get("task_id", task_id),
+            "status": "pass",
+            "skipped_lightweight": True,
+            "requirements_checked": 0,
+            "missing_requirements": [],
+            "stub_requirements": [],
+            "reasons": [],
+            "next_actions": [],
+        }
+
+    # Gather explicit requirements from task metadata, report manifest/plan, and rule provenance
+    req_by_id: dict[str, dict[str, Any]] = {}
+
+    def _add_req(raw_r: Any) -> None:
+        if isinstance(raw_r, str) and raw_r.strip():
+            rid = raw_r.strip()
+            req_by_id.setdefault(rid, {"id": rid})
+        elif isinstance(raw_r, dict) and isinstance(raw_r.get("id"), str) and raw_r["id"].strip():
+            rid = raw_r["id"].strip()
+            merged = {**req_by_id.get(rid, {}), **raw_r, "id": rid}
+            req_by_id[rid] = merged
+
+    for r in task_obj.get("explicit_requirements") or []:
+        _add_req(r)
+    for r in route.get("explicit_requirements") or []:
+        _add_req(r)
+
+    rep = report
+    if rep is None and isinstance(task_obj.get("last_verification"), dict):
+        lv = task_obj["last_verification"]
+        if lv.get("task_id") == task_obj.get("task_id") and lv.get("evidence"):
+            rep = {
+                "evidence": lv.get("evidence") or [],
+                "decision": {"assurance": lv.get("assurance") or {}},
+                "plan": {},
+            }
+
+    if isinstance(rep, dict):
+        ass_plan = (rep.get("plan") or {}).get("assurance") or {}
+        for r in ass_plan.get("requirement_specs") or ass_plan.get("requirements") or []:
+            _add_req(r)
+            if isinstance(r, dict) and isinstance(r.get("intent_ref"), str):
+                ref = r["intent_ref"]
+                if ref != r["id"] and any(
+                    item.get("id") == ref
+                    for item in task_obj.get("explicit_requirements", [])
+                    if isinstance(item, dict)
+                ):
+                    req_by_id[ref]["binding"] = r["id"]
+
+    if not req_by_id:
+        return {
+            "schema": "indraloom.requirement_coverage/v1",
+            "task_id": task_obj.get("task_id", task_id),
+            "status": "pass",
+            "skipped_lightweight": False,
+            "requirements_checked": 0,
+            "missing_requirements": [],
+            "stub_requirements": [],
+            "reasons": [],
+            "next_actions": [],
+        }
+
+    ev_list = [e for e in ((rep or {}).get("evidence") or []) if isinstance(e, dict) and e.get("id")]
+    passing_ev = [e for e in ev_list if e.get("status") == "pass"]
+    ass_plan_obs = list(
+        (((rep or {}).get("plan") or {}).get("assurance") or {}).get("obligations") or []
+    ) + list((((rep or {}).get("plan") or {}).get("assurance") or {}).get("assessed_obligations") or [])
+    ass_dec_obs = {
+        str(o.get("id")): o
+        for o in ((((rep or {}).get("decision") or {}).get("assurance") or {}).get("obligations") or [])
+        if isinstance(o, dict) and o.get("id")
+    }
+
+    missing_reqs: list[str] = []
+    stub_reqs: list[str] = []
+    reasons: list[str] = []
+    next_actions: list[str] = []
+
+    for rid, req in sorted(req_by_id.items()):
+        bound = req_by_id.get(req.get("binding"), {})
+        is_write = _is_write_requirement(req) or _is_write_requirement(bound)
+        identifiers = {rid, bound.get("id", rid)}
+        req = {**req, **bound}
+        req_checks = {str(c) for c in (req.get("checks") or []) if isinstance(c, str) and c.strip()}
+        req_obls = {str(o) for o in (req.get("obligations") or []) if isinstance(o, str) and o.strip()}
+        for pob in ass_plan_obs:
+            if isinstance(pob, dict) and pob.get("requirement_id") in identifiers and pob.get("id"):
+                req_obls.add(str(pob["id"]))
+                for c in pob.get("checks") or []:
+                    if isinstance(c, str) and c.strip():
+                        req_checks.add(c.strip())
+
+        matched_ev: list[dict[str, Any]] = []
+        for ev in passing_ev:
+            eid = str(ev["id"])
+            det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            cov_tokens = (
+                {str(x) for x in (det.get("covers") or []) if isinstance(x, str)}
+                | {str(x) for x in (det.get("requirements") or []) if isinstance(x, str)}
+                | {str(x) for x in (det.get("witnesses") or []) if isinstance(x, str)}
+                | {str(x) for x in (ev.get("covers") or []) if isinstance(x, str)}
+            )
+            if eid in req_checks or identifiers.intersection(cov_tokens):
+                matched_ev.append(ev)
+
+        if not matched_ev and req_obls and not is_write:
+            for oid in req_obls:
+                orow = ass_dec_obs.get(oid)
+                if orow and orow.get("status") == "pass":
+                    # Synthesize virtual evidence match from passing bound checks
+                    matched_ev.append({"id": oid, "kind": "obligation", "status": "pass", "details": {}})
+
+        if not matched_ev:
+            missing_reqs.append(rid)
+            reasons.append(f"missing_requirement_coverage:{rid}")
+            next_actions.append(f"Bind and verify coverage check for requirement {rid!r}.")
+            continue
+
+        if is_write and all(_is_stub_or_readonly_evidence(ev) for ev in matched_ev):
+            stub_reqs.append(rid)
+            reasons.append(f"stub_or_readonly_coverage:{rid}")
+            next_actions.append(
+                f"Replace GET-only/demo-only stub coverage for write requirement {rid!r} with real state-mutating verification."
+            )
+
+    ok = not missing_reqs and not stub_reqs
+    return {
+        "schema": "indraloom.requirement_coverage/v1",
+        "task_id": task_obj.get("task_id", task_id),
+        "status": "pass" if ok else ("fail" if stub_reqs else "inconclusive"),
+        "skipped_lightweight": False,
+        "requirements_checked": len(req_by_id),
+        "missing_requirements": missing_reqs,
+        "stub_requirements": stub_reqs,
+        "reasons": reasons,
+        "next_actions": next_actions,
     }
 
 
@@ -852,7 +1084,9 @@ def finish_task(
                 "evidence_digests": dict(ev.get("_evidence_digests") or {}),
                 "decision_refs": dec_refs,
                 "approvals": approvals,
-                "auto_approved_stages": [a for a in approvals if a["basis"].startswith("delegation:")],
+                "auto_approved_stages": [
+                    a for a in approvals if a["basis"].startswith(("delegation:", "conversational:"))
+                ],
                 "reviews": reviews,
                 "open_review_findings": list(ev.get("open_review_findings") or []),
                 "review_summary": (ev.get("review_gate") or {}).get("records", {}),
@@ -925,9 +1159,23 @@ def finish_task(
         ev = evaluate_completion(root_res, task_id, report=report, release_requested=release_requested)
 
     assert ev is not None
+    if (
+        ev["completion"] == "pending_user"
+        or ev.get("workflow_status") == "blocked"
+        or any(
+            r.startswith(("rebind_required:", "awaiting_user_decision:", "repair_budget_exhausted"))
+            for r in ev.get("reasons") or []
+        )
+    ):
+        verdict_label = "BLOCKED"
+    elif ev.get("status") == "fail":
+        verdict_label = "FAILED"
+    else:
+        verdict_label = "INCOMPLETE"
     return {
         "status": ev["status"],
         "exit_code": ev["exit_code"],
+        "verdict_label": verdict_label,
         "completion": ev["completion"],
         "workflow_completion": ev["workflow_completion"],
         "technical_verdict": ev["technical_verdict"],
@@ -939,7 +1187,9 @@ def finish_task(
         "open_review_findings": ev.get("open_review_findings", []),
         "reasons": ev["reasons"],
         "missing": ev["missing"],
+        "staleness_report": ev.get("staleness_report"),
         "next": ev["next"],
+        "next_steps": list(ev.get("next") or []),
         "receipt": None,
         "receipt_ref": None,
     }
@@ -1105,12 +1355,6 @@ def audit_completion_receipt(
     stage_by_id = {st["id"]: st for st in task.get("route", {}).get("stages", [])}
     for sid, exp_dig in stage_digests.items():
         cp_rec = load_stage_checkpoint(root_res, rec["task_id"], sid)
-        if (
-            cp_rec
-            and cp_rec.get("review_level") == "self_review"
-            and task.get("route", {}).get("review_policy", {}).get("independent_required")
-        ):
-            raise ValueError("Self-review cannot satisfy an independent review requirement")
         st_spec = stage_by_id.get(sid, {})
         st_role = _stage_role(st_spec) if st_spec else ""
         if cp_rec is not None:
@@ -1138,6 +1382,18 @@ def audit_completion_receipt(
 
     # Verify decision_refs validity and no open blocking questions
     decs = {d["decision_id"]: d for d in list_decisions(root_res, rec["task_id"])}
+    if (
+        release_requested
+        or expected_scope == "release_ready"
+        or rec.get("scope") == "release_ready"
+        or not conversational_allowed(task)
+    ) and (
+        any(str(a.get("basis")).startswith("conversational:") for a in rec.get("approvals", []))
+        or any(
+            decs.get(ref, {}).get("trust_level") == "conversational" for ref in rec.get("decision_refs", [])
+        )
+    ):
+        raise ValueError("conversational_approval_requires_confirmation")
     for dref in rec.get("decision_refs") or []:
         if dref not in decs or decs[dref].get("validity") != "valid":
             raise ValueError(f"Completion receipt references invalid/superseded decision {dref!r}")
@@ -1167,7 +1423,14 @@ def audit_completion_receipt(
 
     # Verify evidence_digests against fresh verification evidence
     if task.get("route", {}).get("verification_applicability") == "required":
-        t_verdict, _, _, cur_ev_digests = _evaluate_verify_report(root_res, task)
+        t_verdict, audited_report, _, cur_ev_digests = _evaluate_verify_report(root_res, task)
+        if (
+            evaluate_requirement_coverage(root_res, rec["task_id"], task=task, report=audited_report)[
+                "status"
+            ]
+            != "pass"
+        ):
+            raise ValueError("Receipt lacks verified requirement coverage")
         if t_verdict != "pass" or rec.get("evidence_digests") != cur_ev_digests:
             raise ValueError("Completion receipt evidence_digests mismatch or verification no longer passing")
 

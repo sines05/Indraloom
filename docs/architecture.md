@@ -33,3 +33,7 @@ MCP ────────── 12 read-only tools (assess, catalog, doctor, 
 ## Upstream attribution
 
 Indraloom vendors MIT-licensed utilities from [gstack](https://github.com/garrytan/gstack) (`src/indraloom/vendor/gstack`) and [VStack](https://github.com/hao-ai-lab/vstack) (`src/indraloom/vendor/vstack`), and draws architectural ideas from Superpowers, Spec Kit, Matt Pocock Skills, GSD, ECC, SDLC Harness, Trail of Bits Skills, and Liquid Spec. This is an architectural crosswalk, not a claim of feature parity.
+
+## v2.4 Adaptive Verification Layer
+
+Indraloom v2.4 preserves the unified runtime while pairing strict evidence contracts with agent-adaptive guidance (`native`, `assisted`, `guided`, auto-escalating only when level is omitted), atomic `--batch` stage submission, declared `custom:*` method recognition, cross-action interaction synthesis, semantic claim-targeted mutation (`oracle_insufficient`), persistent cross-diff review findings (`findings.json` with `reopened`), requirement coverage checks, and grouped recovery waves (`staleness_report`). See [docs/v24-adaptive-verification.md](v24-adaptive-verification.md) for schemas and honest proof boundaries.

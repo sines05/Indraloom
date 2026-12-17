@@ -212,7 +212,7 @@ def capability_matrix() -> list[dict]:
         },
         {
             "capability": "mutation",
-            "adapters": ["python_mutation", "mutation"],
+            "adapters": ["python_mutation", "mutation", "semantic_mutation"],
             "tools": ["python3 (stdlib tokenize)", "project test runner (pytest/unittest/vitest/stryker)"],
             "pinned_version": ">=3.11",
             "supported_os": ["linux", "macos", "windows"],
@@ -364,6 +364,8 @@ def capability_matrix() -> list[dict]:
             "adapters": [
                 "alignment",
                 "differential",
+                "history",
+                "custom",
                 "golden",
                 "metamorphic",
                 "calibration",

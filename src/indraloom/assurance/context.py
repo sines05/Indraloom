@@ -290,6 +290,8 @@ def verify_compiled_plan(
         changed=changed_override,
         task=str(expected_task),
         profile=str(expected_profile),
+        # Ad-hoc models may add actions. Exclusions must come from the pinned manifest.
+        action_model=(compiled_plan.get("interaction_inputs") or {}).get("action_model"),
     )
     if compiled_plan.get("digest") != fresh["digest"]:
         raise ValueError("Compiled plan digest mismatch against recomputed context")

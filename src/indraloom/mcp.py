@@ -72,7 +72,7 @@ _TOOLS = {
             "task_next",
             "Read-only bounded next-step SDLC handoff packet for a task session.",
             [],
-            ["task_id", "level"],
+            ["task_id", "level", "cursor"],
         ),
         (
             "integration_status",
@@ -351,9 +351,15 @@ def _call(root: Path, name: str, args: dict):
             "questions": list_questions(root, task["task_id"], include_closed=True),
         }
     if name == "task_next":
-        from .handoff import task_handoff
+        from .handoff import resolve_next_guidance
 
-        return task_handoff(root, args.get("task_id"), level=args.get("level"))
+        return resolve_next_guidance(
+            root,
+            task_id=args.get("task_id"),
+            level=args.get("level"),
+            cursor=args.get("cursor"),
+            require_task=True,
+        )
     if name == "integration_status":
         from .installer import integration_audit, integration_status
 
@@ -365,9 +371,12 @@ def _call(root: Path, name: str, args: dict):
         }
     if name == "obligations":
         from .assurance.compiler import compile_assurance_plan
+        from .handoff import resolve_next_guidance
 
         compiled = compile_assurance_plan(root)
-        return {
+        eval_summary = _build_eval_summary_readonly(root, compiled)
+        latest_rep = _latest_report_readonly(root)
+        out = {
             "read_only": True,
             "source": compiled["source"],
             "mode": compiled["mode"],
@@ -384,8 +393,12 @@ def _call(root: Path, name: str, args: dict):
             "manifest_obligation_ids": compiled["manifest_obligation_ids"],
             "unbound_required_obligations": compiled["unbound_required_obligations"],
             "binding_plan": compiled["binding_plan"],
-            "evaluation_summary": _build_eval_summary_readonly(root, compiled),
+            "evaluation_summary": eval_summary,
         }
+        rep_status = ((latest_rep or {}).get("decision") or {}).get("status")
+        if compiled.get("unbound_required_obligations") or rep_status in ("fail", "inconclusive"):
+            out["guidance"] = resolve_next_guidance(root, report=latest_rep, require_task=False)
+        return out
     from .assurance.compiler import compile_assurance_plan
     from .assurance.evidence_types import trace_claim_graph
     from .core import explain as core_explain, plan
@@ -416,16 +429,25 @@ def _call(root: Path, name: str, args: dict):
         except ValueError:
             exp = None
         if binding_plan is not None:
+            from .handoff import resolve_next_guidance
+
             tr = trace_claim_graph(latest_rep, q, binding_plan=binding_plan)
             binding_entries = _matching_binding_entries(binding_plan, q)
+            rep_status = ((latest_rep or {}).get("decision") or {}).get("status")
+            needs_guidance = rep_status in ("fail", "inconclusive") or (
+                isinstance(exp, dict) and exp.get("status") in ("fail", "inconclusive")
+            )
             if exp is not None:
-                return {
+                res = {
                     **exp,
                     "read_only": True,
                     "claim_trace": tr,
                     "binding_plan": binding_plan,
                     "binding_entries": binding_entries,
                 }
+                if needs_guidance:
+                    res["guidance"] = resolve_next_guidance(root, report=latest_rep, require_task=False)
+                return res
             if (
                 tr["obligations"]
                 or tr["requirements"]
@@ -433,7 +455,7 @@ def _call(root: Path, name: str, args: dict):
                 or tr["evidence"]
                 or binding_entries
             ):
-                return {
+                res = {
                     "id": q,
                     "read_only": True,
                     "run": latest_rep.get("run"),
@@ -442,6 +464,9 @@ def _call(root: Path, name: str, args: dict):
                     "binding_plan": binding_plan,
                     "binding_entries": binding_entries,
                 }
+                if needs_guidance:
+                    res["guidance"] = resolve_next_guidance(root, report=latest_rep, require_task=False)
+                return res
         elif exp is not None:
             return exp
 

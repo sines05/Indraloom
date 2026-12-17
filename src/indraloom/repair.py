@@ -648,7 +648,7 @@ def _attempt_repair_step_unlocked(
         fp_c, _, tot_c, eff_el, eff_co, _, _ = _compute_repair_budget_metrics(
             updated, failure_fingerprint=failure_fingerprint, now_utc=now_dt
         )
-        return {
+        out_blk: dict[str, Any] = {
             **verdict,
             "fingerprint_attempts": fp_c,
             "remaining_fingerprint_attempts": max(0, max_attempts_per_fingerprint - fp_c),
@@ -663,6 +663,13 @@ def _attempt_repair_step_unlocked(
             "task": updated,
             "attempt_id": (updated.get("repair_budget_state") or {}).get("last_attempt_id"),
         }
+        if verdict["blocked_reason"] == "no_progress_identical_retry":
+            out_blk["identical_retry_no_change"] = True
+            out_blk["recommendation"] = (
+                "Identical retry blocked (unchanged failure_fingerprint, input_digest, env_digest). "
+                "Modify implementation or environment before re-verifying, or escalate."
+            )
+        return out_blk
 
     lease_exp = None
     if phase == "started" and lease_ttl_seconds is not None and lease_ttl_seconds > 0:
@@ -1183,7 +1190,16 @@ def build_repair_work_items(
         )
 
     # 6. Stale / missing checkpoints & authority gaps
-    for sid in task.get("stale_checkpoints") or []:
+    stale_ids_raw = list(task.get("stale_checkpoints") or [])
+    stale_rep = None
+    if stale_ids_raw:
+        from .checkpoints import check_checkpoints_freshness
+
+        stale_rep = check_checkpoints_freshness(root_res, task_id, persist_invalidation=False).get(
+            "staleness_report"
+        )
+    for sid in stale_ids_raw:
+        extra_stale = {"staleness_report": stale_rep} if stale_rep is not None else {}
         _add_item(
             work_item_id=f"wi-stale-{sid}",
             reason_code="stale_checkpoint",
@@ -1202,6 +1218,7 @@ def build_repair_work_items(
                 "total_max": max_total_repair_attempts,
             },
             unlocks_count=max(1, _downstream_stage_count(stages, sid)),
+            **extra_stale,
         )
 
     # 7. Open blocking review findings -> agent repair work (never a wait for a human)
@@ -1410,7 +1427,10 @@ def build_repair_work_items(
             continue
         is_review = st.get("step") == "review" or st.get("capability") in ("review.diff", "design.review")
         is_approval = bool(st.get("approval"))
-        if is_approval and delegation_covering(task, st, require_verified=True) is not None:
+        if (
+            is_approval
+            and delegation_covering(task, st, require_verified=True, allow_conversational=True) is not None
+        ):
             is_approval = False
         if is_review and review_mode != "human":
             is_review = False
@@ -1465,31 +1485,32 @@ def build_repair_work_items(
 
     built: list[dict[str, Any]] = []
     for prio, item in enumerate(raw_items, 1):
-        built.append(
-            build_work_item(
-                work_item_id=item["work_item_id"],
-                task_id=task_id,
-                attempt=attempt,
-                reason_code=item["reason_code"],
-                failure_fingerprint=item["failure_fingerprint"],
-                source=item["source"],
-                blocker=item["blocker"],
-                stage=item["stage"],
-                required_authority=item["required_authority"],
-                next_action=item["next_action"],
-                command=item["command"],
-                exit_criteria=item["exit_criteria"],
-                budget=item["budget"],
-                unlocks_count=item["unlocks_count"],
-                priority=prio,
-                failure_classification=item.get("failure_classification"),
-                evidence=item.get("evidence"),
-                required_permissions=item.get("required_permissions"),
-                targeted_command=item.get("targeted_command"),
-                check_id=item.get("check_id"),
-                active_lease=item.get("active_lease"),
-            )
+        wi_built = build_work_item(
+            work_item_id=item["work_item_id"],
+            task_id=task_id,
+            attempt=attempt,
+            reason_code=item["reason_code"],
+            failure_fingerprint=item["failure_fingerprint"],
+            source=item["source"],
+            blocker=item["blocker"],
+            stage=item["stage"],
+            required_authority=item["required_authority"],
+            next_action=item["next_action"],
+            command=item["command"],
+            exit_criteria=item["exit_criteria"],
+            budget=item["budget"],
+            unlocks_count=item["unlocks_count"],
+            priority=prio,
+            failure_classification=item.get("failure_classification"),
+            evidence=item.get("evidence"),
+            required_permissions=item.get("required_permissions"),
+            targeted_command=item.get("targeted_command"),
+            check_id=item.get("check_id"),
+            active_lease=item.get("active_lease"),
         )
+        if item.get("staleness_report") is not None:
+            wi_built["staleness_report"] = item["staleness_report"]
+        built.append(wi_built)
     return built
 
 
@@ -1657,7 +1678,7 @@ def start_repair_attempt(
     else:
         status = "inconclusive"
         next_steps = [str(res.get("blocked_reason") or "Repair blocked")]
-    return {
+    step_out = {
         "schema": "indraloom.repair_step/v1",
         "status": status,
         "allowed": res["allowed"],
@@ -1687,6 +1708,11 @@ def start_repair_attempt(
         "work_items": updated_items,
         "next_steps": next_steps,
     }
+    if res.get("identical_retry_no_change"):
+        step_out["identical_retry_no_change"] = True
+    if res.get("recommendation"):
+        step_out["recommendation"] = res["recommendation"]
+    return step_out
 
 
 def complete_repair_attempt(

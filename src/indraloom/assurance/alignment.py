@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 from collections import Counter
 from collections.abc import Callable
+from fractions import Fraction
+import functools
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import textwrap
 from typing import Any
 
 from ..process import execute
@@ -998,4 +1003,381 @@ def run_proof_pinned_alignment(
         "build_provenance_verified": provenance_verified,
         "provenance_statement_digest": provenance_digest,
         "provenance_trust_model": provenance_trust_model,
+    }
+
+
+def _unwrap_callable(fn: Any) -> Any:
+    seen: set[int] = set()
+    cur = fn
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, functools.partial):
+            cur = cur.func
+        elif hasattr(cur, "__wrapped__"):
+            cur = cur.__wrapped__
+        else:
+            break
+    return cur
+
+
+def _normalized_func_ast(fn: Callable[..., Any]) -> str | None:
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError, IndentationError):
+        return None
+    if not tree.body:
+        return None
+    node = tree.body[0]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        node.name = "_fn"
+        # Strip docstring if first statement is a constant string
+        if (
+            node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            node.body = node.body[1:]
+    return ast.dump(tree, annotate_fields=True)
+
+
+def _extract_direct_delegate(fn: Callable[..., Any]) -> Callable[..., Any] | None:
+    """Return target callable when fn is a trivial one-call wrapper (e.g. `return helper(...)`)."""
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError, IndentationError):
+        return None
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    body = [
+        stmt
+        for stmt in tree.body[0].body
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+    ]
+    if len(body) != 1:
+        return None
+    stmt = body[0]
+    expr = (
+        stmt.value if isinstance(stmt, ast.Return) else (stmt.value if isinstance(stmt, ast.Expr) else None)
+    )
+    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name):
+        return None
+    target_name = expr.func.id
+    try:
+        cv = inspect.getclosurevars(fn)
+    except TypeError:
+        return None
+    for scope in (cv.nonlocals, cv.globals):
+        if target_name in scope and callable(scope[target_name]):
+            return _unwrap_callable(scope[target_name])
+    return None
+
+
+def _closure_callables(fn: Callable[..., Any]) -> list[Any]:
+    try:
+        cv = inspect.getclosurevars(fn)
+    except TypeError:
+        return []
+    out: list[Any] = []
+    for scope in (cv.nonlocals, cv.globals):
+        for val in scope.values():
+            if callable(val):
+                out.append(_unwrap_callable(val))
+    return out
+
+
+def _normalize_argv_paths(root: Path, argv: list[str]) -> list[str]:
+    norm: list[str] = []
+    for arg in argv:
+        p = Path(arg)
+        cand = p if p.is_absolute() else (root / p)
+        if cand.exists():
+            norm.append(str(cand.resolve()))
+        else:
+            norm.append(arg)
+    return norm
+
+
+def _exact_values_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, Fraction)) and isinstance(b, (int, Fraction)):
+        return Fraction(a) == Fraction(b)
+    if isinstance(a, float) or isinstance(b, float):
+        return type(a) is type(b) and a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a) == set(b) and all(_exact_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_exact_values_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _invoke_target(
+    target: Callable[..., Any] | list[str],
+    case_input: Any,
+    *,
+    root: Path,
+    out: Path,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    if callable(target):
+        try:
+            res = target(case_input)
+            if isinstance(res, dict):
+                return {"raised": False, "payload": res}
+            return {"raised": False, "payload": {"return_value": res}}
+        except Exception as exc:
+            return {
+                "raised": True,
+                "payload": {"rejected": True, "error_class": type(exc).__name__, "error": str(exc)},
+            }
+    if isinstance(target, list):
+        out.mkdir(parents=True, exist_ok=True)
+        proc = execute(
+            target,
+            root,
+            out,
+            timeout=timeout,
+            stdin=json.dumps(case_input, sort_keys=True, default=str),
+        )
+        if proc.get("timed_out") or proc.get("error") or proc.get("truncated"):
+            return {"infra_error": True, "error": proc.get("error") or "runner_error"}
+        stdout = (proc.get("stdout") or "").strip()
+        if proc.get("code") != 0:
+            return {"infra_error": True, "error": "runner_nonzero_exit"}
+        try:
+            parsed = loads_strict(stdout)
+            if isinstance(parsed, dict):
+                return {"raised": False, "payload": parsed}
+            return {"raised": False, "payload": {"return_value": parsed}}
+        except (ValueError, UnicodeDecodeError) as exc:
+            return {"infra_error": True, "error": f"invalid_json:{exc}"}
+    raise ValueError("Target must be callable or command argv list")
+
+
+def verify_reference_independence(
+    *,
+    reference: Any = None,
+    candidate: Any = None,
+    reference_source: str | Path | None = None,
+    candidate_source: str | Path | None = None,
+    reference_argv: list[str] | None = None,
+    candidate_argv: list[str] | None = None,
+    reference_closure: dict[str, str] | list[str] | None = None,
+    candidate_closure: dict[str, str] | list[str] | None = None,
+    reference_digest: str | None = None,
+    candidate_digest: str | None = None,
+    root: Path | None = None,
+    distinguishing_mutant: Callable[..., Any] | list[str] | None = None,
+    mutant_cases: list[Any] | None = None,
+    comparator: Callable[[Any, Any], bool] | None = None,
+    require_mutant: bool = False,
+    conservation_only: bool = False,
+    self_calling: bool = False,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Check observable reference/candidate independence and optional distinguishing-mutant detection.
+
+    Never claims absolute mathematical proof of semantic independence; reports bounded
+    evidence via `independence_claim` ("observed_closure_and_mutant" or "observed_closure_only").
+    """
+    eff_root = (root or Path.cwd()).resolve()
+    reasons: list[str] = []
+
+    def _reject(reason_detail: str) -> dict[str, Any]:
+        return {
+            "status": "fail",
+            "independent": False,
+            "same_implementation": True,
+            "reason": "same_implementation_rejected",
+            "detail": reason_detail,
+            "reasons": [*reasons, reason_detail],
+            "mutant_distinguished": False,
+            "independence_claim": "observed_closure_only",
+            "absolute_independence_proved": False,
+        }
+
+    if conservation_only:
+        return _reject("conservation_only_not_differential")
+    if self_calling:
+        return _reject("self_calling_reference")
+
+    ref_argv = (
+        reference_argv if reference_argv is not None else (reference if isinstance(reference, list) else None)
+    )
+    cand_argv = (
+        candidate_argv if candidate_argv is not None else (candidate if isinstance(candidate, list) else None)
+    )
+
+    if callable(reference) and callable(candidate):
+        ref_u = _unwrap_callable(reference)
+        cand_u = _unwrap_callable(candidate)
+        if reference is candidate or ref_u is cand_u:
+            return _reject("identical_callable_object")
+        ref_code = getattr(ref_u, "__code__", None)
+        cand_code = getattr(cand_u, "__code__", None)
+        if ref_code is not None and ref_code is cand_code:
+            return _reject("identical_code_object")
+        if ref_u in _closure_callables(cand_u) or cand_u in _closure_callables(ref_u):
+            return _reject("cross_calling_reference_candidate")
+        ref_del = _extract_direct_delegate(ref_u)
+        cand_del = _extract_direct_delegate(cand_u)
+        if ref_del is not None and (ref_del is cand_u or ref_del is cand_del):
+            return _reject("shared_delegated_helper")
+        if cand_del is not None and cand_del is ref_u:
+            return _reject("shared_delegated_helper")
+        ref_ast = _normalized_func_ast(ref_u)
+        cand_ast = _normalized_func_ast(cand_u)
+        if ref_ast is not None and cand_ast is not None and ref_ast == cand_ast:
+            ref_cl = getattr(ref_u, "__closure__", None)
+            cand_cl = getattr(cand_u, "__closure__", None)
+            ref_defs = getattr(ref_u, "__defaults__", None)
+            cand_defs = getattr(cand_u, "__defaults__", None)
+            if ref_cl is None and cand_cl is None and ref_defs == cand_defs:
+                return _reject("identical_callable_ast")
+
+    if ref_argv is not None and cand_argv is not None:
+        if _normalize_argv_paths(eff_root, ref_argv) == _normalize_argv_paths(eff_root, cand_argv):
+            return _reject("identical_command_argv")
+        ref_h = _hash_argv_scripts(eff_root, ref_argv)
+        cand_h = _hash_argv_scripts(eff_root, cand_argv)
+        if ref_h and cand_h and set(ref_h.values()) == set(cand_h.values()):
+            return _reject("identical_command_script_digest")
+
+    if reference_source is not None and candidate_source is not None:
+        if isinstance(reference_source, Path) or (
+            isinstance(reference_source, str) and (eff_root / reference_source).is_file()
+        ):
+            rp = (
+                reference_source.resolve()
+                if isinstance(reference_source, Path)
+                else (eff_root / reference_source).resolve()
+            )
+            cp = (
+                candidate_source.resolve()
+                if isinstance(candidate_source, Path)
+                else (eff_root / str(candidate_source)).resolve()
+            )
+            if rp == cp:
+                return _reject("identical_source_path")
+            if (
+                rp.is_file()
+                and cp.is_file()
+                and hashlib.sha256(rp.read_bytes()).hexdigest() == hashlib.sha256(cp.read_bytes()).hexdigest()
+            ):
+                return _reject("identical_source_file_digest")
+        elif isinstance(reference_source, str) and isinstance(candidate_source, str):
+            if reference_source.strip() and reference_source.strip() == candidate_source.strip():
+                return _reject("identical_source_text")
+
+    if reference_closure is not None and candidate_closure is not None:
+        from ..formal import hash_file_closure
+
+        r_clos = (
+            hash_file_closure(eff_root, reference_closure)["closure_sha256"]
+            if isinstance(reference_closure, list)
+            else reference_closure
+        )
+        c_clos = (
+            hash_file_closure(eff_root, candidate_closure)["closure_sha256"]
+            if isinstance(candidate_closure, list)
+            else candidate_closure
+        )
+        if r_clos and c_clos and r_clos == c_clos:
+            return _reject("identical_file_closure")
+
+    if reference_digest and candidate_digest and reference_digest == candidate_digest:
+        return _reject("identical_implementation_digest")
+
+    mutant_distinguished = False
+    mutant_witness: dict[str, Any] | None = None
+    if distinguishing_mutant is not None:
+        cases_to_run = list(mutant_cases or [])
+        if not cases_to_run or reference is None:
+            return {
+                "status": "inconclusive",
+                "independent": False,
+                "same_implementation": False,
+                "reason": "missing_mutant_cases_or_reference",
+                "mutant_distinguished": False,
+                "independence_claim": "observed_closure_only",
+                "absolute_independence_proved": False,
+            }
+        with tempfile.TemporaryDirectory(prefix="indraloom-indep-mut-") as tmp_dir:
+            tmp_out = Path(tmp_dir)
+            for idx, m_case in enumerate(cases_to_run):
+                case_in = (
+                    m_case.get("input", m_case) if isinstance(m_case, dict) and "input" in m_case else m_case
+                )
+                r_res = _invoke_target(
+                    reference, case_in, root=eff_root, out=tmp_out / f"r-{idx}", timeout=timeout
+                )
+                m_res = _invoke_target(
+                    distinguishing_mutant, case_in, root=eff_root, out=tmp_out / f"m-{idx}", timeout=timeout
+                )
+                if r_res.get("infra_error") or m_res.get("infra_error"):
+                    continue
+                r_pay = r_res["payload"]
+                m_pay = m_res["payload"]
+                if comparator is not None:
+                    diverged = not bool(comparator(r_pay, m_pay))
+                else:
+                    diverged = not _exact_values_equal(r_pay, m_pay)
+                if diverged:
+                    mutant_distinguished = True
+                    mutant_witness = {
+                        "case_index": idx,
+                        "input": case_in,
+                        "reference": r_pay,
+                        "mutant": m_pay,
+                    }
+                    break
+        if not mutant_distinguished:
+            return {
+                "status": "fail",
+                "independent": False,
+                "same_implementation": False,
+                "reason": "distinguishing_mutant_survived",
+                "mutant_distinguished": False,
+                "independence_claim": "observed_closure_only",
+                "absolute_independence_proved": False,
+            }
+        return {
+            "status": "pass",
+            "independent": True,
+            "same_implementation": False,
+            "reason": "independence_verified_by_closure_and_mutant",
+            "mutant_distinguished": True,
+            "mutant_witness": mutant_witness,
+            "independence_claim": "observed_closure_and_mutant",
+            "absolute_independence_proved": False,
+        }
+
+    if require_mutant:
+        return {
+            "status": "inconclusive",
+            "independent": False,
+            "same_implementation": False,
+            "reason": "missing_distinguishing_mutant",
+            "mutant_distinguished": False,
+            "independence_claim": "observed_closure_only",
+            "absolute_independence_proved": False,
+        }
+
+    return {
+        "status": "pass",
+        "independent": True,
+        "same_implementation": False,
+        "reason": "observed_closure_independent",
+        "mutant_distinguished": False,
+        "independence_claim": "observed_closure_only",
+        "absolute_independence_proved": False,
     }

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import load as load_config
+from ..storage import external_config_file
 from .assess import assess_risk
 from .context import build_verification_context
 from .evidence_types import (
@@ -184,7 +185,11 @@ def _build_binding_plan(
         canon_oid = canonical_obligation_id(oid)
         fam = OBLIGATION_FAMILIES.get(canon_oid)
         tokens = split_method_tokens(str(ob.get("method", "verify")))
-        compatible_methods = [t for t in tokens if t in METHOD_REGISTRY]
+        compatible_methods = [
+            "custom" if t.startswith("custom:") else t
+            for t in tokens
+            if t in METHOD_REGISTRY or t.startswith("custom:")
+        ]
         allowed_adapters: list[str] = []
         for t in compatible_methods:
             for adp in METHOD_REGISTRY[t]["allowed_adapters"]:
@@ -412,13 +417,23 @@ def compile_assurance_plan(
     spec: dict | list | str | None = None,
     decisions: list[dict] | dict | None = None,
     proposed_policy: dict | None = None,
+    raw_user_prompt: str = "",
+    agent_summary: str = "",
+    risk_declaration: dict | None = None,
+    stack: str = "",
+    intent_rules: dict | list | None = None,
+    action_model: dict | list | None = None,
+    interactions: dict | list | None = None,
+    exclusions: list[dict] | None = None,
+    current_assumptions: list[str] | None = None,
+    current_model_digest: str | None = None,
 ) -> dict:
     """Compile a deterministic, read-only monotone union of manifest and assessed obligations with binding_plan."""
     from ..core import digest
 
     root_res = Path(root).resolve()
     cfg = config
-    if cfg is None and (root_res / "indraloom.toml").is_file():
+    if cfg is None and ((root_res / "indraloom.toml").is_file() or external_config_file(root_res).is_file()):
         cfg = load_config(root_res)
 
     ass_cfg = cfg.get("assurance") if isinstance(cfg, dict) else None
@@ -456,15 +471,31 @@ def compile_assurance_plan(
             config=cfg,
         )
 
+    model_inputs = dict((ass_cfg or {}).get("interaction_inputs") or {})
+    for key, value in (
+        ("action_model", action_model),
+        ("interactions", interactions),
+        ("exclusions", exclusions),
+        ("current_assumptions", current_assumptions),
+        ("current_model_digest", current_model_digest),
+    ):
+        if value is not None:
+            model_inputs[key] = value
     risk = assess_risk(
         root_res,
         changed=ctx["risk_files"],
         base=None,
         task=ctx["task"],
+        raw_user_prompt=raw_user_prompt,
+        agent_summary=agent_summary,
+        stack=stack,
+        risk_declaration=risk_declaration,
         analysis=analysis,
         baseline_obligations=manifest_obligations,
         agent_requests=agent_requests,
         history_obligations=history_obligations,
+        intent_rules=intent_rules,
+        **model_inputs,
     )
 
     compiled_obligations, merge_conflicts, unbound_required_obligations = merge_obligations_monotone(
@@ -568,6 +599,9 @@ def compile_assurance_plan(
         "uncertain_graph": risk["uncertain_graph"],
         "analysis_summary": risk["analysis_summary"],
         "formal_selection": risk["formal_selection"],
+        "discovered_rules": risk.get("discovered_rules", []),
+        "interaction_inputs": model_inputs,
+        "interaction_summary": risk.get("interaction_summary", {}),
         "manifest": manifest,
         "manifest_digest": manifest_digest,
         "approvals_digest": approvals_digest,
@@ -585,6 +619,8 @@ def compile_assurance_plan(
         "effective_policy": effective_policy,
         "proposed_policy": proposed_policy_record,
     }
+    if has_manifest and ass_cfg.get("discovery"):
+        payload["discovery"] = ass_cfg["discovery"]
     if intent is not None or spec is not None:
         eff_intent = intent if intent is not None else (ctx["task"] or "Assurance plan verification")
         decomp = compile_claim_decomposition(eff_intent, spec=spec, decisions=decisions)

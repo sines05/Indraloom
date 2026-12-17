@@ -1,5 +1,6 @@
 """Strict evidence readers for trusted formal tools and project inputs."""
 
+from collections import deque
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from .process import execute
 
@@ -196,14 +198,168 @@ def _command(check, root, out):
     raise ValueError("Unsupported formal tool")
 
 
+def _parse_dot_value(raw_val: str) -> object:
+    val = raw_val.strip()
+    if val == "TRUE":
+        return True
+    if val == "FALSE":
+        return False
+    try:
+        return json.loads(val)
+    except ValueError:
+        return val
+
+
+def _synthesize_dot_traces(
+    states: dict[str, dict],
+    edges: dict[tuple[str, str], list[str]],
+    initial: list[str],
+    actions: dict[str, Any],
+) -> tuple[list[list[str]], int]:
+    """Deterministically synthesize transition-covering traces + >=1 disabled-action boundary probe."""
+    init0 = sorted(initial)[0]
+    # BFS from initial states to compute reachable (src, action) pairs and shortest paths from init0.
+    adj: dict[str, list[tuple[str, str]]] = {}
+    for (src, act), dsts in sorted(edges.items()):
+        for dst in dsts:
+            adj.setdefault(src, []).append((act, dst))
+
+    parent: dict[str, tuple[str, str] | None] = {i: None for i in sorted(initial)}
+    q: deque[str] = deque(sorted(initial))
+    while q:
+        cur = q.popleft()
+        for act, dst in sorted(adj.get(cur, [])):
+            if dst not in parent:
+                parent[dst] = (cur, act)
+                q.append(dst)
+
+    def _path_from_init(node: str) -> list[str]:
+        rev: list[str] = []
+        cur = node
+        while parent.get(cur) is not None:
+            prev, act = parent[cur]  # type: ignore[misc]
+            rev.append(act)
+            cur = prev
+        rev.reverse()
+        return rev
+
+    # Collect all reachable (src, action) pairs sorted deterministically.
+    uncovered: list[tuple[str, str]] = sorted((src, act) for (src, act) in edges if src in parent)
+    uncovered_set = set(uncovered)
+    synthesized: list[list[str]] = []
+    max_walk_len = 24
+
+    while uncovered_set:
+        # Pick the first uncovered edge with shortest path from init0.
+        start_src, start_act = min(
+            uncovered_set, key=lambda pair: (len(_path_from_init(pair[0])), pair[0], pair[1])
+        )
+        walk = _path_from_init(start_src)
+        walk.append(start_act)
+        uncovered_set.remove((start_src, start_act))
+        cur_node = edges[(start_src, start_act)][0]
+
+        while len(walk) < max_walk_len and uncovered_set:
+            # Prefer an uncovered edge directly outgoing from cur_node.
+            direct = sorted((a for (s, a) in uncovered_set if s == cur_node))
+            if direct:
+                nxt_act = direct[0]
+                walk.append(nxt_act)
+                uncovered_set.remove((cur_node, nxt_act))
+                cur_node = edges[(cur_node, nxt_act)][0]
+                continue
+            # Otherwise BFS from cur_node for nearest uncovered edge.
+            sub_parent: dict[str, tuple[str, str] | None] = {cur_node: None}
+            sq: deque[str] = deque([cur_node])
+            found_target: tuple[str, str] | None = None
+            while sq and found_target is None:
+                u = sq.popleft()
+                for act, dst in sorted(adj.get(u, [])):
+                    if (u, act) in uncovered_set:
+                        found_target = (u, act)
+                        break
+                    if dst not in sub_parent:
+                        sub_parent[dst] = (u, act)
+                        sq.append(dst)
+            if found_target is None:
+                break
+            u, act = found_target
+            ext: list[str] = []
+            c = u
+            while sub_parent.get(c) is not None:
+                p_node, p_act = sub_parent[c]  # type: ignore[misc]
+                ext.append(p_act)
+                c = p_node
+            ext.reverse()
+            if len(walk) + len(ext) + 1 > max_walk_len:
+                break
+            walk.extend(ext)
+            walk.append(act)
+            uncovered_set.remove((u, act))
+            cur_node = edges[(u, act)][0]
+
+        synthesized.append(walk)
+
+    # Ensure at least one disabled-action boundary probe for every action that can be disabled.
+    disabled_count = 0
+    probed_disabled_acts: set[str] = set()
+    for tr in synthesized:
+        cur_set = {init0}
+        for act in tr:
+            nxt_set: set[str] = set()
+            any_enabled = False
+            for s in cur_set:
+                if (s, act) in edges:
+                    any_enabled = True
+                    nxt_set.update(edges[(s, act)])
+            if not any_enabled:
+                disabled_count += 1
+                probed_disabled_acts.add(act)
+            else:
+                cur_set = nxt_set
+
+    ordered_nodes = sorted(parent, key=lambda n: (len(_path_from_init(n)), n))
+    for act in sorted(actions):
+        if act in probed_disabled_acts:
+            continue
+        for state_node in ordered_nodes:
+            if (state_node, act) not in edges:
+                probe_walk = _path_from_init(state_node) + [act]
+                synthesized.append(probe_walk)
+                disabled_count += 1
+                probed_disabled_acts.add(act)
+                break
+
+    # Ensure >= 2 distinct traces for nontrivial models (constant-replay protection).
+    if len(actions) >= 2 and len(synthesized) < 2 and synthesized:
+        alt_added = False
+        for act in sorted(actions):
+            if (init0, act) in edges:
+                cand_tr = [act]
+                if cand_tr != synthesized[0]:
+                    synthesized.append(cand_tr)
+                    alt_added = True
+                    break
+        if not alt_added:
+            for act in sorted(actions):
+                cand_tr = [act]
+                if cand_tr != synthesized[0]:
+                    synthesized.append(cand_tr)
+                    break
+
+    return synthesized, disabled_count
+
+
 def _tlc_traces(dot: str, mapping: dict, distinct: int) -> tuple[list, dict]:
-    """Read deterministic scalar states and named actions from TLC's exhaustive DOT dump."""
+    """Read states and action edges (including nondeterminism) from TLC's DOT dump and build replay traces."""
     columns, actions = mapping["state"], mapping["actions"]
     if not columns or not actions or not all(isinstance(v, str) and v for v in columns.values()):
         raise ValueError("Missing replay mapping")
     if len(set(columns.values()) | {"enabled"}) != len(columns) + 1:
         raise ValueError("State columns must be unique and exclude enabled")
-    states, edges, initial = {}, {}, []
+    states: dict[str, dict] = {}
+    edges: dict[tuple[str, str], list[str]] = {}
+    initial: list[str] = []
     for line in dot.splitlines():
         node = re.match(r'^(-?\d+) \[label=("(?:\\.|[^"\\])*")', line)
         if node:
@@ -211,7 +367,8 @@ def _tlc_traces(dot: str, mapping: dict, distinct: int) -> tuple[list, dict]:
             state = {}
             for item in json.loads(raw).splitlines():
                 name, value = item.removeprefix("/\\ ").split(" = ", 1)
-                state[columns[name]] = json.loads({"TRUE": "true", "FALSE": "false"}.get(value, value))
+                if name in columns:
+                    state[columns[name]] = _parse_dot_value(value)
             if len(state) != len(columns):
                 raise ValueError("Incomplete replay state mapping")
             states[key] = state
@@ -224,23 +381,94 @@ def _tlc_traces(dot: str, mapping: dict, distinct: int) -> tuple[list, dict]:
             start, end, action = edge.groups()
             if start == end and action == "Next":
                 continue  # Explicit stutter
-            if edges.setdefault((start, action), end) != end:
-                raise ValueError("Non-deterministic replay action")
-    if len(initial) != 1 or len(states) != distinct or {a for _, a in edges} != set(actions):
+            targets = edges.setdefault((start, action), [])
+            if end not in targets:
+                targets.append(end)
+    if not initial or len(states) != distinct or {a for _, a in edges} != set(actions):
         raise ValueError("Incomplete TLC state or action coverage")
-    traces, enabled_actions = [], set()
-    for path in mapping["traces"]:
+
+    raw_traces = mapping.get("traces")
+    auto_synthesized = raw_traces is None or raw_traces == "auto"
+    if auto_synthesized:
+        trace_paths, _ = _synthesize_dot_traces(states, edges, initial, actions)
+        trace_source = "auto_synthesized_from_dot"
+    else:
+        trace_paths = raw_traces
+        trace_source = "explicit_mapping"
+
+    if not isinstance(trace_paths, list) or not trace_paths:
+        raise ValueError("Empty replay traces")
+
+    traces: list[list[dict]] = []
+    enabled_actions: set[str] = set()
+    for raw_entry in trace_paths:
+        if isinstance(raw_entry, dict):
+            path = raw_entry.get("steps") or raw_entry.get("actions")
+            trace_kind = str(raw_entry.get("trace_kind") or "successful_walk")
+        else:
+            path = raw_entry
+            trace_kind = "successful_walk"
         if not isinstance(path, list) or not path:
             raise ValueError("Empty replay path")
-        current = initial[0]
-        steps = []
-        for action in path:
-            enabled = (current, action) in edges
-            if enabled:
-                current = edges[current, action]
-                enabled_actions.add(action)
-            steps.append({"action": action, "expected_state": {**states[current], "enabled": enabled}})
+
+        frontier = sorted(initial)
+        steps: list[dict] = []
+        for s_idx, action in enumerate(path):
+            if action not in actions:
+                raise ValueError(f"Unmapped replay action: {action!r}")
+            cand_transitions: list[dict] = []
+            next_frontier: list[str] = []
+            seen_next: set[str] = set()
+            any_enabled = False
+            for src in frontier:
+                if (src, action) in edges:
+                    any_enabled = True
+                    enabled_actions.add(action)
+                    for dst in edges[(src, action)]:
+                        cand_transitions.append(
+                            {
+                                "from_id": src,
+                                "to_id": dst,
+                                "enabled": True,
+                                "expected_state": {**states[dst], "enabled": True},
+                            }
+                        )
+                        if dst not in seen_next:
+                            seen_next.add(dst)
+                            next_frontier.append(dst)
+                else:
+                    cand_transitions.append(
+                        {
+                            "from_id": src,
+                            "to_id": src,
+                            "enabled": False,
+                            "expected_state": {**states[src], "enabled": False},
+                        }
+                    )
+                    if src not in seen_next:
+                        seen_next.add(src)
+                        next_frontier.append(src)
+            if any_enabled:
+                # Prefer enabled targets for static fallback display while keeping full candidate_transitions
+                enabled_next = [t["to_id"] for t in cand_transitions if t["enabled"]]
+                frontier = list(dict.fromkeys(enabled_next))
+            else:
+                frontier = next_frontier
+
+            primary_exp = cand_transitions[0]["expected_state"]
+            step_rec: dict[str, Any] = {
+                "action": action,
+                "expected_state": primary_exp,
+                "candidate_transitions": cand_transitions,
+                "trace_kind": trace_kind,
+                "trace_source": trace_source,
+            }
+            if s_idx == 0:
+                step_rec["initial_state"] = dict(states[sorted(initial)[0]])
+                step_rec["initial_node_ids"] = sorted(initial)
+            steps.append(step_rec)
         traces.append(steps)
+
     if enabled_actions != set(actions):
         raise ValueError("Not every mapped action exercised while enabled")
     return traces, {key: value["api"] for key, value in actions.items()}
@@ -248,11 +476,23 @@ def _tlc_traces(dot: str, mapping: dict, distinct: int) -> tuple[list, dict]:
 
 def _replay_tlc(check, root, out, env, graph, details):
     mapping = json.loads(_file(check, "replay", root, ".json").read_text(encoding="utf-8"))
-    traces, action_map = _tlc_traces(graph.read_text(encoding="utf-8"), mapping, details["distinct"])
+    dot_text = graph.read_text(encoding="utf-8")
+    traces, action_map = _tlc_traces(dot_text, mapping, details["distinct"])
+    total_model_edges = sum(
+        1 for ln in dot_text.splitlines() if "->" in ln and not re.match(r'^(-?\d+) -> \1 \[label="Next"', ln)
+    )
 
     def run_steps(steps):
-        # Never send the oracle's expected state or enabledness to the implementation.
-        inputs = [mapping["actions"][s["action"]] for s in steps]
+        # Never send the oracle's expected state, candidate transitions, or enabledness to the implementation.
+        inputs = []
+        for s in steps:
+            act_spec = mapping["actions"][s["action"]]
+            clean_spec = {
+                k: v
+                for k, v in act_spec.items()
+                if k not in ("expected_state", "candidate_transitions", "enabled", "initial_state")
+            }
+            inputs.append(clean_spec)
         result = execute(
             check["replay_argv"],
             root,
@@ -272,6 +512,10 @@ def _replay_tlc(check, root, out, env, graph, details):
         action_map=action_map,
         code_runner=run_steps,
         required_actions=list(action_map),
+        assumptions=list(mapping.get("assumptions") or []),
+        mapping=mapping,
+        policy=check.get("policy") if check.get("policy") is not None else mapping.get("policy"),
+        total_model_edges=total_model_edges,
     )
 
 
@@ -291,7 +535,43 @@ def formal(check: dict, root: Path, out: Path) -> dict:
             return _run_formal(check, root, out, iso_env, argv, stdin, classify)
 
 
+def _prepare_tlc_work_argv(check, root: Path, out: Path, argv: list[str]) -> tuple[list[str], Path]:
+    """Copy TLA/CFG files into `out/tlc_work` and rewrite argv so TLC never pollutes `root`."""
+    tlc_work = out.resolve() / "tlc_work"
+    tlc_work.mkdir(parents=True, exist_ok=True)
+    model_src = _file(check, "file", root, ".tla")
+    cfg_src = _file(check, "cfg", root, ".cfg")
+    # Copy all sibling .tla modules in model_src.parent (for EXTENDS) plus cfg_src
+    for sibling in model_src.parent.glob("*.tla"):
+        if sibling.is_file() and not sibling.is_symlink():
+            shutil.copy2(sibling, tlc_work / sibling.name)
+    shutil.copy2(cfg_src, tlc_work / cfg_src.name)
+    model_dst = tlc_work / model_src.name
+    cfg_dst = tlc_work / cfg_src.name
+    states_dir = tlc_work / "states"
+    states_dir.mkdir(parents=True, exist_ok=True)
+
+    new_argv = list(argv)
+    for idx, arg in enumerate(new_argv):
+        if arg == "-config" and idx + 1 < len(new_argv):
+            new_argv[idx + 1] = str(cfg_dst)
+        elif arg == "-metadir" and idx + 1 < len(new_argv):
+            new_argv[idx + 1] = str(states_dir)
+        elif arg == str(model_src):
+            new_argv[idx] = str(model_dst)
+    return new_argv, tlc_work
+
+
+def _cleanup_ttrace_files(directory: Path) -> None:
+    if not directory.is_dir():
+        return
+    for item in directory.iterdir():
+        if "_TTrace_" in item.name and item.suffix in (".tla", ".bin"):
+            item.unlink(missing_ok=True)
+
+
 def _run_formal(check, root, out, env, argv, stdin, classify):
+    exec_cwd = root
     if check["kind"] == "tlc":
         try:
             inputs = [
@@ -300,16 +580,29 @@ def _run_formal(check, root, out, env, argv, stdin, classify):
                 if k in check
             ]
             closure = hash_file_closure(root, inputs)
+            argv, exec_cwd = _prepare_tlc_work_argv(check, root, out, argv)
             if "replay" in check:
                 graph = out.resolve() / "replay.dot"
                 graph.unlink(missing_ok=True)
                 argv[-1:-1] = ["-dump", "dot,actionlabels", str(graph)]
         except (ValueError, OSError) as exc:
             return _result("inconclusive", f"Invalid TLC inputs: {exc}")
-    run = execute(argv, root, out, timeout=check.get("timeout", 60), env=env, stdin=stdin)
+    try:
+        run = execute(argv, exec_cwd, out, timeout=check.get("timeout", 60), env=env, stdin=stdin)
+    finally:
+        if check["kind"] == "tlc":
+            _cleanup_ttrace_files(exec_cwd)
     if run["timed_out"] or run["error"] or run["truncated"] or run["code"] is None:
         return _result("inconclusive", run["error"] or "Incomplete formal tool execution")
     if run["code"] != 0:
+        if check["kind"] == "tlc" and run.get("stdout"):
+            parsed_fail = evaluate_tlc_report(run["stdout"].replace("\r\n", "\n"))
+            if parsed_fail.get("status") == "fail":
+                return _result(
+                    "fail",
+                    parsed_fail["summary"],
+                    **{k: v for k, v in parsed_fail.items() if k not in ("status", "summary")},
+                )
         return _result("fail", f"{check['kind']} exited with code {run['code']}")
     if run["stderr"].strip():
         return _result("inconclusive", "Unexpected formal tool diagnostics on stderr")
@@ -325,7 +618,17 @@ def _run_formal(check, root, out, env, argv, stdin, classify):
     try:
         if closure != hash_file_closure(root, inputs):
             raise ValueError("TLC inputs changed during checking")
-        details.update(model_digest="sha256:" + closure["closure_sha256"], inputs=closure["files"])
+        if check.get("policy") is not None:
+            combined = hashlib.sha256(
+                json.dumps(
+                    {"closure": closure["closure_sha256"], "policy": check["policy"]},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            details.update(model_digest="sha256:" + combined, inputs=closure["files"])
+        else:
+            details.update(model_digest="sha256:" + closure["closure_sha256"], inputs=closure["files"])
         config = _file(check, "cfg", root, ".cfg").read_text(encoding="utf-8")
         details["bounds"] = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*([^\n]+)$", config))
         if "replay" not in check:
@@ -962,15 +1265,28 @@ def _normalize_lean_sig(sig: str, short_name: str) -> str:
     )
 
 
-def _canonicalize_lean_printed(sig: str, short_name: str, namespace: str | None) -> str:
+def _canonicalize_lean_printed(
+    sig: str,
+    short_name: str,
+    namespace: str | None,
+    *,
+    action_prefixes: tuple[str, ...] | list[str] | None = None,
+    action_constructors: tuple[str, ...] | list[str] | None = None,
+) -> str:
     """Normalize source vs `#print` type notation while preserving all binders, premises, and conclusions."""
     text = _normalize_lean_sig(sig, short_name)
     if namespace:
         text = re.sub(rf"\b{re.escape(namespace)}\.", "", text)
-    text = re.sub(r"\bAction\.", "", text)
-    text = text.replace("(.reserve ", "(reserve ")
-    text = text.replace("(.commit ", "(commit ")
-    text = text.replace("(.release ", "(release ")
+    prefixes = ("Action.",) if action_prefixes is None else tuple(action_prefixes)
+    for pref in prefixes:
+        if not isinstance(pref, str) or not pref.strip():
+            continue
+        norm_p = pref if pref.endswith(".") else f"{pref}."
+        text = re.sub(rf"\b{re.escape(norm_p)}", "", text)
+    ctors = ("reserve", "commit", "release") if action_constructors is None else tuple(action_constructors)
+    for ctor in ctors:
+        if isinstance(ctor, str) and ctor.strip():
+            text = text.replace(f"(.{ctor} ", f"({ctor} ")
     text = text.replace("Option.none", "none")
     text = text.replace("Option.some", "some")
     text = text.replace(".fst", ".1")
@@ -1017,6 +1333,8 @@ def _verify_lean_transcript_core(
     transcript_closure_sha256: str | None = None,
     certified_live: bool = False,
     actual_lean_version: str | None = None,
+    action_prefixes: tuple[str, ...] | list[str] | None = None,
+    action_constructors: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
     """Core transcript & closure verification shared by live issuer and offline parser."""
     root = root.resolve()
@@ -1114,8 +1432,20 @@ def _verify_lean_transcript_core(
         tr_decl = _normalize_lean_sig(f"theorem {thm_name}{tr_match.group(1)}", short_name)
         exp_norm = _normalize_lean_sig(expected_sig, short_name)
         ns = thm_name.rsplit(".", 1)[0] if "." in thm_name else None
-        tr_canon = _canonicalize_lean_printed(tr_decl, short_name, ns)
-        exp_canon = _canonicalize_lean_printed(exp_norm, short_name, ns)
+        tr_canon = _canonicalize_lean_printed(
+            tr_decl,
+            short_name,
+            ns,
+            action_prefixes=action_prefixes,
+            action_constructors=action_constructors,
+        )
+        exp_canon = _canonicalize_lean_printed(
+            exp_norm,
+            short_name,
+            ns,
+            action_prefixes=action_prefixes,
+            action_constructors=action_constructors,
+        )
         if src_decl != exp_norm or (tr_decl != exp_norm and tr_canon != exp_canon):
             return {
                 "status": "fail",
@@ -1183,6 +1513,8 @@ def parse_lean_transcript_offline(
     allowed_axioms: set[str] | None = None,
     diagnostics: str = "",
     transcript_closure_sha256: str | None = None,
+    action_prefixes: tuple[str, ...] | list[str] | None = None,
+    action_constructors: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
     """Parse an offline Lean transcript; never grants certified_execution=True."""
     return _verify_lean_transcript_core(
@@ -1197,6 +1529,8 @@ def parse_lean_transcript_offline(
         diagnostics=diagnostics,
         transcript_closure_sha256=transcript_closure_sha256,
         certified_live=False,
+        action_prefixes=action_prefixes,
+        action_constructors=action_constructors,
     )
 
 
@@ -1212,6 +1546,8 @@ def verify_lean_proof_receipt(
     allowed_axioms: set[str] | None = None,
     diagnostics: str = "",
     transcript_closure_sha256: str | None = None,
+    action_prefixes: tuple[str, ...] | list[str] | None = None,
+    action_constructors: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
     """Verify an offline transcript against source closure & axioms (never grants live certification)."""
     return parse_lean_transcript_offline(
@@ -1225,6 +1561,8 @@ def verify_lean_proof_receipt(
         allowed_axioms=allowed_axioms,
         diagnostics=diagnostics,
         transcript_closure_sha256=transcript_closure_sha256,
+        action_prefixes=action_prefixes,
+        action_constructors=action_constructors,
     )
 
 
@@ -1239,6 +1577,8 @@ def build_lean_proof_receipt(
     allowed_axioms: set[str] | None = None,
     executable: str | None = None,
     timeout: float = 60.0,
+    action_prefixes: tuple[str, ...] | list[str] | None = None,
+    action_constructors: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
     """Run live Lean toolchain if installed and build a verified proof receipt; fail closed otherwise."""
     lean_bin = None
@@ -1314,6 +1654,8 @@ def build_lean_proof_receipt(
         transcript_closure_sha256=pre_closure["closure_sha256"],
         certified_live=True,
         actual_lean_version=actual_ver,
+        action_prefixes=action_prefixes,
+        action_constructors=action_constructors,
     )
 
 
@@ -1451,12 +1793,15 @@ def classify_spurious_trace(
     real_defect_preserved: bool = False,
     expected_invariant: str | None = None,
     expected_job_id: str | None = None,
+    expected_entity_id: str | None = None,
+    entity_key: str = "job_id",
+    domain_projection: object | None = None,
     expected_action: str | None = None,
     expected_prefix: list | None = None,
     expected_divergence_class: str | None = None,
     strict: bool = False,
 ) -> dict:
-    """Classify counterexample replay outcome, requiring exact invariant/job/action/prefix/divergence match."""
+    """Classify counterexample replay outcome, requiring exact invariant/entity/action/prefix/divergence match."""
     if not isinstance(counterexample, list) or not counterexample:
         return {
             "status": "inconclusive",
@@ -1481,16 +1826,20 @@ def classify_spurious_trace(
         }
 
     # Infer structured expectations from counterexample steps when explicitly tagged
-    inferred_job = expected_job_id
+    projected_steps = [
+        domain_projection(s) if (callable(domain_projection) and isinstance(s, dict)) else s
+        for s in counterexample
+    ]
+    inferred_entity = expected_entity_id if expected_entity_id is not None else expected_job_id
     inferred_action = expected_action
     inferred_prefix = expected_prefix
     inferred_div = expected_divergence_class
     inferred_inv = expected_invariant
-    for step in counterexample:
+    for step in projected_steps:
         if not isinstance(step, dict):
             continue
-        if inferred_job is None and step.get("job_id") is not None:
-            inferred_job = str(step["job_id"])
+        if inferred_entity is None and step.get(entity_key) is not None:
+            inferred_entity = str(step[entity_key])
         if inferred_action is None and step.get("action") is not None:
             act_s = str(step["action"]).strip()
             if act_s and act_s != "Initial predicate":
@@ -1502,14 +1851,14 @@ def classify_spurious_trace(
     if inferred_prefix is None:
         tagged_actions = [
             s.get("action")
-            for s in counterexample
+            for s in projected_steps
             if isinstance(s, dict)
             and isinstance(s.get("action"), str)
             and s.get("action") != "Initial predicate"
         ]
-        if any("prefix" in s for s in counterexample if isinstance(s, dict)):
+        if any("prefix" in s for s in projected_steps if isinstance(s, dict)):
             last_p = next(
-                (s["prefix"] for s in reversed(counterexample) if isinstance(s, dict) and "prefix" in s),
+                (s["prefix"] for s in reversed(projected_steps) if isinstance(s, dict) and "prefix" in s),
                 None,
             )
             inferred_prefix = last_p
@@ -1520,16 +1869,18 @@ def classify_spurious_trace(
         strict
         or expected_invariant is not None
         or expected_job_id is not None
+        or expected_entity_id is not None
         or expected_action is not None
         or expected_prefix is not None
         or expected_divergence_class is not None
     )
 
-    replayed_inv = replay_result.get("invariant") or replay_result.get("violated_invariant")
-    replayed_job = replay_result.get("job_id")
-    replayed_action = replay_result.get("action")
-    replayed_prefix = replay_result.get("prefix")
-    replayed_div = replay_result.get("divergence_class")
+    eff_replay = domain_projection(replay_result) if callable(domain_projection) else replay_result
+    replayed_inv = eff_replay.get("invariant") or eff_replay.get("violated_invariant")
+    replayed_entity = eff_replay.get(entity_key)
+    replayed_action = eff_replay.get("action")
+    replayed_prefix = eff_replay.get("prefix")
+    replayed_div = eff_replay.get("divergence_class")
 
     def _mismatch(reason: str, summary: str, *, spurious_flag: bool = False) -> dict:
         return {
@@ -1557,16 +1908,16 @@ def classify_spurious_trace(
                 spurious_flag=True,
             )
 
-    if inferred_job is not None:
-        if replayed_job is None and enforce_strict:
+    if inferred_entity is not None:
+        if replayed_entity is None and enforce_strict:
             return _mismatch(
-                "missing_replay_job_id",
-                f"Replay output omitted job_id (expected {inferred_job!r}).",
+                f"missing_replay_{entity_key}",
+                f"Replay output omitted {entity_key} (expected {inferred_entity!r}).",
             )
-        if replayed_job is not None and str(replayed_job) != str(inferred_job):
+        if replayed_entity is not None and str(replayed_entity) != str(inferred_entity):
             return _mismatch(
-                "mismatched_job_id_replay",
-                f"Replay job_id {replayed_job!r} does not match expected {inferred_job!r}.",
+                f"mismatched_{entity_key}_replay",
+                f"Replay {entity_key} {replayed_entity!r} does not match expected {inferred_entity!r}.",
             )
 
     if inferred_action is not None and enforce_strict:
@@ -1697,6 +2048,41 @@ def select_formal_methods(
     }
 
 
+def _state_matches(obs_state: dict, expected_state: dict) -> dict[str, dict]:
+    mismatches: dict[str, dict] = {}
+    for k, exp_v in expected_state.items():
+        if k not in obs_state or type(obs_state[k]) is not type(exp_v) or obs_state[k] != exp_v:
+            mismatches[k] = {"expected": exp_v, "observed": obs_state.get(k)}
+    return mismatches
+
+
+def _replay_trace_input_sig(trace: list[dict]) -> str:
+    items = []
+    for st in trace:
+        items.append(
+            {
+                "action": st.get("action"),
+                "args": st.get("args"),
+                "extra": {
+                    k: v
+                    for k, v in st.items()
+                    if k
+                    not in (
+                        "action",
+                        "args",
+                        "expected_state",
+                        "candidate_transitions",
+                        "initial_state",
+                        "initial_node_ids",
+                        "trace_kind",
+                        "trace_source",
+                    )
+                },
+            }
+        )
+    return json.dumps(items, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def verify_model_to_code_replay(
     *,
     model_digest: str,
@@ -1705,11 +2091,16 @@ def verify_model_to_code_replay(
     code_runner: object | None,
     required_actions: list[str] | None = None,
     bounds: dict | None = None,
+    assumptions: list[str] | None = None,
+    mapping: dict | None = None,
+    policy: dict | str | None = None,
+    total_model_edges: int | None = None,
+    require_distinct_traces: bool | None = None,
 ) -> dict:
     """Replay model traces against real implementation and compare observed state after EVERY step.
 
-    If `action_map` or `code_runner` is missing, returns `model_only` (`status="inconclusive"`,
-    `closes_implementation_obligation=False`) rather than closing implementation obligations.
+    Supports nondeterministic transition frontiers, disabled-action state-preservation checks,
+    constant-replay driver detection, and full coverage/assumption/bounds reporting.
     """
     if not action_map or not callable(code_runner):
         return {
@@ -1719,6 +2110,7 @@ def verify_model_to_code_replay(
             "reason": "missing_model_to_code_link",
             "model_digest": model_digest,
             "bounds": bounds or {},
+            "assumptions": list(assumptions or []),
             "steps_checked": 0,
         }
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(model_digest)):
@@ -1737,14 +2129,30 @@ def verify_model_to_code_replay(
             "reason": "empty_or_vacuous_trace",
             "model_digest": model_digest,
             "bounds": bounds or {},
+            "assumptions": list(assumptions or []),
             "steps_checked": 0,
         }
 
-    seen_actions: set[str] = set()
-    steps_checked = 0
-    total_assertions = 0
+    replay_config_digest = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(
+                {
+                    "model_digest": model_digest,
+                    "action_map": action_map,
+                    "mapping": mapping,
+                    "policy": policy,
+                    "trace_inputs": [_replay_trace_input_sig(tr) for tr in traces],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+    )
+
+    # Validate trace actions and expected_state upfront.
     for tr_idx, trace in enumerate(traces):
-        mapped_steps = []
         for st in trace:
             act = str(st.get("action") or "")
             if (
@@ -1758,13 +2166,93 @@ def verify_model_to_code_replay(
                     "closes_implementation_obligation": False,
                     "reason": f"unmapped_model_action:{act}",
                     "model_digest": model_digest,
-                    "steps_checked": steps_checked,
+                    "replay_config_digest": replay_config_digest,
+                    "steps_checked": 0,
                 }
-            seen_actions.add(act)
-            inputs = {k: v for k, v in st.items() if k != "expected_state"}
-            mapped_steps.append({**inputs, "mapped_api": action_map[act]})
 
-        observed_states = code_runner(mapped_steps)
+    # Constant-replay protection: nontrivial models require >= 2 distinct trace inputs.
+    input_sigs = [_replay_trace_input_sig(tr) for tr in traces]
+    distinct_input_count = len(set(input_sigs))
+    nontrivial = (
+        len(set(required_actions or action_map)) >= 2
+        if require_distinct_traces is None
+        else bool(require_distinct_traces)
+    )
+    if nontrivial and distinct_input_count < 2:
+        return {
+            "status": "inconclusive",
+            "coverage_scope": "model_and_code",
+            "closes_implementation_obligation": False,
+            "reason": "insufficient_trace_diversity",
+            "model_digest": model_digest,
+            "replay_config_digest": replay_config_digest,
+            "bounds": bounds or {},
+            "assumptions": list(assumptions or []),
+            "steps_checked": 0,
+            "distinct_traces_executed": distinct_input_count,
+        }
+
+    # Execute each trace against a fresh fixture invocation (never sending expected_state).
+    _ORACLE_KEYS = frozenset(
+        {
+            "expected_state",
+            "candidate_transitions",
+            "initial_state",
+            "initial_node_ids",
+            "trace_kind",
+            "trace_source",
+        }
+    )
+    raw_executions: list[tuple[list[dict], list[Any] | Any]] = []
+    for trace in traces:
+        mapped_steps = []
+        for st in trace:
+            act = str(st.get("action") or "")
+            inputs = {k: v for k, v in st.items() if k not in _ORACLE_KEYS}
+            mapped_steps.append({**inputs, "mapped_api": action_map[act]})
+        obs_out = code_runner(mapped_steps)
+        raw_executions.append((mapped_steps, obs_out))
+
+    # Constant/hardcoded replay driver detection across distinct input traces.
+    if distinct_input_count >= 2:
+        for i in range(len(traces)):
+            for j in range(i + 1, len(traces)):
+                if input_sigs[i] != input_sigs[j]:
+                    obs_i = raw_executions[i][1]
+                    obs_j = raw_executions[j][1]
+                    if obs_i == obs_j:
+                        exp_i = [st.get("expected_state") for st in traces[i]]
+                        exp_j = [st.get("expected_state") for st in traces[j]]
+                        if (
+                            exp_i != exp_j
+                            or len({json.dumps(r[1], sort_keys=True, default=str) for r in raw_executions})
+                            == 1
+                        ):
+                            return {
+                                "status": "fail",
+                                "coverage_scope": "model_and_code",
+                                "closes_implementation_obligation": False,
+                                "reason": "constant_replay_detected",
+                                "constant_replay": True,
+                                "trace_index": j,
+                                "model_digest": model_digest,
+                                "replay_config_digest": replay_config_digest,
+                                "bounds": bounds or {},
+                                "assumptions": list(assumptions or []),
+                                "steps_checked": 0,
+                            }
+
+    seen_actions: set[str] = set()
+    enabled_actions_checked: set[str] = set()
+    disabled_actions_checked: set[str] = set()
+    transitions_covered: set[str] = set()
+    trace_kinds_seen: set[str] = set()
+    trace_sources_seen: set[str] = set()
+    disabled_probes_checked = 0
+    steps_checked = 0
+    total_assertions = 0
+
+    for tr_idx, (trace, (mapped_steps, observed_states)) in enumerate(zip(traces, raw_executions)):
         if not isinstance(observed_states, list) or len(observed_states) != len(trace):
             return {
                 "status": "inconclusive",
@@ -1773,12 +2261,28 @@ def verify_model_to_code_replay(
                 "reason": "observed_trace_length_mismatch",
                 "trace_index": tr_idx,
                 "model_digest": model_digest,
+                "replay_config_digest": replay_config_digest,
                 "steps_checked": steps_checked,
             }
 
-        for step_idx, (model_step, obs_state) in enumerate(zip(trace, observed_states)):
+        surviving_node_ids: set[str] | None = (
+            set(trace[0]["initial_node_ids"]) if isinstance(trace[0].get("initial_node_ids"), list) else None
+        )
+        prev_obs_state: dict | None = (
+            dict(trace[0]["initial_state"]) if isinstance(trace[0].get("initial_state"), dict) else None
+        )
+
+        for step_idx, (model_step, mapped_step, obs_state) in enumerate(
+            zip(trace, mapped_steps, observed_states)
+        ):
             steps_checked += 1
-            expected_state = model_step.get("expected_state") or {}
+            act = str(model_step.get("action") or "")
+            seen_actions.add(act)
+            if model_step.get("trace_kind"):
+                trace_kinds_seen.add(str(model_step["trace_kind"]))
+            if model_step.get("trace_source"):
+                trace_sources_seen.add(str(model_step["trace_source"]))
+
             if not isinstance(obs_state, dict):
                 return {
                     "status": "fail",
@@ -1787,29 +2291,154 @@ def verify_model_to_code_replay(
                     "reason": "invalid_observed_state",
                     "trace_index": tr_idx,
                     "diverged_step": step_idx,
-                    "action": model_step.get("action"),
+                    "action": act,
                     "model_digest": model_digest,
+                    "replay_config_digest": replay_config_digest,
                     "steps_checked": steps_checked,
                 }
-            mismatches = {}
-            for k, exp_v in expected_state.items():
-                total_assertions += 1
-                if k not in obs_state or type(obs_state[k]) is not type(exp_v) or obs_state[k] != exp_v:
-                    mismatches[k] = {"expected": exp_v, "observed": obs_state.get(k)}
+
+            # Verify echoed action (when emitted by SUT) matches sent step action.
+            obs_act = obs_state.get("action", obs_state.get("op"))
+            if isinstance(obs_act, str) and obs_act.strip():
+                base_act = act.split("(", 1)[0]
+                allowed_names = {
+                    act,
+                    base_act,
+                    str(mapped_step.get("action") or ""),
+                    str(mapped_step.get("mapped_api") or ""),
+                }
+                if obs_act not in allowed_names:
+                    return {
+                        "status": "fail",
+                        "coverage_scope": "model_and_code",
+                        "closes_implementation_obligation": False,
+                        "reason": "constant_replay_detected",
+                        "constant_replay": True,
+                        "trace_index": tr_idx,
+                        "diverged_step": step_idx,
+                        "action": act,
+                        "observed_action": obs_act,
+                        "minimal_counterexample": trace[: step_idx + 1],
+                        "model_digest": model_digest,
+                        "replay_config_digest": replay_config_digest,
+                        "steps_checked": steps_checked,
+                    }
+
+            cand_transitions = model_step.get("candidate_transitions")
+            if isinstance(cand_transitions, list) and surviving_node_ids is not None:
+                active_cands = [t for t in cand_transitions if t.get("from_id") in surviving_node_ids]
+                if not active_cands:
+                    return {
+                        "status": "fail",
+                        "coverage_scope": "model_and_code",
+                        "closes_implementation_obligation": False,
+                        "reason": "nondeterministic_frontier_empty",
+                        "trace_index": tr_idx,
+                        "diverged_step": step_idx,
+                        "action": act,
+                        "minimal_counterexample": trace[: step_idx + 1],
+                        "model_digest": model_digest,
+                        "replay_config_digest": replay_config_digest,
+                        "steps_checked": steps_checked,
+                    }
+                total_assertions += len(active_cands[0]["expected_state"])
+                matching = [t for t in active_cands if not _state_matches(obs_state, t["expected_state"])]
+                if not matching:
+                    best_cand = min(
+                        active_cands,
+                        key=lambda t: len(_state_matches(obs_state, t["expected_state"])),
+                    )
+                    mismatches = _state_matches(obs_state, best_cand["expected_state"])
+                    mutated_reject = bool(
+                        obs_state.get("enabled") is False
+                        and any(not t.get("enabled", True) for t in active_cands)
+                        and any(k != "enabled" for k in mismatches)
+                    )
+                    return {
+                        "status": "fail",
+                        "coverage_scope": "model_and_code",
+                        "closes_implementation_obligation": False,
+                        "reason": "rejected_action_mutated_state"
+                        if mutated_reject
+                        else "model_code_state_divergence",
+                        "mutated_after_reject": mutated_reject,
+                        "trace_index": tr_idx,
+                        "diverged_step": step_idx,
+                        "action": act,
+                        "mismatches": mismatches,
+                        "minimal_counterexample": trace[: step_idx + 1],
+                        "first_divergence": {
+                            "trace_index": tr_idx,
+                            "step": step_idx,
+                            "action": act,
+                            "mismatches": mismatches,
+                        },
+                        "model_digest": model_digest,
+                        "replay_config_digest": replay_config_digest,
+                        "steps_checked": steps_checked,
+                    }
+                surviving_node_ids = {t["to_id"] for t in matching}
+                for t in matching:
+                    transitions_covered.add(f"{t['from_id']}-[{act}]->{t['to_id']}")
+                    if t.get("enabled", True):
+                        enabled_actions_checked.add(act)
+                    else:
+                        disabled_actions_checked.add(act)
+                        disabled_probes_checked += 1
+                prev_obs_state = obs_state
+                continue
+
+            expected_state = model_step.get("expected_state") or {}
+            total_assertions += len(expected_state)
+            mismatches = _state_matches(obs_state, expected_state)
+            if not mismatches and (
+                expected_state.get("enabled") is False or obs_state.get("enabled") is False
+            ):
+                if prev_obs_state is not None:
+                    for k in prev_obs_state:
+                        if k == "enabled":
+                            continue
+                        if (
+                            k not in obs_state
+                            or type(obs_state.get(k)) is not type(prev_obs_state[k])
+                            or obs_state.get(k) != prev_obs_state[k]
+                        ):
+                            mismatches[k] = {"expected": prev_obs_state[k], "observed": obs_state.get(k)}
             if mismatches:
+                mutated_reject = bool(
+                    obs_state.get("enabled") is False
+                    and expected_state.get("enabled") is False
+                    and any(k != "enabled" for k in mismatches)
+                )
                 return {
                     "status": "fail",
                     "coverage_scope": "model_and_code",
                     "closes_implementation_obligation": False,
-                    "reason": "model_code_state_divergence",
+                    "reason": "rejected_action_mutated_state"
+                    if mutated_reject
+                    else "model_code_state_divergence",
+                    "mutated_after_reject": mutated_reject,
                     "trace_index": tr_idx,
                     "diverged_step": step_idx,
-                    "action": model_step.get("action"),
+                    "action": act,
                     "mismatches": mismatches,
                     "minimal_counterexample": trace[: step_idx + 1],
+                    "first_divergence": {
+                        "trace_index": tr_idx,
+                        "step": step_idx,
+                        "action": act,
+                        "mismatches": mismatches,
+                    },
                     "model_digest": model_digest,
+                    "replay_config_digest": replay_config_digest,
                     "steps_checked": steps_checked,
                 }
+            if expected_state.get("enabled", True):
+                enabled_actions_checked.add(act)
+            else:
+                disabled_actions_checked.add(act)
+                disabled_probes_checked += 1
+            prev_obs_state = obs_state
 
     if total_assertions == 0:
         return {
@@ -1818,6 +2447,7 @@ def verify_model_to_code_replay(
             "closes_implementation_obligation": False,
             "reason": "empty_expected_state_assertions",
             "model_digest": model_digest,
+            "replay_config_digest": replay_config_digest,
             "steps_checked": steps_checked,
         }
 
@@ -1830,16 +2460,35 @@ def verify_model_to_code_replay(
             "reason": "insufficient_action_coverage",
             "missing_actions": missing_req,
             "model_digest": model_digest,
+            "replay_config_digest": replay_config_digest,
             "steps_checked": steps_checked,
         }
 
+    actions_total = len(set(required_actions or action_map))
     return {
         "status": "pass",
         "coverage_scope": "model_and_code",
         "closes_implementation_obligation": True,
         "reason": "model_to_code_replay_verified",
         "model_digest": model_digest,
+        "replay_config_digest": replay_config_digest,
         "bounds": bounds or {},
+        "assumptions": list(assumptions or []),
         "steps_checked": steps_checked,
+        "distinct_traces_executed": distinct_input_count,
         "actions_covered": sorted(seen_actions),
+        "first_divergence": None,
+        "trace_kinds": sorted(trace_kinds_seen) or ["successful_walk"],
+        "trace_sources": sorted(trace_sources_seen) or ["explicit_mapping"],
+        "coverage": {
+            "actions_covered": sorted(seen_actions),
+            "actions_total": actions_total,
+            "action_coverage_ratio": round(len(seen_actions) / actions_total, 4) if actions_total else 1.0,
+            "enabled_actions_checked": sorted(enabled_actions_checked),
+            "disabled_actions_checked": sorted(disabled_actions_checked),
+            "disabled_probes_checked": disabled_probes_checked,
+            "transitions_covered": sorted(transitions_covered),
+            "transitions_count": len(transitions_covered),
+            "graph_edges_total": total_model_edges,
+        },
     }

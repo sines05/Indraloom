@@ -53,6 +53,12 @@ def compute_check_cache_key(
     lockfile_digest: str | None,
     adapter_fn: Any,
     extra_spec_digest: str | None = None,
+    mapping_digest: str | None = None,
+    model_digest: str | None = None,
+    oracle_digest: str | None = None,
+    fixtures_digest: str | None = None,
+    seed: int | str | None = None,
+    env_digest: str | None = None,
 ) -> str | None:
     """Compute a strict cache key, or return None if any required factor is missing/uncacheable."""
     if profile == "release":
@@ -79,6 +85,12 @@ def compute_check_cache_key(
         "toolchain": tc,
         "adapter": af,
         "spec_digest": extra_spec_digest or "",
+        "mapping_digest": mapping_digest or "",
+        "model_digest": model_digest or "",
+        "oracle_digest": oracle_digest or "",
+        "fixtures_digest": fixtures_digest or "",
+        "seed": "" if seed is None else str(seed),
+        "env_digest": env_digest or "",
     }
     return _sha256_json(payload)
 

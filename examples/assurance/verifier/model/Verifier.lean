@@ -149,7 +149,7 @@ def evalCore (p : Plan) (evList : List Evidence) : Verdict :=
 def behavioralKinds : List String :=
   ["command", "plugin", "junit", "property", "hypothesis", "stateful", "fault",
    "alignment", "golden", "regression", "calibration", "mutation",
-   "python_mutation", "metamorphic", "differential", "visual", "browser", "journey"]
+   "python_mutation", "semantic_mutation", "history", "custom", "metamorphic", "differential", "visual", "browser", "journey"]
 
 def isFormalToken (tok : String) : Bool :=
   tok == "lean" || tok == "theorem_proving" ||
@@ -165,7 +165,7 @@ def isBehavioralToken (tok : String) : Bool :=
   tok == "sqlite" || tok == "observer" || tok == "command" ||
   tok == "verify" || tok == "plugin" || tok == "unit" ||
   tok == "schema" || tok == "review" || tok == "links_schema" ||
-  tok == "full_verify" || tok == "mutation_matrix"
+  tok == "full_verify" || tok == "mutation_matrix" || tok == "history"
 
 def isKnownMethodToken (tok : String) : Bool :=
   isFormalToken tok || isBehavioralToken tok
@@ -184,10 +184,11 @@ def checkSatisfiesMethod (tok : String) (ev : Evidence) : Bool :=
       (ev.kind == "plugin" &&
        (ev.evidenceType == "z3_smt" || ev.evidenceType == "spec_quality") &&
        ev.certifiedExecution)
+  else if tok == "history" then ev.kind == "history"
   else if tok == "alignment" then ev.kind == "alignment"
   else if tok == "property" then ev.kind == "property" || ev.kind == "hypothesis" || ev.kind == "plugin"
   else if tok == "mutation" then
-    ev.kind == "mutation" || ev.kind == "python_mutation" ||
+    ev.kind == "mutation" || ev.kind == "python_mutation" || ev.kind == "semantic_mutation" ||
     ev.kind == "calibration" || ev.kind == "plugin"
   else if tok == "fault" then ev.kind == "fault" || ev.kind == "plugin"
   else if tok == "stateful" then ev.kind == "stateful" || ev.kind == "plugin"
@@ -201,7 +202,7 @@ def checkSatisfiesMethod (tok : String) (ev : Evidence) : Bool :=
   else if tok == "review" then ev.kind == "plugin" || ev.kind == "calibration"
   else if tok == "approval" then ev.kind == "plugin"
   else if tok == "mutation_matrix" then
-    ev.kind == "python_mutation" || ev.kind == "mutation" || ev.kind == "calibration" || ev.kind == "plugin"
+    ev.kind == "python_mutation" || ev.kind == "semantic_mutation" || ev.kind == "mutation" || ev.kind == "calibration" || ev.kind == "plugin"
   else if tok == "full_verify" then
     ev.kind == "command" || ev.kind == "junit" || ev.kind == "plugin" || ev.kind == "property" ||
     ev.kind == "hypothesis" || ev.kind == "stateful" || ev.kind == "fault" || ev.kind == "alignment" ||

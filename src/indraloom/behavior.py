@@ -175,6 +175,31 @@ def _judge(check, case, runs):
 
 def behavior(check: dict, root: Path, out: Path) -> dict:
     """Validate all inputs before executing any command. Count cases, not processes."""
+    if check.get("kind") == "differential" and check.get("protocol") == "json":
+        from .assurance.drt import run_differential_campaign
+        from .config import strings
+
+        report = run_differential_campaign(
+            reference=strings(check["reference"], "reference"),
+            candidate=strings(check["candidate"], "candidate"),
+            cases=check["cases"],
+            root=root,
+            out=out,
+            timeout=check.get("timeout", 60),
+            distinguishing_mutant=check.get("distinguishing_mutant"),
+            name=check["id"],
+        )
+        compared = report.get("stats", {}).get("compared", 0)
+        return {
+            "status": report["status"],
+            "summary": report["reason"],
+            "count": compared,
+            "details": {
+                **report,
+                "compared": compared,
+                "independent_oracle": report.get("independence", {}).get("independent", False),
+            },
+        }
     if check.get("kind") == "alignment":
         from .assurance.alignment import alignment_check
 

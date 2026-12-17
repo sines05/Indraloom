@@ -20,7 +20,7 @@ from indraloom.formal import build_lean_proof_receipt, verify_lean_proof_receipt
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "examples" / "assurance" / "verifier" / "model"
 
-ALL_24_KINDS = sorted(CONFIG_KINDS)
+ALL_CHECK_KINDS = sorted(CONFIG_KINDS)
 
 EXPECTED_THEOREMS = {
     "Verifier.empty_checks_never_pass": (
@@ -977,10 +977,10 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                 )
             )
 
-            # B4 FULL 24x24 CheckKind mismatch pairs dynamically derived from config.KINDS
-            self.assertEqual(len(ALL_24_KINDS), 24)
-            for k_spec in ALL_24_KINDS:
-                for k_ev in ALL_24_KINDS:
+            # B4 FULL 27x27 CheckKind mismatch pairs dynamically derived from config.KINDS
+            self.assertEqual(len(ALL_CHECK_KINDS), 27)
+            for k_spec in ALL_CHECK_KINDS:
+                for k_ev in ALL_CHECK_KINDS:
                     if k_spec == k_ev:
                         continue
                     pk = self._base_plan(
@@ -1221,8 +1221,8 @@ class VerifierLeanProofAndDrtTests(unittest.TestCase):
                         self.assertEqual(lean_verdict, expected, (label, lean_verdict))
                         self.assertEqual(py_dec["status"], lean_verdict, (label, py_dec, lean_verdict))
 
-            # Verify matching pairs across all 24 KINDS pass identically in both Python and Lean
-            for k in ALL_24_KINDS:
+            # Verify matching pairs across all configured KINDS pass identically in both Python and Lean
+            for k in ALL_CHECK_KINDS:
                 pk_ok = self._base_plan(
                     checks=[{"id": "k1", "kind": k, "min_count": 1, "needs": [], "reasons": ["full"]}],
                     with_assurance=False,

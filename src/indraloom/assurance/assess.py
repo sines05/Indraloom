@@ -11,7 +11,14 @@ import unicodedata
 from ..core import changes
 from ..impact import JS_EXTENSIONS, impact
 from .analyze import AnalysisLimits, analyze_project
-from .evidence_types import canonical_obligation_id, merge_method_strings
+from .discover import decompose_intent_rules
+from .evidence_types import canonical_obligation_id, merge_method_strings, split_method_tokens
+from .interactions import (
+    detect_interactions,
+    evaluate_exclusions,
+    extract_action_specs,
+    synthesize_interaction_sequences,
+)
 from .trace import redact_text
 
 POLICY_RULES_VERSION = "2.3.3"
@@ -681,6 +688,12 @@ def assess_risk(
     agent_requests: list[dict] | None = None,
     history_obligations: list[dict] | None = None,
     unresolved_escalation_threshold: int = 3,
+    intent_rules: list[dict[str, Any]] | dict[str, Any] | None = None,
+    action_model: list[Any] | dict[str, Any] | None = None,
+    interactions: list[dict[str, Any]] | dict[str, Any] | None = None,
+    exclusions: list[dict[str, Any]] | None = None,
+    current_assumptions: list[str] | dict[str, Any] | None = None,
+    current_model_digest: str | None = None,
 ) -> dict:
     """Compute monotone union of verification obligations from baseline, diff/impact, AST facts, history, and agent."""
     root_res = root.resolve()
@@ -1023,7 +1036,178 @@ def assess_risk(
                 reason="Check enabledness and state against the implementation after each action.",
             )
 
-    # 4. Monotone addition of agent-requested extra obligations (agents can only add, never drop)
+    # 4. Intent rule decomposition & cross-action interaction risk (skipped for plain docs/typo tasks)
+    discovered_rules: list[dict[str, Any]] = []
+    interaction_summary: dict[str, Any] = {
+        "actions_count": 0,
+        "interactions_count": 0,
+        "active_count": 0,
+        "excluded_count": 0,
+        "reopened_exclusions": [],
+        "hazards": [],
+    }
+    if not semantic["doc_example_suppressed"]:
+        if isinstance(intent_rules, dict):
+            discovered_rules = list(intent_rules.get("rules") or [])
+        elif isinstance(intent_rules, list):
+            discovered_rules = list(intent_rules)
+        elif (raw_user_prompt or task).strip():
+            discovered_rules = decompose_intent_rules(raw_user_prompt or task)["rules"]
+
+        evaluated_exclusions: list[dict[str, Any]] = []
+        reopened_ids: list[str] = []
+        if exclusions:
+            ex_eval = evaluate_exclusions(
+                exclusions,
+                current_assumptions=current_assumptions or [],
+                current_model_digest=current_model_digest or "",
+            )
+            evaluated_exclusions = ex_eval["exclusions"]
+            reopened_ids = ex_eval["reopened_ids"]
+
+        declared_actions = (
+            action_model.get("actions")
+            if isinstance(action_model, dict)
+            else (list(action_model) if isinstance(action_model, list) else None)
+        )
+        extracted_actions: list[Any] = []
+        prod_py_targets = [
+            p
+            for p in py_targets
+            if not p.startswith(("checks/", "tests/", "mutants/", "scripts/"))
+            and Path(p).name not in ("harness.py",)
+        ]
+        if declared_actions is not None or (prod_py_targets and facts):
+            extracted_actions = extract_action_specs(
+                root_res,
+                analysis=analysis if prod_py_targets else {"facts": [], "unresolved": []},
+                declared_actions=declared_actions,
+                files=prod_py_targets or None,
+                changed=changed_files,
+            )
+
+        active_interactions: list[dict[str, Any]] = []
+        excluded_count = 0
+        if len(extracted_actions) >= 2:
+            det = detect_interactions(
+                extracted_actions, rules=discovered_rules, exclusions=evaluated_exclusions
+            )
+            active_interactions = det["interactions"]
+            excluded_count = len(det["excluded_interactions"])
+        if interactions is not None:
+            # Declarations supplement discovery. An empty list or disposition cannot erase a hazard.
+            known = {it["interaction_id"] for it in active_interactions}
+            excluded = {ex["interaction_id"] for ex in evaluated_exclusions if ex["status"] == "active"}
+            for it in (
+                interactions.get("interactions", []) if isinstance(interactions, dict) else interactions
+            ):
+                iid = it.get("interaction_id")
+                if not iid or len(it.get("actions", [])) < 2:
+                    raise ValueError("interaction needs an ID and at least two actions")
+                if iid in excluded:
+                    excluded_count += 1
+                elif iid not in known:
+                    known.add(iid)
+                    active_interactions.append({**it, "disposition": "active"})
+
+        hazards = sorted({h for it in active_interactions for h in (it.get("hazard_types") or [])})
+        interaction_summary = {
+            "actions_count": len(extracted_actions),
+            "interactions_count": len(active_interactions) + excluded_count,
+            "active_count": len(active_interactions),
+            "excluded_count": excluded_count,
+            "reopened_exclusions": reopened_ids,
+            "hazards": hazards,
+            "interactions": [
+                {
+                    "interaction_id": it.get("interaction_id"),
+                    "actions": it.get("actions"),
+                    "hazard_types": it.get("hazard_types"),
+                    "alias_status": it.get("alias_status"),
+                    "priority_score": it.get("priority_score"),
+                }
+                for it in active_interactions[:20]
+            ],
+        }
+        explicit_int_input = action_model is not None or interactions is not None or bool(reopened_ids)
+        concrete_hazards = {h for h in hazards if h != "unknown_alias_interference"}
+        baseline_covers_stateful = any(
+            isinstance(ob, dict)
+            and any(
+                tok in ("stateful", "schedule", "alignment", "tlc", "model_replay", "idempotency")
+                for tok in split_method_tokens(str(ob.get("method", "")))
+            )
+            for ob in (baseline_obligations or [])
+        )
+        if active_interactions and not concrete_hazards and not explicit_int_input:
+            _add_obligation(
+                bucket,
+                oid="OBL-RESOLVE-UNRESOLVED",
+                domain="resolution",
+                method="review",
+                rule_id="RULE-UNKNOWN-RESOURCE-ALIAS",
+                reason="Resolve uncertain resource aliasing with a shared-key test or a disjointness witness.",
+            )
+        if active_interactions and extracted_actions:
+            # Plan only a bounded priority window; never mark deferred work covered.
+            window = int(action_model.get("planning_window", 32)) if isinstance(action_model, dict) else 32
+            if window < 1:
+                raise ValueError("planning_window must be positive")
+            selected = [
+                dict(i, hazard_types=i.get("hazard_types") or [])
+                for i in active_interactions[:window]
+                if len(i.get("actions") or []) >= 2
+            ]
+            bounds = action_model if isinstance(action_model, dict) else {}
+            campaign = synthesize_interaction_sequences(
+                selected,
+                extracted_actions,
+                max_sequences=bounds.get("max_sequences", 64),
+                max_depth=bounds.get("max_depth", 4),
+            )
+            campaign["deferred_interactions"] = len(active_interactions) - len(selected)
+            if campaign["deferred_interactions"]:
+                campaign["status"] = "inconclusive"
+            interaction_summary["campaign"] = campaign
+        if active_interactions and (
+            explicit_int_input or (concrete_hazards and not baseline_covers_stateful)
+        ):
+            _add_obligation(
+                bucket,
+                oid="OBL-CROSS-ACTION-INTERACTION",
+                domain="interactions",
+                method="stateful+trace",
+                rule_id="RULE-CROSS-ACTION-INTERACTION",
+                reason=(
+                    f"Detected {len(active_interactions)} cross-action interaction(s)"
+                    + (f" ({', '.join(hazards[:4])})" if hazards else "")
+                    + (f"; {len(reopened_ids)} reopened exclusion(s)" if reopened_ids else "")
+                ),
+            )
+            high_hazards = {
+                "stale_reference_or_version",
+                "guard_invalidation",
+                "shared_entitlement_cross_table",
+                "write_write",
+                "shared_external_effect",
+            }
+            if set(hazards) & high_hazards:
+                semantic["risk_floor"] = _max_risk_floor(semantic["risk_floor"], "high")
+                semantic["high_risk_domain"] = True
+                detail = f"Cross-action interaction hazards detected: {', '.join(sorted(set(hazards) & high_hazards))}"
+                if detail not in semantic["risk_reasons"]:
+                    semantic["risk_reasons"].append(detail)
+                semantic["risk_signals"].append(
+                    {
+                        "category": "cross_action_interaction",
+                        "signal": "interactions:high_consequence_hazard",
+                        "floor": "high",
+                        "source": "interactions",
+                        "detail": detail,
+                    }
+                )
+
+    # 5. Monotone addition of agent-requested extra obligations (agents can only add, never drop)
     for req in agent_requests or []:
         _add_obligation(
             bucket,
@@ -1055,6 +1239,8 @@ def assess_risk(
         "raw_user_prompt_digest": semantic["raw_user_prompt_digest"],
         "downgrade_rejected": semantic["downgrade_rejected"],
         "formal_selection": formal,
+        "discovered_rules": discovered_rules,
+        "interaction_summary": interaction_summary,
         "analysis_summary": {
             "files_analyzed": analysis.get("coverage", {}).get("files_analyzed", 0),
             "facts_count": len(facts),
