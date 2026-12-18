@@ -14,12 +14,13 @@
     "outputs": ["Decision record with consequences and invariants"],
     "steps": [
       "State the concrete driver, constraints and non-goals for the boundary change.",
-      "Compare at least two viable seams or data models with explicit failure modes.",
-      "Record what invariants must hold and which checks enforce them."
+      "Compare at least two viable seams or data models with explicit failure modes. For each, trace authority, accepted and rejected calls, durable effects and recovery across commit boundaries.",
+      "Identify each invariant owner, its source of truth, and the independent observations and failure cases that would disprove the design."
     ],
     "checks": [
       "Are module boundaries deep enough to hide volatile internals behind simple interfaces?",
-      "Are migration and rollback paths clear if assumptions change?"
+      "Are migration and rollback paths clear if assumptions change?",
+      "Can alternate callers bypass an invariant owner or leave conflicting effects on partial failure?"
     ],
     "pitfalls": [
       "Splitting cohesive logic into tiny shallow wrappers that scatter invariants."
@@ -40,9 +41,9 @@
     "inputs": ["Failure symptom or trace", "Suspected module"],
     "outputs": ["Minimal failing reproduction", "Fix verified by mutation and regression"],
     "steps": [
-      "Reproduce the failure reliably in an isolated test or lab check before editing logic.",
-      "Trace root cause across boundaries using impact analysis rather than patching symptoms.",
-      "Verify the fix kills relevant mutants and crystallize boundary counterexamples."
+      "Reproduce the failure reliably in an isolated check before editing logic. Record the violated invariant, its requirement source, and expected versus observed state and durable effects.",
+      "Trace root cause across boundaries using impact analysis rather than patching symptoms. Identify the owning component, bypassed guard or incorrect transition.",
+      "Replay the failure and verify that the repair preserves neighboring invariants. Use the strongest complementary methods for the affected behavior, including mutation where relevant, and retain minimized counterexamples."
     ],
     "checks": [
       "Did the new reproduction fail on the unfixed code and pass after the fix?",

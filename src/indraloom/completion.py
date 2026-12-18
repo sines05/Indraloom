@@ -168,7 +168,7 @@ def _evaluate_verify_report(
 ) -> tuple[str, dict[str, Any] | None, list[str], dict[str, str]]:
     """Verify technical evidence strictly against current full subject/policy/context."""
     route = task.get("route", {})
-    if route.get("verification_applicability") == "not_applicable":
+    if route.get("verification_applicability") == "not_applicable" and not task.get("discovered_plan_digest"):
         return "not_applicable", None, [], {}
 
     verify_stages = [st["id"] for st in route.get("stages", []) if _stage_role(st) == "verify"]
@@ -653,7 +653,9 @@ def evaluate_completion(
             next_actions.append(
                 f"Complete next stage: {readiness['ready'][0]} via `indraloom task next {tid}`"
             )
-        elif tech_verdict != "pass" and eff_route.get("verification_applicability") == "required":
+        elif tech_verdict != "pass" and (
+            eff_route.get("verification_applicability") == "required" or task.get("discovered_plan_digest")
+        ):
             next_actions.append(f"Run `indraloom verify --task-id {tid}` and submit verify checkpoint")
 
     return {
@@ -1422,7 +1424,9 @@ def audit_completion_receipt(
         raise ValueError(f"Completion receipt invalid: {rev_gate['reasons']}")
 
     # Verify evidence_digests against fresh verification evidence
-    if task.get("route", {}).get("verification_applicability") == "required":
+    if task.get("route", {}).get("verification_applicability") == "required" or task.get(
+        "discovered_plan_digest"
+    ):
         t_verdict, audited_report, _, cur_ev_digests = _evaluate_verify_report(root_res, task)
         if (
             evaluate_requirement_coverage(root_res, rec["task_id"], task=task, report=audited_report)[

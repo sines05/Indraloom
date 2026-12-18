@@ -552,6 +552,15 @@ def parser():
         "invariants", help="invariant discovery, proposal, review, formalization, and verification"
     )
     inv_sub = inv_cmd.add_subparsers(dest="inv_action", required=True)
+    inv_scan = inv_sub.add_parser("scan", help="inspect changed code for candidate invariants (read-only)")
+    inv_scan.add_argument("--task-id", required=True)
+    inv_reg = inv_sub.add_parser("register", help="add a task invariant and require fresh verification")
+    inv_reg.add_argument("--task-id", required=True)
+    inv_reg.add_argument(
+        "--file",
+        required=True,
+        help="JSON with invariant and plan_entry (project path, store:// ref or - for stdin)",
+    )
     inv_d = inv_sub.add_parser("discover", help="propose candidate invariants without writing files")
     inv_d.add_argument("--requirements", type=Path)
     inv_d.add_argument("--source", action="append", default=[])
@@ -861,7 +870,7 @@ def dispatch(a):
                 f"Task identifier {eff_task!r} must be passed via --task-id, not --task (--task expects an intent string)."
             )
         if cmd == "plan":
-            return plan(root, a.base, task=eff_task, profile=a.profile, compiled_plan=cp)
+            return plan(root, a.base, task=eff_task, profile=a.profile, compiled_plan=cp, task_id=eff_task_id)
         res = run(
             root,
             getattr(a, "base", None),
@@ -884,6 +893,12 @@ def dispatch(a):
                 report=res,
                 require_task=False,
             )
+        elif eff_task_id:
+            from .invariant_signals import discovery_hint, invariant_signals
+
+            candidates = invariant_signals(root, t_obj)
+            if candidates:
+                res["invariant_discovery"] = discovery_hint(eff_task_id, candidates)
         return res
     if cmd == "obligations":
         from .assurance.compiler import compile_assurance_plan
@@ -893,7 +908,9 @@ def dispatch(a):
             from .tasks import load_task
 
             task_intent = load_task(root, a.task_id)["intent"]
-        return compile_assurance_plan(root, base=a.base, task=task_intent, profile=a.profile)
+        return compile_assurance_plan(
+            root, base=a.base, task=task_intent, profile=a.profile, task_id=a.task_id
+        )
     if cmd == "explain":
         if getattr(a, "invariant", False):
             from .assurance.compiler import compile_assurance_plan
@@ -915,7 +932,7 @@ def dispatch(a):
                 if isinstance(lv, dict) and lv.get("report_ref"):
                     task_ver_ref = str(lv["report_ref"])
 
-            compiled = compile_assurance_plan(root, task=task_intent)
+            compiled = compile_assurance_plan(root, task=task_intent, task_id=a.task_id)
             obs = [
                 o
                 for o in compiled.get("obligations", [])
@@ -937,10 +954,20 @@ def dispatch(a):
                     report_data = json.loads(bp.read_text(encoding="utf-8"))
                 elif (root / task_ver_ref).is_file():
                     report_data = json.loads((root / task_ver_ref).read_text(encoding="utf-8"))
-            elif runs_dir.is_dir():
+            elif not a.task_id and runs_dir.is_dir():
                 cands = sorted(runs_dir.glob("*/report.json"))
                 if cands:
                     report_data = json.loads(cands[-1].read_text(encoding="utf-8"))
+            if (
+                report_data
+                and a.task_id
+                and (
+                    report_data.get("task_id") != a.task_id
+                    or report_data["plan"].get("discovered_invariants")
+                    != compiled.get("discovered_invariants")
+                )
+            ):
+                report_data = None
             check_ids = {cid for o in obs for cid in (o.get("checks") or [])}
             used_ev = []
             rejected_ev = []
@@ -1707,6 +1734,46 @@ def dispatch(a):
         from .assurance.lifecycle import reject_candidate, review_candidate, submit_candidate
         from .assurance.records import SCHEMA_VERSION, loads_strict, record_digest
         from .assurance.store import AssuranceStore
+
+        if a.inv_action == "scan":
+            from .invariant_signals import invariant_signals
+            from .tasks import load_task
+
+            task = load_task(root, a.task_id)
+            return {
+                "task_id": a.task_id,
+                "candidates": invariant_signals(root, task),
+                "scope": "Bounded scan of changed files. Candidates are not approved rules or proof; an empty result is not coverage.",
+            }
+        if a.inv_action == "register":
+            from .checkpoints import register_discovered_invariant
+            from .storage import ExternalArtifactStore, is_store_ref
+
+            if a.file == "-":
+                raw = sys.stdin.read(2_097_153)
+            else:
+                if is_store_ref(a.file):
+                    path, _ = ExternalArtifactStore(root).resolve(a.file, expected_task_id=a.task_id)
+                else:
+                    path = (root / a.file).resolve(strict=True)
+                    if not path.is_relative_to(root):
+                        raise ValueError(
+                            "Invariant input must be inside the project; use stdin for external drafts"
+                        )
+                if not path.is_file():
+                    raise ValueError("Invariant input must be a regular file")
+                with path.open("rb") as stream:
+                    raw = stream.read(2_097_153)
+            payload = loads_strict(raw)
+            if not isinstance(payload, dict) or set(payload) != {"invariant", "plan_entry"}:
+                raise ValueError("Expected a JSON object containing invariant and plan_entry")
+            inv, entry = payload["invariant"], payload["plan_entry"]
+            if not isinstance(inv, dict) or not isinstance(entry, dict) or not entry.get("obligation_ids"):
+                raise ValueError(
+                    "Expected invariant and plan_entry objects with explicit plan_entry.obligation_ids"
+                )
+            result = register_discovered_invariant(root, a.task_id, inv, plan_entry=entry)
+            return {k: v for k, v in result.items() if k not in ("task", "verification_plan")}
 
         store = AssuranceStore(root)
         if a.inv_action == "discover":

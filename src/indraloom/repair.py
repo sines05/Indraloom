@@ -909,15 +909,20 @@ def build_repair_work_items(
     # Compile obligations read-only so unbound obligations are NEVER dropped.
     obligations: list[dict[str, Any]] = []
     unbound_obs: list[str] = []
-    if (root_res / "indraloom.toml").is_file():
+    discovery_issues: list[str] = []
+    if (root_res / "indraloom.toml").is_file() or task.get("discovered_plan_digest"):
         try:
             from .assurance.compiler import compile_assurance_plan
 
-            compiled = compile_assurance_plan(root_res, task=task.get("intent", ""), base=task.get("base"))
+            compiled = compile_assurance_plan(
+                root_res, task=task.get("intent", ""), base=task.get("base"), task_id=task_id
+            )
             obligations = list(compiled.get("obligations") or [])
             unbound_obs = list(compiled.get("unbound_required_obligations") or [])
-        except Exception:
-            pass
+            discovery_issues = compiled.get("discovered_invariants", {}).get("issues", [])
+        except (OSError, ValueError):
+            if task.get("discovered_plan_digest"):
+                raise
 
     cur_subject = core_digest(dict(_inputs(root_res)))
     last_ver = task.get("last_verification")
@@ -1163,21 +1168,30 @@ def build_repair_work_items(
                 unlocks_count=base_unlock,
             )
 
-    # 5. Unbound required obligations (NEVER dropped even when tests pass or budget exhausted!)
+    # 5. Unbound required obligations (including registered task claims).
+    gaps = {}
     for ob_id in unbound_obs:
         ob_obj = next((o for o in obligations if o.get("id") == ob_id), {})
+        gaps[ob_id] = (
+            f"Required assurance obligation {ob_id!r} ({ob_obj.get('severity', 'required')}) is unbound."
+        )
+    if discovery_issues:
+        gaps["task:invariants"] = discovery_issues[0]
+    for ob_id, blocker in gaps.items():
+        registered = ob_id == "task:invariants"
+        target = "all registered invariant methods" if registered else f"obligation {ob_id!r}"
         _add_item(
             work_item_id=f"wi-ob-{ob_id}",
             reason_code="unbound_obligation",
             failure_fingerprint=None,
             source=ob_id,
-            blocker=f"Required assurance obligation {ob_id!r} ({ob_obj.get('severity', 'required')}) is unbound.",
+            blocker=blocker,
             stage=verify_stage,
             required_authority="agent",
-            next_action=f"Bind obligation {ob_id!r} to an executable check in indraloom.toml / assurance manifest and run `indraloom verify --task-id {task_id}`.",
-            command="indraloom obligations",
+            next_action=f"Bind {target} to executable checks in the assurance manifest and run `indraloom verify --task-id {task_id}`.",
+            command=f"indraloom obligations --task-id {task_id}" if registered else "indraloom obligations",
             exit_criteria=[
-                f"Obligation {ob_id!r} bound to valid check(s)",
+                f"Bind {target} to valid checks",
                 f"Full `indraloom verify --task-id {task_id}` passes",
             ],
             budget={

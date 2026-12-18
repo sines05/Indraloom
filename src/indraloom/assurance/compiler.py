@@ -427,11 +427,16 @@ def compile_assurance_plan(
     exclusions: list[dict] | None = None,
     current_assumptions: list[str] | None = None,
     current_model_digest: str | None = None,
+    task_id: str | None = None,
 ) -> dict:
     """Compile a deterministic, read-only monotone union of manifest and assessed obligations with binding_plan."""
     from ..core import digest
+    from ..invariant_proof import bind_task_proof, resolve_task_proof
 
     root_res = Path(root).resolve()
+    task, discovered_state = resolve_task_proof(root_res, task, task_id)
+    if discovered_state is not None and context is not None and context.get("task") != task:
+        raise ValueError("Verification context does not match pinned task intent")
     cfg = config
     if cfg is None and ((root_res / "indraloom.toml").is_file() or external_config_file(root_res).is_file()):
         cfg = load_config(root_res)
@@ -619,6 +624,8 @@ def compile_assurance_plan(
         "effective_policy": effective_policy,
         "proposed_policy": proposed_policy_record,
     }
+    if discovered_state is not None:
+        payload["discovered_invariants"] = bind_task_proof(discovered_state, compiled_obligations, cfg)
     if has_manifest and ass_cfg.get("discovery"):
         payload["discovery"] = ass_cfg["discovery"]
     if intent is not None or spec is not None:

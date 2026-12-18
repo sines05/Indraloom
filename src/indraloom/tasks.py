@@ -399,8 +399,13 @@ def _apply_event(state: dict[str, Any] | None, ev: dict[str, Any]) -> dict[str, 
             "recorded_at": ev["timestamp"],
         }
         snap["review_blockers"] = blockers
-    elif etype == "checkpoints_invalidated":
-        inv_stages = list(payload.get("stages", []))
+    elif etype in ("invariant_discovered", "checkpoints_invalidated"):
+        discovered = etype == "invariant_discovered"
+        if discovered:
+            snap["discovered_plan_digest"] = payload["plan_digest"]
+            if payload.get("state_digest"):
+                snap["discovered_state_digest"] = payload["state_digest"]
+        inv_stages = list(payload.get("invalidated_stages" if discovered else "stages", []))
         stale = list(dict.fromkeys(list(snap.get("stale_checkpoints", [])) + inv_stages))
         snap["stale_checkpoints"] = stale
         stage_states = dict(snap.get("stage_states", {}))
@@ -408,9 +413,9 @@ def _apply_event(state: dict[str, Any] | None, ev: dict[str, Any]) -> dict[str, 
             if sid in stage_states:
                 stage_states[sid] = {**stage_states[sid], "status": "stale"}
         snap["stage_states"] = stage_states
-        if payload.get("invalidated_receipts"):
+        if discovered or payload.get("invalidated_receipts"):
             inv_rec = list(snap.get("invalidated_receipts", []))
-            inv_rec.extend(payload["invalidated_receipts"])
+            inv_rec.extend(payload.get("invalidated_receipts", []))
             if snap.get("completion_receipt_id"):
                 inv_rec.append(snap["completion_receipt_id"])
                 snap["completion_receipt_id"] = None
@@ -418,8 +423,8 @@ def _apply_event(state: dict[str, Any] | None, ev: dict[str, Any]) -> dict[str, 
                 snap["completion_receipt_digest"] = None
                 snap["completed_subject_digest"] = None
             snap["invalidated_receipts"] = inv_rec
-        if payload.get("invalidated_receipts") and snap.get("status") == "completed":
-            snap["status"] = "active"
+            if snap.get("status") == "completed":
+                snap["status"] = "active"
     elif etype == "rule_provenance_recorded":
         table = payload.get("table")
         if isinstance(table, dict):
@@ -1761,6 +1766,12 @@ def record_task_checkpoint(
         cur, _ = _replay_events_unlocked(tdir)
         if any(b.get("stage") == stage for b in cur.get("blocked_nodes", [])):
             raise ValueError(f"Cannot complete blocked stage {stage!r} before decision is resolved")
+        if (
+            checkpoint_record
+            and checkpoint_record.get("stage_role") == "verify"
+            and (checkpoint_record.get("discovered_state_digest") != cur.get("discovered_state_digest"))
+        ):
+            raise RevisionConflictError("Registered invariants changed during checkpoint submission")
         snap, _, _ = _append_event_unlocked(
             tdir,
             task_id=task_id,

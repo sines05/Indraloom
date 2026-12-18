@@ -60,7 +60,7 @@
   {
     "id": "implementation.change",
     "title": "Implement a bounded change",
-    "summary": "Add behavior through an existing public interface with minimal disruption.",
+    "summary": "Implement a coherent slice at the owning boundary and try to falsify its invariants during edits.",
     "inputs": [
       "Acceptance example",
       "Repository conventions"
@@ -70,13 +70,15 @@
       "Regression test"
     ],
     "steps": [
-      "Locate the owning module and nearest related tests.",
-      "Demonstrate the missing behavior with an executable example.",
-      "Make the smallest coherent change and run affected tests."
+      "Locate the owning module, source of truth and every affected write path. Recheck the slice’s interface, caller obligations and assumptions against the implementation; take consequential contradictions back to the existing task decision process.",
+      "Make the smallest coherent change that upholds the contract. Keep authorization, guards and state changes at the right responsibility boundary; keep the state and effects atomic or recoverable as designed.",
+      "Run the strongest applicable complementary checks during editing, not only after all slices land. Observe state and external effects at each step; exercise rejection, boundary cases and relevant composed actions with an independent oracle.",
+      "Minimize and retain counterexamples. Repair the broken rule at its owner, replay the failure, and rerun the strongest checks for neighboring invariants and affected callers. Reassess the plan and evidence when the diff changes."
     ],
     "checks": [
-      "Does the example now pass for the intended reason?",
-      "Are existing callers still supported?"
+      "Do acceptance examples pass for the intended reason and do negative controls detect the intended defect?",
+      "Are existing callers still supported, and do failure and recovery leave only permitted effects?",
+      "Do observations cover the claimed scope, and do the recorded bounds and gaps avoid implying exhaustive proof?"
     ],
     "tags": [
       "implement",
@@ -89,7 +91,7 @@
   {
     "id": "debugging.isolate",
     "title": "Isolate a bug",
-    "summary": "Turn a failure into a reproducible case and test a causal explanation.",
+    "summary": "Identify the violated rule, isolate a counterexample and test a causal explanation.",
     "inputs": [
       "Failure report",
       "Environment details"
@@ -99,13 +101,13 @@
       "Root cause note"
     ],
     "steps": [
-      "Record expected and actual output with exact versions.",
-      "Remove one variable at a time until the failure disappears.",
-      "Predict a distinct observation for each hypothesis and test the cheapest first."
+      "Record the expected and actual state and effects with exact versions, seed or schedule. Identify the violated invariant and the rule it came from.",
+      "Remove one variable at a time until the failure disappears. Trace the smallest failing sequence to the owner rather than treating its first visible symptom as the cause.",
+      "Predict a distinct observation for each hypothesis and use the cheapest discriminating check first. Once repaired, replay the original case and challenge the neighboring invariants with the strongest applicable methods."
     ],
     "checks": [
       "Can the failure be toggled by the suspected cause?",
-      "Does a regression test fail before the fix?"
+      "Does a reproducible counterexample distinguish the original from the repair for the intended reason without hiding forbidden effects?"
     ],
     "tags": [
       "debug",
@@ -156,9 +158,9 @@
       "Prioritized findings"
     ],
     "steps": [
-      "Trace changed contracts through callers and persisted data.",
-      "Walk through missing inputs, retries and partial writes.",
-      "For each finding cite a location, trigger, impact and verification step."
+      "Trace each affected invariant through its owner, callers, alternate writers and persisted data.",
+      "Try to falsify the contract at seams: follow missing inputs, stale reads, retries and partial writes through to their observed effects. Check that rejected actions change only what the contract allows.",
+      "For each finding cite a location, trigger, impact and verification step. Recheck changed boundaries and replay counterexamples after repair."
     ],
     "checks": [
       "Is each finding introduced by the patch?",
@@ -205,7 +207,8 @@
     "guided_details": {
       "procedure": [
         "Collect route.required_evidence, current obligations, and cross-action resource interactions (shared keys, idempotency, rollback). Draft one entry per critical rule; declare any custom:* method with independent_checker, observables, positive/negative controls, scope, and uncovered_limits before use. The example below covers one replay obligation only; keep rollback separate and revisit the plan after scope or risk changes.",
-        "Cross workflows before writing happy paths: interleave cancellation, dispute, partial refund, release, retry and timeout where applicable. Exercise all actors, branches and disabled actions. Check conservation per object and currency, not just aggregate totals.",
+        "Look for valid independent actions that interact over shared state. Reorder calls, vary actors and identifiers, and exercise disabled actions, retry and timeout where applicable. Read authoritative state and visible effects after each step, including rejection. Do not let an aggregate hide violations over individual objects or actors.",
+        "Use the strongest applicable complementary methods as the model, boundary design and code evolve. Apply each selected check when its relevant surface is available; replay minimized counterexamples after every repair and reselect checks when new interactions change the risk. This is a falsification loop, not a prescribed test-first sequence.",
         "Cedar-style differential random testing: derive an executable reference from approved rules, independently of production helpers. Prove the relevant theorem in Lean where appropriate. Generate valid, boundary and invalid cases with a recorded seed. Feed identical inputs to both implementations; compare outputs, errors and observable effects. Report compared vs generated vs discarded counts. Shrink the first divergence, store the failing input, replay before and after the fix. A reference copied from the candidate is not independent.",
         "Quint-style model-based testing: define initial state, actions, guards, effects and invariants. Run TLC on a bounded instance. Map each model action to a real API call and each state variable to a measured field (refinement mapping). Replay enabled AND disabled actions on fresh fixtures. Compare the complete projection and enabledness at each step. A rejected action must not mutate state. Never send expected states to the driver.",
         "Use Z3 to search for a violation of arithmetic bounds. Verify a SAT witness against the domain; UNSAT only rules out violations under the encoded assumptions. Check reachable positive examples to detect vacuous constraints. Record any unknown or timeout. Use Lean for general proofs, not as a substitute for implementation replay.",
@@ -282,7 +285,7 @@
         "When using a plugin, implement the JSON protocol. Do not point a plugin directly at a test CLI. Read request.check.id and request.out; return matching id, status, count, summary and typed details. Check actual artifacts, not labels. An example config is not a driver or an assurance manifest. Use the native adapter whenever possible.",
         "Java: JUnit 5, jqwik, PIT. Rust: cargo test, proptest, cargo-mutants. Go: go test -race and bounded fuzz targets. These are tool choices, not automatic typed imports. Use project-native install instructions and verify adapter compatibility before claiming coverage.",
         "For each required obligation bind check IDs to its invariant_id in the manifest so claim observations match the required provenance level. Strong agents can pass `--level native` and `--batch` checkpoints without lowering gates; omitted `--level` auto-escalates to `guided` after failures. Use isolated temp copies for semantic mutation (blocking on `oracle_insufficient`) and compare deterministic state+enabledness on formal replay, disclosing uncovered behavior.",
-        "On mismatch inspect the obligation reason and allowed adapters, not just process exit codes. Report requirement, method, actual cases/bounds, controls, result and evidence reference. Distinguish unexecuted, inconclusive, failed and inapplicable. Never call a partial run a release."
+        "On mismatch inspect the obligation reason and allowed adapters, not just process exit codes. Report requirement, method, assumptions, actual cases/bounds, controls, result, evidence reference and gaps. Distinguish unexecuted, inconclusive, failed and inapplicable. A signal or registered claim is not evidence. A passing bounded check is not exhaustive proof, and a partial run is not a release."
       ],
       "examples_base": "https://github.com/sines05/Indraloom/tree/v2.3.4/examples/",
       "examples": [

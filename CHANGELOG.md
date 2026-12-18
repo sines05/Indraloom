@@ -2,6 +2,19 @@
 
 All notable changes to Indraloom are documented here.
 
+## [2.5.0-alpha.2] - 2026-12-18
+
+### Invariant-driven development
+
+- Scan changed code for candidate invariants with `indraloom invariants scan --task-id <id>`. Task guidance surfaces candidate constraints and counterexample questions during development and repair.
+- Register a new task claim and its verification plan with `indraloom invariants register --task-id <id> --file <path>`. Recheck affected obligations and invalidate outdated verification and completion receipts.
+- Require fresh evidence for the registered methods. Unrelated passing tests or examples alone cannot establish high-risk claims.
+- Guide agents through domain modeling, ownership, interfaces, transaction boundaries and independently verifiable changes without requiring TDD or new workflow stages.
+
+### Preview limitations
+
+Scanning is bounded and advisory, not continuous monitoring or proof of coverage. Registered claims need matching v2 manifest obligations. Existing installations should refresh their integrations to receive the updated Skill.
+
 ## [2.5.0-alpha.1] - 2026-12-17
 
 ### Dynamic discovery and adaptive verification

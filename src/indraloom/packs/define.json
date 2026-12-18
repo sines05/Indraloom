@@ -112,7 +112,7 @@
   {
     "id": "requirements.spec-discovery",
     "title": "Discover and settle the spec",
-    "summary": "Discover requirements thoroughly before coding: explore first, decompose rules, trigger consequence-driven invariant families, map cross-action sequences, ask once with defaults and trade-offs, then record settled rules as acceptance scenarios.",
+    "summary": "Model the domain before coding: classify rules, discover candidate invariants from consequences, and challenge them with cross-action sequences before settling acceptance scenarios.",
     "execution_kind": "interactive",
     "inputs": [
       "User intent and conversation",
@@ -127,9 +127,10 @@
     ],
     "steps": [
       "This checklist is a MENU, not a mandatory 15-box form. Select only the dimensions and consequence families triggered by this project's signals, add your own, and mark skipped ones not_applicable with a one-line reason.",
-      "Explore the repo and docs first. Never ask the user about facts already in code, tests, configs, docs, history, or already-decided tech stack.",
+      "Explore the repo and docs first. Never ask the user about facts already in code, tests, configs, docs, history, or already-decided tech stack. Build the domain model in the project’s own terms: actors, authority, entities and identity, legal states, transitions, durable effects and exceptions.",
       "Decompose intent into behavior rules (R1, R2, ...) with stable IDs, origin spans, and exceptions, classifying each as explicit, inferred, approved_default, or unresolved_assumption. Never treat an unconfirmed assumption or code-only inference as an accepted oracle.",
-      "Trigger consequence-driven invariant families from signals: conservation (per owner/resource/currency), interval_exclusivity, identity_vs_position, ownership_authorization, terminal_entitlement (and fresh-authority re-issuance), temporal_version_snapshot, atomicity, idempotency, causality_recovery, and liveness_fairness (only when explicit progress assumptions are supplied). Record challenge questions, proof methods, exception shapes, and negative controls.",
+      "From the modeled consequences, infer candidate invariants: what must remain true, for whom, over which objects, at which boundary and under what assumptions. Use these families as prompts, not a fixed inventory: conservation (per owner, resource or unit), interval_exclusivity, identity_vs_position, ownership_authorization, terminal_entitlement (and fresh-authority re-issuance), temporal_version_snapshot, atomicity, idempotency, causality_recovery, and liveness_fairness (only when explicit progress assumptions are supplied). Give each consequential claim a stable ID; record its rule sources, exceptions, falsifying cases and suitable verification methods.",
+      "Use indraloom invariants scan --task-id <id> to find leads in the task context. No signal is an accepted rule, and missing signals do not imply safety. Challenge the ideas with allowed and rejected sequences before relying on them. When task writes are authorized, optionally use indraloom invariants register --task-id <id> --file <path> to save a reviewed claim and its matching verification plan entry; use --file - via stdin in external mode. Registration is not approval, an obligation change, or evidence.",
       "Index action reads, writes, guards, external effects, and resource keys (marking undetermined accesses as unknown, never empty). Classify resource pairs as same_key, distinct_key (with disjointness evidence), or unknown_alias, and synthesize >=3-step cross-action sequences (including stale references, cross-actor flows, and timeouts before/after commit). Any exclusion requires grounded reason_kind, assumptions, evidence_ref, decided_by, and reopen_conditions.",
       "Core dimensions: goal and success measure; users, stakeholders and permissions per role; in scope and out of scope; inputs, outputs and interfaces; domain entities and data; behaviour and business rules; states and transitions; numbers, units, rounding, money and time zones; error, edge and abuse cases; concurrency, retry, idempotency and recovery; cross-action interactions.",
       "Non-functional and closing dimensions when applicable: security, privacy, performance, reliability, scalability, observability, accessibility, i18n, compatibility, deployment, rollback, migration, external integrations, compliance, cost; UX journey per role; acceptance criteria; assumptions; open questions.",
@@ -145,7 +146,8 @@
       "Were consequence-driven invariant families and >=3-step cross-action interactions checked from real signals without padding irrelevant dimensions?",
       "Did a gap challenge run, are model-vs-spec conflicts aligned, and does every finding have a disposition?",
       "Were consequential open questions grouped into one round with defaults and trade-offs, with no unresolved consequential question left?",
-      "Does each settled rule and rejected interaction step map to an acceptance scenario and negative control?"
+      "Does each settled rule and rejected interaction step map to an acceptance scenario and negative control?",
+      "Can each consequential candidate be falsified in terms of observable state, with rule sources, applicability, assumptions and exceptions explicit?"
     ],
     "pitfalls": [
       "Treating the menu as a mandatory 15-box form and padding simple tasks with irrelevant dimensions.",
@@ -169,7 +171,7 @@
   {
     "id": "architecture.decision",
     "title": "Record an architecture decision",
-    "summary": "Choose a system boundary under explicit constraints.",
+    "summary": "Design system and module boundaries around ownership, enforceable invariants and recoverable effects.",
     "inputs": [
       "Quality targets",
       "Current dependencies"
@@ -182,13 +184,17 @@
       "Rollback plan"
     ],
     "steps": [
-      "Trace data ownership across the proposed boundary and record explicit assumptions and constraints.",
-      "Compare two alternatives including the existing design with concrete tradeoffs.",
-      "Record invariants and failure modes. Before coding, map every route.required_evidence ID to entries[].obligation_ids in the structured Verification Plan and document rollback steps separately."
+      "Trace the domain model across candidate boundaries. Name the owning module, authoritative state, mutation paths, decision authority and external effects for each consequential invariant. Mark unknown or shared ownership explicitly.",
+      "Compare two alternatives including the existing design with concrete tradeoffs. Keep cohesive rules within one responsibility boundary; reject a boundary that scatters authority or cannot coordinate shared effects.",
+      "Assign cross-boundary responsibility explicitly: which component validates each caller, decides a change, commits state, publishes effects and recovers from interruption? Choose an atomic commit boundary, or specify what intermediate states are allowed and how reconciliation or compensation restores the promises.",
+      "Try a sequence of valid calls across the candidate boundaries, including stale reads, independent callers and interrupted commits. Look for bypasses and effects that remain after rejection. Revise the design when a counterexample breaks the claim.",
+      "Record assumptions, invariants and failure modes in the existing task artifact. Before coding, map every route.required_evidence ID to entries[].obligation_ids in the structured Verification Plan and document rollback steps separately."
     ],
     "checks": [
       "Does each tradeoff reference a constraint?",
-      "Can callers recover from partial failure?"
+      "Can every writer be traced to the invariant owner, even through alternate entry points or older clients?",
+      "Can callers recover from partial failure without assuming that a timeout means no commit?",
+      "Does the proposed verification observe the authoritative state and externally visible effects independently of the implementation?"
     ],
     "tags": [
       "adr",
@@ -200,7 +206,7 @@
   {
     "id": "planning.slices",
     "title": "Plan incremental delivery",
-    "summary": "Split a milestone into independently demonstrable changes.",
+    "summary": "Translate the system design into interface contracts and independently verifiable implementation slices.",
     "inputs": [
       "Acceptance matrix",
       "Capacity"
@@ -209,13 +215,16 @@
       "Ordered work plan"
     ],
     "steps": [
-      "Trace one thin path from input to visible result.",
-      "Map prerequisites and mark external blockers.",
-      "Assign an owner, demo and completion rule to each slice."
+      "Trace one thin path from input to visible result. For every affected invariant, specify who may call, preconditions, accepted transitions and results, rejected outcomes, and which state or effects may change. Express this detailed design in the existing plan.",
+      "Describe the transition’s reads, writes and side effects. Locate the commit or serialization point; specify no-change or rollback semantics, retry identity, and recovery when an external effect cannot be committed atomically.",
+      "Map prerequisites and mark external blockers. Order slices so previous callers, data and concurrent paths do not violate the invariant between slices.",
+      "Assign an owner, demo and completion rule to each slice. Bind affected invariant IDs, suitable independent observations and a falsifying case to the checks already planned; revisit the plan when new effects or interactions appear."
     ],
     "checks": [
       "Can the first slice ship safely alone?",
-      "Does every requirement have a slice?"
+      "Does every requirement have a slice?",
+      "Does every affected interface make rejection, side effects and recovery observable?",
+      "Can the checks distinguish a sound slice from one that silently leaves a partial effect?"
     ],
     "tags": [
       "plan",

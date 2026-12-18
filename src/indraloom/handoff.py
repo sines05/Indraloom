@@ -626,8 +626,9 @@ def resolve_next_guidance(
     # Gather obligations once
     obligation_ids: list[str] = list(route.get("required_evidence") or [])
     if disc_state and isinstance(disc_state.get("invariants"), list):
-        for inv in disc_state["invariants"]:
-            if isinstance(inv, dict):
+        inv_ids = {inv["id"] for inv in disc_state["invariants"]}
+        for inv in (disc_state.get("verification_plan") or {}).get("entries", []):
+            if inv.get("invariant_id") in inv_ids:
                 for oid in inv.get("obligation_ids") or []:
                     if isinstance(oid, str) and oid.strip() and oid.strip() not in obligation_ids:
                         obligation_ids.append(oid.strip())
@@ -639,6 +640,7 @@ def resolve_next_guidance(
                 root_res,
                 base=(task or {}).get("base"),
                 task=(task or {}).get("intent", ""),
+                task_id=tid,
             )
             compiled_obs = list(compiled.get("obligations") or [])
             for ob in compiled_obs:
@@ -806,6 +808,16 @@ def resolve_next_guidance(
         else []
     )
 
+    signals = []
+    if (
+        task
+        and task["status"] not in ("cancelled", "completed")
+        and route.get("verification_applicability") == "required"
+    ):
+        from .invariant_signals import invariant_signals
+
+        signals = invariant_signals(root_res, task)
+
     semantic_payload = {
         "task_id": tid,
         "attempt": int(task["attempt"]) if task is not None else 0,
@@ -822,6 +834,8 @@ def resolve_next_guidance(
         "open_questions": open_q_entries,
         "next_command": next_command,
     }
+    if signals:
+        semantic_payload["invariant_signals"] = signals
     semantic_digest = canon_digest("indraloom.guidance_semantic.v1", semantic_payload)
     digest_prefix = semantic_digest[:12]
 
@@ -889,6 +903,10 @@ def resolve_next_guidance(
     work_items_rest = work_items[1:] if len(work_items) > 1 else []
 
     optional_sections: list[tuple[str, object]] = []
+    if signals:
+        from .invariant_signals import discovery_hint
+
+        optional_sections.append(("invariant_discovery", discovery_hint(tid, signals)))
     if task and task.get("explicit_requirements"):
         optional_sections.append(("intent_requirements", task["explicit_requirements"]))
         if chosen_level != "native":
@@ -913,7 +931,8 @@ def resolve_next_guidance(
             optional_sections.append(("work_items", work_items_first))
             optional_sections.append(("repair_budget", repair_budget))
     elif chosen_level == "assisted":
-        optional_sections.append(("level_reason", level_reason))
+        if level is None:
+            optional_sections.append(("level_reason", level_reason))
         optional_sections.append(("expand_pointer", expand_pointer))
         if guide:
             optional_sections.append(("inputs", list(guide.get("inputs", []))))
@@ -1106,7 +1125,13 @@ def resolve_next_guidance(
         return fitted_items
 
     # A small first page must still tell the agent what to do, before explanatory prose.
-    priority = {"work_items": 0, "auto_escalated": 1, "repair_hint": 2, "guided_recipe": 3}
+    priority = {
+        "work_items": 0,
+        "auto_escalated": 1,
+        "repair_hint": 2,
+        "invariant_discovery": 3,
+        "guided_recipe": 4,
+    }
     optional_sections.sort(key=lambda row: priority.get(row[0], 4))
     pages: list[dict[str, object]] = []
     cur_chunk: dict[str, object] = {}

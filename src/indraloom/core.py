@@ -279,10 +279,13 @@ def plan(
     profile: str = "project",
     diff_source: str | None = None,
     compiled_plan: dict | None = None,
+    task_id: str | None = None,
 ) -> dict:
     from .assurance.context import build_verification_context, verify_compiled_plan
+    from .invariant_proof import bind_task_proof, resolve_task_proof
 
     root = root.resolve()
+    task, discovered_state = resolve_task_proof(root, task, task_id)
     inputs_map = dict(_inputs(root))
     before = digest(inputs_map)
     config = load(root)
@@ -375,12 +378,15 @@ def plan(
             base=base,
             changed=changed_override,
             task=ctx["task"],
+            task_id=task_id,
             profile=ctx["profile"],
             diff_source=ctx["diff_source"],
             config=config,
             context=ctx,
             action_model=((compiled_plan or {}).get("interaction_inputs") or {}).get("action_model"),
         )
+        if compiled.get("discovered_invariants") is not None:
+            p["discovered_invariants"] = compiled["discovered_invariants"]
         if compiled_plan is not None:
             verify_compiled_plan(
                 root,
@@ -388,6 +394,7 @@ def plan(
                 base=base,
                 changed_override=changed_override,
                 task=ctx["task"],
+                task_id=task_id,
                 profile=ctx["profile"],
             )
             if compiled_plan.get("digest") != compiled["digest"]:
@@ -447,15 +454,19 @@ def plan(
             if opt_k in ass and ass[opt_k] is not None:
                 p_ass[opt_k] = ass[opt_k]
         p["assurance"] = p_ass
-    elif compiled_plan is not None:
-        verify_compiled_plan(
-            root,
-            compiled_plan,
-            base=base,
-            changed_override=changed_override,
-            task=ctx["task"],
-            profile=ctx["profile"],
-        )
+    else:
+        if discovered_state is not None:
+            p["discovered_invariants"] = bind_task_proof(discovered_state, [], config)
+        if compiled_plan is not None:
+            verify_compiled_plan(
+                root,
+                compiled_plan,
+                base=base,
+                changed_override=changed_override,
+                task=ctx["task"],
+                task_id=task_id,
+                profile=ctx["profile"],
+            )
     return {**p, "digest": digest(p)}
 
 
@@ -547,10 +558,8 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
         "unverified_tools": sorted(unverified_tools),
         "release_eligible": (not failed and not issues and not unverified_tools and profile != "portable"),
     }
-    if "assurance" in p:
-        from .assurance.obligations import evaluate_obligations
-
-        ev_map: dict[str, dict] = {}
+    ev_map: dict[str, dict] = {}
+    if "assurance" in p or "discovered_invariants" in p:
         for r in evidence:
             if (
                 isinstance(r, dict)
@@ -559,6 +568,9 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
                 and r["id"] not in ev_map
             ):
                 ev_map[r["id"]] = r
+    if "assurance" in p:
+        from .assurance.obligations import evaluate_obligations
+
         ass_res = evaluate_obligations(
             p["assurance"],
             ev_map,
@@ -596,6 +608,17 @@ def decide(p: dict, evidence: list[dict], subject: str, *, root: Path | None = N
             and ass_res.get("status") == "pass"
             and profile != "portable"
         )
+    if "discovered_invariants" in p:
+        from .invariant_proof import evaluate_task_proof
+
+        proof = evaluate_task_proof(p, ev_map, root)
+        decision["discovered_invariants"] = proof
+        for oid in proof["failed_obligations"]:
+            if oid not in failed:
+                failed.append(oid)
+        issues.extend(message for message in proof["issues"] if message not in issues)
+        decision["status"] = "fail" if failed else "inconclusive" if issues else "pass"
+        decision["release_eligible"] &= decision["status"] == "pass"
     return decision
 
 
@@ -628,7 +651,7 @@ def _execute(
         module, fn = KINDS[kind]
         adapter = getattr(importlib.import_module("." + module, __package__), fn)
         profile = str(p.get("profile", "project"))
-        if cache_enabled(use_cache=use_cache, profile=profile):
+        if "discovered_invariants" not in p and cache_enabled(use_cache=use_cache, profile=profile):
             cache_key = compute_check_cache_key(
                 subject=str(p.get("subject") or ""),
                 policy=str(p.get("policy") or ""),
@@ -849,6 +872,8 @@ def run(
     root = root.resolve()
     if not 1 <= jobs <= 32:
         raise ValueError("jobs must be in 1..32")
+    from .invariant_proof import resolve_task_proof, task_proof_state_digest
+
     p = plan(
         root,
         base,
@@ -857,6 +882,7 @@ def run(
         profile=profile,
         diff_source=diff_source,
         compiled_plan=compiled_plan,
+        task_id=task_id,
     )
     if policy_pin is not None and (
         base is not None or changed_override is not None or p["policy"] != policy_pin
@@ -922,6 +948,12 @@ def run(
 
     evidence = [results[c["id"]] for c in p["checks"]]
     decision = decide(p, evidence, digest(dict(_inputs(root))), root=root)
+    _, latest_proof_state = resolve_task_proof(root, "", task_id)
+    if task_proof_state_digest(latest_proof_state) != p.get("discovered_invariants", {}).get("state_digest"):
+        decision["issues"].append("Registered invariants changed since planning; rerun verification")
+        if decision["status"] == "pass":
+            decision["status"] = "inconclusive"
+        decision["release_eligible"] = False
     artifacts = dict(_inputs(folder))
     executed_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     root_lockfile_digest = _compute_lockfile_digest(root)
@@ -1004,7 +1036,11 @@ def require_pass(
         raise ValueError("Scoped report cannot satisfy a full verification requirement")
     eff_task = rep_plan.get("task", "") if task is None else task
     eff_profile = rep_plan.get("profile", "project") if profile is None else profile
-    current = plan(root, task=str(eff_task), profile=str(eff_profile))
+    report_task_id = report.get("task_id")
+    effective_task_id = (
+        task_id if task_id is not None else (report_task_id if isinstance(report_task_id, str) else None)
+    )
+    current = plan(root, task=str(eff_task), profile=str(eff_profile), task_id=effective_task_id)
     if not run_ref.startswith("store:") and report.get("run") != run_ref:
         raise ValueError("Expected a fresh full verification report")
     if rep_plan != current:

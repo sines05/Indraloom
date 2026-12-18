@@ -276,6 +276,7 @@ def verify_compiled_plan(
     changed_override: list[str] | None = None,
     task: str | None = None,
     profile: str | None = None,
+    task_id: str | None = None,
 ) -> dict:
     """Recompute trusted compiled assurance plan from source and reject stale/tampered plans."""
     from .compiler import compile_assurance_plan
@@ -289,6 +290,7 @@ def verify_compiled_plan(
         base=base,
         changed=changed_override,
         task=str(expected_task),
+        task_id=task_id,
         profile=str(expected_profile),
         # Ad-hoc models may add actions. Exclusions must come from the pinned manifest.
         action_model=(compiled_plan.get("interaction_inputs") or {}).get("action_model"),
@@ -301,4 +303,6 @@ def verify_compiled_plan(
         raise ValueError("Compiled plan scope mismatch")
     if compiled_plan.get("obligations") != fresh.get("obligations"):
         raise ValueError("Compiled plan obligations differ from trusted policy")
+    if compiled_plan.get("discovered_invariants") != fresh.get("discovered_invariants"):
+        raise ValueError("Compiled plan discovered invariants differ from trusted task state")
     return fresh

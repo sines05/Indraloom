@@ -34,6 +34,7 @@ from .storage import (
     locked_dir,
 )
 from .tasks import (
+    _append_event_unlocked,
     _read_events_unlocked,
     _task_dir,
     append_task_event,
@@ -1460,16 +1461,72 @@ def _validate_review_metadata(
     return verdict, reasons
 
 
+def _validate_discovered_bindings(plan: dict[str, Any], invariant_ids: set[str]) -> None:
+    for inv_id in sorted(invariant_ids):
+        bindings = [e for e in plan["entries"] if e.get("invariant_id") == inv_id]
+        if not bindings or any(
+            entry.get("disposition", "required") != "required"
+            or not entry.get("obligation_ids")
+            or not entry.get("required_methods")
+            for entry in bindings
+        ):
+            raise ValueError(f"Invariant {inv_id!r} requires executable method and obligation bindings")
+
+
+def _discovered_invariants_digest(state: dict[str, Any]) -> str:
+    return canon_digest(
+        "indraloom.discovered_invariants.state/v1",
+        {key: state[key] for key in ("plan_digest", "invariants", "stale_before_run_ids", "failed_claims")},
+    )
+
+
 def _load_discovered_invariants_state(root_res: Path, task_id: str) -> dict[str, Any] | None:
     tdir = _task_dir(root_res, task_id, create=False)
+    task = load_task(root_res, task_id)
     p = tdir / "discovered_invariants.json"
-    if not p.is_file() or p.is_symlink():
-        return None
     try:
+        if not p.exists() and not p.is_symlink() and "discovered_plan_digest" not in task:
+            return None
+        if p.is_symlink() or not p.is_file():
+            raise ValueError("expected a regular, non-symlink state file")
         data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != "indraloom.discovered_invariants/v1"
+            or data.get("task_id") != task_id
+            or not isinstance(data.get("invariants"), list)
+            or not data["invariants"]
+            or not all(
+                isinstance(inv, dict)
+                and isinstance(inv.get("id"), str)
+                and inv["id"].strip()
+                and isinstance(inv.get("claim"), str)
+                and inv["claim"].strip()
+                for inv in data["invariants"]
+            )
+            or not isinstance(data.get("stale_before_run_ids"), list)
+            or not all(isinstance(run_id, str) for run_id in data["stale_before_run_ids"])
+            or not isinstance(data.get("failed_claims"), list)
+            or not isinstance(data.get("pending_reverification"), bool)
+        ):
+            raise ValueError("malformed discovered invariant state")
+        plan = validate_verification_plan(data.get("verification_plan"))
+        if not plan["valid"] or data.get("plan_digest") != plan["plan_digest"]:
+            raise ValueError("stored verification plan digest mismatch")
+        invariant_ids = {row["id"] for row in data["invariants"]}
+        if len(invariant_ids) != len(data["invariants"]):
+            raise ValueError("duplicate registered invariant IDs")
+        _validate_discovered_bindings(data["verification_plan"], invariant_ids)
+        if data["plan_digest"] != task.get("discovered_plan_digest"):
+            raise ValueError("verification plan digest does not match task events")
+        if (
+            "discovered_state_digest" in task
+            and _discovered_invariants_digest(data) != task["discovered_state_digest"]
+        ):
+            raise ValueError("discovered invariant state digest does not match task events")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid discovered invariant state for task {task_id!r}: {exc}") from exc
+    return data
 
 
 def compile_stage_inputs(
@@ -1941,9 +1998,16 @@ def _validate_stage_quality_with_review(
             return "stale", ["subject_changed_since_verification"], None, None
         disc_state = _load_discovered_invariants_state(root_res, task_id)
         if disc_state is not None:
-            stale_runs = set(disc_state.get("stale_before_run_ids") or [])
-            rep_run = str(primary_json.get("run") or "").strip()
-            if rep_run and rep_run in stale_runs:
+            rep_run = primary_json.get("run")
+            binding = primary_json["plan"].get("discovered_invariants") or {}
+            if (
+                not isinstance(binding, dict)
+                or not isinstance(rep_run, str)
+                or not rep_run.strip()
+                or rep_run in disc_state["stale_before_run_ids"]
+                or binding.get("plan_digest") != disc_state["plan_digest"]
+                or binding.get("state_digest") != _discovered_invariants_digest(disc_state)
+            ):
                 return "stale", ["discovered_invariant_requires_fresh_verification"], None, None
         return "pass", [], None, None
 
@@ -2427,6 +2491,8 @@ def submit_checkpoint(
         cp_body["review_level"] = eff_review_identity["review_level"]
     if advisories:
         cp_body["advisories"] = advisories
+    if cp_body["stage_role"] == "verify" and task.get("discovered_state_digest"):
+        cp_body["discovered_state_digest"] = task["discovered_state_digest"]
     cp_record = {**cp_body, "checkpoint_digest": _canon_digest(CHECKPOINT_SCHEMA, cp_body)}
 
     # Event-first persistence: commit checkpoint_recorded to events.jsonl & rebuild projections atomically
@@ -2438,7 +2504,11 @@ def submit_checkpoint(
         artifact=primary_artifact,
         sha256=art_digests[primary_artifact],
         actor=actor,
-        expected_revision=expected_revision,
+        expected_revision=(
+            task["revision"]
+            if expected_revision is None and request_id is None and _stage_role(stage_spec) == "verify"
+            else expected_revision
+        ),
         request_id=request_id,
         checkpoint_record=cp_record,
     )
@@ -2464,7 +2534,9 @@ def submit_checkpoint(
     if post_reclass["escalated"]:
         updated = reclassify_task_session(root_res, task_id)
     if _stage_role(stage_spec) == "verify":
-        _mark_discovered_invariants_reverified(root_res, task_id, primary_artifact)
+        _mark_discovered_invariants_reverified(
+            root_res, task_id, primary_artifact, art_digests[primary_artifact]
+        )
     return {"checkpoint": cp_record, "task": updated}
 
 
@@ -2473,29 +2545,34 @@ def load_discovered_invariants(root: Path, task_id: str) -> dict[str, Any] | Non
     return _load_discovered_invariants_state(Path(root).resolve(), task_id)
 
 
-def _mark_discovered_invariants_reverified(root_res: Path, task_id: str, report_ref: str) -> None:
+def _mark_discovered_invariants_reverified(
+    root_res: Path, task_id: str, report_ref: str, expected_sha256: str
+) -> None:
     tdir = _task_dir(root_res, task_id, create=False)
-    p = tdir / "discovered_invariants.json"
-    if p.is_symlink() or not p.is_file():
-        return
-    rep_run = None
     try:
-        _, _, raw, _ = _resolve_artifact_content(root_res, task_id, report_ref)
-        rep_obj = _try_parse_json(raw)
-        if isinstance(rep_obj, dict):
-            rep_run = rep_obj.get("run")
+        _, sha256, raw, _ = _resolve_artifact_content(root_res, task_id, report_ref)
     except (OSError, ValueError):
-        rep_run = None
+        return
+    if sha256 != expected_sha256:
+        return
+    report = _try_parse_json(raw) or {}
+    binding = (report.get("plan") or {}).get("discovered_invariants") or {}
+    run_id = report.get("run")
+    if not isinstance(binding, dict) or not isinstance(run_id, str) or not run_id:
+        return
     with locked_dir(tdir):
         cur = _load_discovered_invariants_state(root_res, task_id)
-        if not cur:
-            return
-        if rep_run and rep_run in (cur.get("stale_before_run_ids") or []):
+        if (
+            cur is None
+            or run_id in cur["stale_before_run_ids"]
+            or binding.get("plan_digest") != cur["plan_digest"]
+            or binding.get("state_digest") != _discovered_invariants_digest(cur)
+        ):
             return
         cur["pending_reverification"] = False
-        cur["last_verified_run_id"] = rep_run
+        cur["last_verified_run_id"] = run_id
         cur["last_verified_at_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        atomic_write_json(p, cur)
+        atomic_write_json(tdir / "discovered_invariants.json", cur)
 
 
 def _synthesize_plan_entry_for_invariant(invariant: dict[str, Any], inv_id: str) -> dict[str, Any]:
@@ -2548,6 +2625,50 @@ def _synthesize_plan_entry_for_invariant(invariant: dict[str, Any], inv_id: str)
     }
 
 
+def _assert_additive_discovered_plan(old_plan: dict[str, Any], new_plan: dict[str, Any], inv_id: str) -> None:
+    old_entries = old_plan.get("entries") or []
+    new_entries = new_plan.get("entries") or []
+    by_binding = {(e.get("requirement_id"), e.get("invariant_id")): e for e in new_entries}
+    append_only_fields = {
+        "required_methods",
+        "supplemental_methods",
+        "obligation_ids",
+        "positive_controls",
+        "negative_controls",
+        "depends_on",
+        "needs",
+    }
+    for previous in old_entries:
+        binding = (previous.get("requirement_id"), previous.get("invariant_id"))
+        current = by_binding.get(binding)
+        if current is None:
+            raise ValueError(f"Invariant registration cannot remove plan binding {binding!r}")
+        if previous.get("invariant_id") != inv_id and current != previous:
+            raise ValueError(f"Invariant registration cannot change unrelated plan binding {binding!r}")
+        previous_deps = previous.get("depends_on", previous.get("needs", [])) or []
+        current_deps = current.get("depends_on", current.get("needs", [])) or []
+        if any(dep not in current_deps for dep in previous_deps):
+            raise ValueError(f"Invariant registration cannot remove dependencies from {binding!r}")
+        for field in previous.keys() | current.keys():
+            if current.get(field) == previous.get(field):
+                continue
+            if field in append_only_fields and isinstance(current.get(field), list):
+                if all(item in current[field] for item in (previous.get(field) or [])):
+                    continue
+            if field == "disposition" and current.get(field, "required") == previous.get(field, "required"):
+                continue
+            raise ValueError(f"Invariant registration cannot change or remove {field!r} from {binding!r}")
+
+    for field, value in old_plan.items():
+        if field == "entries" or new_plan.get(field) == value:
+            continue
+        proposed = new_plan.get(field)
+        if field == "custom_methods" and isinstance(value, dict) and isinstance(proposed, dict):
+            if all(k in proposed and proposed[k] == method for k, method in value.items()):
+                continue
+        raise ValueError(f"Invariant registration cannot change or remove plan field {field!r}")
+
+
 def register_discovered_invariant(
     root: Path,
     task_id: str,
@@ -2566,27 +2687,29 @@ def register_discovered_invariant(
     """
     if not isinstance(invariant, dict):
         raise ValueError("invariant must be a JSON object")
-    inv_id = str(invariant.get("id") or invariant.get("invariant_id") or "").strip()
-    if not inv_id:
+    raw_id = invariant.get("id") or invariant.get("invariant_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
         raise ValueError("invariant must declare nonblank 'id' or 'invariant_id'")
-    claim_text = str(
+    inv_id = raw_id.strip()
+    alias_id = invariant.get("invariant_id", inv_id)
+    if not isinstance(alias_id, str) or alias_id.strip() != inv_id:
+        raise ValueError("invariant id and invariant_id must match")
+    raw_claim = (
         invariant.get("claim")
         or invariant.get("predicate")
         or invariant.get("description")
         or invariant.get("rule")
-        or ""
-    ).strip()
-    if not claim_text:
+    )
+    if not isinstance(raw_claim, str) or not raw_claim.strip():
         raise ValueError("invariant must declare nonblank 'claim', 'predicate', 'rule', or 'description'")
+    claim_text = raw_claim.strip()
 
     root_res = Path(root).resolve()
     tdir = _task_dir(root_res, task_id, create=False)
-    task = load_task(root_res, task_id)
-    if task["status"] in ("cancelled",):
-        raise ValueError(f"Cannot register discovered invariant on cancelled task {task_id!r}")
-
     with locked_dir(tdir):
         cur_task = load_task(root_res, task_id)
+        if cur_task["status"] == "cancelled":
+            raise ValueError(f"Cannot register discovered invariant on cancelled task {task_id!r}")
         existing = _load_discovered_invariants_state(root_res, task_id) or {
             "schema": "indraloom.discovered_invariants/v1",
             "task_id": task_id,
@@ -2598,9 +2721,10 @@ def register_discovered_invariant(
 
         stale_runs = list(existing.get("stale_before_run_ids") or [])
         last_ver = cur_task.get("last_verification")
-        if isinstance(last_ver, dict) and isinstance(last_ver.get("run_id"), str) and last_ver["run_id"]:
-            if last_ver["run_id"] not in stale_runs:
-                stale_runs.append(last_ver["run_id"])
+        for run in cur_task.get("verification_runs", []):
+            run_id = run.get("run_id")
+            if isinstance(run_id, str) and run_id and run_id not in stale_runs:
+                stale_runs.append(run_id)
 
         stages_by_id = {st["id"]: st for st in cur_task.get("route", {}).get("stages", [])}
         stage_states = cur_task.get("stage_states") or {}
@@ -2640,42 +2764,70 @@ def register_discovered_invariant(
                     except (OSError, ValueError):
                         pass
 
-        new_entry = (
-            dict(plan_entry)
-            if isinstance(plan_entry, dict)
-            else _synthesize_plan_entry_for_invariant(invariant, inv_id)
-        )
-        if not new_entry.get("invariant_id"):
-            new_entry["invariant_id"] = inv_id
+        for previous in existing["invariants"]:
+            if previous["id"] != inv_id:
+                continue
+            if previous["claim"] != claim_text:
+                raise ValueError(f"Invariant {inv_id!r} is already bound to a different claim")
+            for field in ("severity", "risk"):
+                if field in previous and invariant.get(field, previous[field]) != previous[field]:
+                    raise ValueError(f"Cannot rewrite {field} for registered invariant {inv_id!r}")
+            invariant = {**previous, **invariant}
 
-        if verification_plan is not None:
-            new_plan = json.loads(json.dumps(verification_plan))
-            if isinstance(new_plan, dict) and isinstance(new_plan.get("entries"), list):
-                if not any(
-                    isinstance(e, dict) and e.get("invariant_id") == inv_id for e in new_plan["entries"]
-                ):
-                    new_plan["entries"].append(new_entry)
-        else:
-            base_plan = (
-                json.loads(json.dumps(old_plan))
-                if isinstance(old_plan, dict)
-                else {
+        if plan_entry is not None and not isinstance(plan_entry, dict):
+            raise ValueError("plan_entry must be a JSON object")
+        if verification_plan is not None and (
+            not isinstance(verification_plan, dict) or not isinstance(verification_plan.get("entries"), list)
+        ):
+            raise ValueError("verification_plan must be a JSON object with entries")
+        new_plan = json.loads(
+            json.dumps(
+                verification_plan
+                if verification_plan is not None
+                else old_plan
+                or {
                     "schema": VERIFICATION_PLAN_SCHEMA,
                     "stage": "pre_code",
                     "entries": [],
-                }
+                },
+                allow_nan=False,
             )
-            entries_list = list(base_plan.get("entries") or [])
-            replaced = False
-            for idx, e in enumerate(entries_list):
-                if isinstance(e, dict) and e.get("invariant_id") == inv_id:
-                    entries_list[idx] = new_entry
-                    replaced = True
+        )
+        entries = new_plan.get("entries")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("Verification plan entries must be JSON objects")
+        bindings = [e for e in entries if e.get("invariant_id") == inv_id]
+        if plan_entry is None and verification_plan is None and len(bindings) == 1:
+            entry = bindings[0]
+            for key, aliases in (
+                ("required_methods", ("required_methods", "methods")),
+                ("obligation_ids", ("obligation_ids", "obligation_id")),
+            ):
+                values = next((invariant[alias] for alias in aliases if alias in invariant), None)
+                if isinstance(values, str):
+                    values = values.split("+") if key == "required_methods" else [values]
+                if values is not None:
+                    if not isinstance(values, list) or not all(
+                        isinstance(v, str) and v.strip() for v in values
+                    ):
+                        raise ValueError(f"{key} must contain nonblank strings")
+                    entry[key] = list(dict.fromkeys([*(entry.get(key) or []), *(v.strip() for v in values)]))
+        if plan_entry is not None or not bindings:
+            new_entry = (
+                dict(plan_entry)
+                if plan_entry is not None
+                else _synthesize_plan_entry_for_invariant(invariant, inv_id)
+            )
+            if new_entry.setdefault("invariant_id", inv_id) != inv_id:
+                raise ValueError("plan_entry invariant_id must match the registered invariant")
+            for idx, previous in enumerate(entries):
+                if previous.get("invariant_id") == inv_id and previous.get("requirement_id") == new_entry.get(
+                    "requirement_id"
+                ):
+                    entries[idx] = new_entry
                     break
-            if not replaced:
-                entries_list.append(new_entry)
-            base_plan["entries"] = entries_list
-            new_plan = base_plan
+            else:
+                entries.append(new_entry)
 
         failed_claims = list(existing.get("failed_claims") or [])
         if isinstance(last_ver, dict) and last_ver.get("task_id") == task_id:
@@ -2685,6 +2837,9 @@ def register_discovered_invariant(
         plan_val = validate_verification_plan(new_plan)
         if not plan_val["valid"]:
             raise ValueError(f"Merged verification_plan invalid: {'; '.join(plan_val['errors'])}")
+        if old_plan is not None:
+            _assert_additive_discovered_plan(old_plan, new_plan, inv_id)
+        _validate_discovered_bindings(new_plan, {inv_id, *(row["id"] for row in existing["invariants"])})
         plan_diff = diff_verification_plans(old_plan, new_plan, failed_claims=failed_claims or None)
         if not plan_diff["allowed"]:
             raise ValueError(f"Plan update rejected: {'; '.join(plan_diff['errors'])}")
@@ -2707,32 +2862,49 @@ def register_discovered_invariant(
         if not updated_existing:
             merged_invs.append(inv_record)
 
+        if (
+            updated_existing
+            and new_plan == old_plan
+            and invariant in existing["invariants"]
+            and not affected_stages
+            and not invariant.get("requires_code_rereview")
+        ):
+            return {
+                "schema": "indraloom.discovered_invariant_registration/v1",
+                "task_id": task_id,
+                "invariant_id": inv_id,
+                "invariant": next(row for row in existing["invariants"] if row["id"] == inv_id),
+                "plan_merged": True,
+                "verification_plan": old_plan,
+                "plan_digest": existing["plan_digest"],
+                "plan_diff": plan_diff,
+                "invalidated_stages": [],
+                "preserved_stages": list(completed_checkpoints(cur_task)),
+                "discovered_invariants_count": len(merged_invs),
+                "requires_reverification": existing["pending_reverification"],
+                "task": cur_task,
+            }
+
         completed_or_stale = {
             sid
             for sid, info in stage_states.items()
             if isinstance(info, dict) and info.get("status") in ("completed", "stale")
         }
         discovery_stages = {sid for sid, st in stages_by_id.items() if _stage_role(st) == "discovery"}
-        if affected_stages is not None:
-            seeds = {s for s in affected_stages if s in completed_or_stale and s not in discovery_stages}
-        else:
-            seeds = {
+        seeds = {
+            sid
+            for sid in completed_or_stale
+            if _stage_role(stages_by_id.get(sid, {"id": sid})) in ("verify", "delivery")
+        }
+        seeds.update(
+            s for s in (affected_stages or []) if s in completed_or_stale and s not in discovery_stages
+        )
+        if invariant.get("requires_code_rereview") or not seeds:
+            seeds.update(
                 sid
                 for sid in completed_or_stale
-                if _stage_role(stages_by_id.get(sid, {"id": sid})) in ("verify", "delivery")
-            }
-            if invariant.get("requires_code_rereview"):
-                seeds |= {
-                    sid
-                    for sid in completed_or_stale
-                    if _stage_role(stages_by_id.get(sid, {"id": sid})) == "code_review"
-                }
-            if not seeds:
-                seeds = {
-                    sid
-                    for sid in completed_or_stale
-                    if _stage_role(stages_by_id.get(sid, {"id": sid})) in ("code_review", "delivery")
-                }
+                if _stage_role(stages_by_id.get(sid, {"id": sid})) == "code_review"
+            )
 
         affected_closure = (
             [
@@ -2760,33 +2932,35 @@ def register_discovered_invariant(
             "pending_reverification": True,
             "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
-        atomic_write_json(tdir / "discovered_invariants.json", state_obj)
-
-    append_task_event(
-        root_res,
-        task_id,
-        event_type="invariant_discovered",
-        actor=actor,
-        authority="agent",
-        payload={
-            "invariant_id": inv_id,
-            "claim": claim_text,
-            "plan_digest": plan_val["plan_digest"],
-            "invalidated_stages": affected_closure,
-            "preserved_stages": preserved_ids,
-        },
-        reason=reason or f"Registered discovered invariant {inv_id!r}; requires re-verification",
-    )
-    if affected_closure:
-        updated_task = invalidate_task_checkpoints(
-            root_res,
-            task_id,
-            stages=affected_closure,
-            actor=actor,
-            reason=reason or f"Post-verify invariant {inv_id!r} discovered; re-verification required",
-        )
-    else:
-        updated_task = load_task(root_res, task_id)
+        state_path = tdir / "discovered_invariants.json"
+        state_digest = _discovered_invariants_digest(state_obj)
+        atomic_write_json(state_path, state_obj)
+        try:
+            updated_task, _, _ = _append_event_unlocked(
+                tdir,
+                task_id=task_id,
+                event_type="invariant_discovered",
+                actor=actor,
+                authority="agent",
+                payload={
+                    "invariant_id": inv_id,
+                    "claim": claim_text,
+                    "plan_digest": plan_val["plan_digest"],
+                    "state_digest": state_digest,
+                    "invalidated_stages": affected_closure,
+                    "preserved_stages": preserved_ids,
+                },
+                reason=reason or f"Registered discovered invariant {inv_id!r}; requires re-verification",
+                expected_revision=cur_task["revision"],
+            )
+        except (OSError, ValueError):
+            # The event append may have committed before rebuilding projections failed.
+            if load_task(root_res, task_id)["revision"] == cur_task["revision"]:
+                if existing["verification_plan"] is None:
+                    state_path.unlink(missing_ok=True)
+                else:
+                    atomic_write_json(state_path, existing)
+            raise
 
     return {
         "schema": "indraloom.discovered_invariant_registration/v1",
@@ -3363,6 +3537,8 @@ def submit_checkpoints_batch(
             cp_body["approval_basis"] = basis
         if isinstance(eff_rev_identity, dict) and eff_rev_identity.get("review_level"):
             cp_body["review_level"] = eff_rev_identity["review_level"]
+        if cp_body["stage_role"] == "verify" and virtual_task.get("discovered_state_digest"):
+            cp_body["discovered_state_digest"] = virtual_task["discovered_state_digest"]
         cp_record = {**cp_body, "checkpoint_digest": _canon_digest(CHECKPOINT_SCHEMA, cp_body)}
 
         v_states = dict(virtual_task.get("stage_states") or {})
@@ -3398,6 +3574,7 @@ def submit_checkpoints_batch(
 
     committed_records: list[dict[str, Any]] = []
     updated = task
+    verify_in_batch = any(_stage_role(entry["stage_spec"]) == "verify" for entry in prepared_commits)
     for entry in prepared_commits:
         stage_id = entry["stage_id"]
         stage_spec = entry["stage_spec"]
@@ -3411,6 +3588,9 @@ def submit_checkpoints_batch(
             artifact=primary_artifact,
             sha256=entry["sha256"],
             actor=entry["actor"],
+            expected_revision=updated["revision"]
+            if verify_in_batch and entry["request_id"] is None
+            else None,
             request_id=entry["request_id"],
             checkpoint_record=cp_record,
         )
@@ -3432,7 +3612,7 @@ def submit_checkpoints_batch(
                 task_id=task_id,
             )
         if _stage_role(stage_spec) == "verify":
-            _mark_discovered_invariants_reverified(root_res, task_id, primary_artifact)
+            _mark_discovered_invariants_reverified(root_res, task_id, primary_artifact, entry["sha256"])
         committed_records.append(cp_record)
 
     post_reclass = reclassify_task(root_res, updated)

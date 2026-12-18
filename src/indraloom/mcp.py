@@ -48,7 +48,7 @@ _TOOLS = {
             "obligations",
             "List configured v2 assurance obligations or inferred task obligations without running checks.",
             [],
-            [],
+            ["task_id"],
         ),
         (
             "task_route",
@@ -184,7 +184,7 @@ def _readonly_host_probe(host: str) -> dict:
     }
 
 
-def _latest_report_readonly(root: Path) -> dict | None:
+def _latest_report_readonly(root: Path, task_id: str | None = None) -> dict | None:
     from .storage import runtime_subdir
 
     runs = runtime_subdir(root, "runs", create=False)
@@ -196,15 +196,14 @@ def _latest_report_readonly(root: Path) -> dict | None:
         if rp.is_file() and not rp.is_symlink() and rp.resolve() == rp:
             try:
                 data = json.loads(rp.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
+                if isinstance(data, dict) and (task_id is None or data.get("task_id") == task_id):
                     return data
             except (OSError, ValueError):
                 continue
     return None
 
 
-def _build_eval_summary_readonly(root: Path, compiled: dict) -> dict:
-    rep = _latest_report_readonly(root)
+def _build_eval_summary_readonly(root: Path, compiled: dict, rep: dict | None) -> dict:
     if rep is None:
         return {
             "read_only": True,
@@ -373,9 +372,13 @@ def _call(root: Path, name: str, args: dict):
         from .assurance.compiler import compile_assurance_plan
         from .handoff import resolve_next_guidance
 
-        compiled = compile_assurance_plan(root)
-        eval_summary = _build_eval_summary_readonly(root, compiled)
-        latest_rep = _latest_report_readonly(root)
+        task_id = args.get("task_id")
+        compiled = compile_assurance_plan(root, task_id=task_id)
+        latest_rep = _latest_report_readonly(root, task_id)
+        discovery = compiled.get("discovered_invariants")
+        if task_id and (latest_rep or {}).get("plan", {}).get("discovered_invariants") != discovery:
+            latest_rep = None
+        eval_summary = _build_eval_summary_readonly(root, compiled, latest_rep)
         out = {
             "read_only": True,
             "source": compiled["source"],
@@ -395,9 +398,13 @@ def _call(root: Path, name: str, args: dict):
             "binding_plan": compiled["binding_plan"],
             "evaluation_summary": eval_summary,
         }
+        if discovery:
+            out["discovered_invariants"] = discovery
         rep_status = ((latest_rep or {}).get("decision") or {}).get("status")
         if compiled.get("unbound_required_obligations") or rep_status in ("fail", "inconclusive"):
-            out["guidance"] = resolve_next_guidance(root, report=latest_rep, require_task=False)
+            out["guidance"] = resolve_next_guidance(
+                root, task_id=task_id, report=latest_rep, require_task=False
+            )
         return out
     from .assurance.compiler import compile_assurance_plan
     from .assurance.evidence_types import trace_claim_graph
